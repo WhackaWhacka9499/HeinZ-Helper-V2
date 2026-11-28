@@ -452,6 +452,13 @@ class TestAccountLauncherVault(unittest.TestCase):
         f_args = self.vault_mod.build_launch_args(exe, window_style="fullscreen")
         self.assertEqual(f_args[2:], ["-screen-fullscreen", "1"])
 
+        # Default window_style is "normal" (opens standard native window without -popupwindow)
+        self.assertEqual(self.vault_mod.DEFAULT_WINDOW_STYLE, "normal")
+        n_args = self.vault_mod.build_launch_args(exe)
+        self.assertEqual(len(n_args), 2)
+        self.assertNotIn("-popupwindow", n_args)
+        self.assertNotIn("-screen-width", n_args)
+
     def test_launch_vanilla_borderless_stops_daemons_and_zero_frida(self) -> None:
         engine_root = Path(self.tmp.name) / "engine"
         fake_gem = self._make_fake_engine_manager(engine_root)

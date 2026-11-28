@@ -8440,6 +8440,393 @@ class HubBackend:
             "servers": list(index.get("servers") or []),
         }
 
+    @staticmethod
+    def _merge_live_map_points(data_dir: str, raw_pts: list[dict[str, Any]], now_ts: float) -> list[dict[str, Any]]:
+        """Merge live game memory HQs and RSS tiles into in-memory _WORLD_MAP_INDEX_CACHE and return radar_points."""
+        if not raw_pts:
+            return []
+        gather_tbl = _get_gather_resource_table()
+        _, roster_map = _load_roster_power_map(data_dir)
+        hq_updates: list[dict[str, Any]] = []
+        rss_updates: list[dict[str, Any]] = []
+        radar_out: list[dict[str, Any]] = []
+
+        for item in raw_pts:
+            if not isinstance(item, dict):
+                continue
+            pt = _safe_int(item.get("pt"), 0)
+            srv = _safe_int(item.get("srv"), 0)
+            x = _safe_int(item.get("x"), -1)
+            y = _safe_int(item.get("y"), -1)
+            if x < 0 or y < 0:
+                continue
+            if pt == 6:
+                uid = str(item.get("uid") or "").strip()
+                if not uid or srv <= 0:
+                    continue
+                lv = _safe_int(item.get("lv"), 0)
+                pe = _safe_int(item.get("pe"), 0)
+                tag = str(item.get("tag") or "").strip()
+                pname = str(item.get("name") or "").strip() or f"Player #{uid[-6:]}"
+                r_info = roster_map.get((srv, uid))
+                pwr_val = r_info["power"] if r_info is not None else None
+                rec = {
+                    "kind": "base",
+                    "uid": uid,
+                    "name": pname,
+                    "tag": tag,
+                    "alliance": tag,
+                    "alliance_id": "",
+                    "level": lv,
+                    "x": x,
+                    "y": y,
+                    "server_id": srv,
+                    "protect_end_time": pe,
+                    "build_state": 0,
+                    "current_hp": _safe_int(item.get("hp"), 0),
+                    "fire_end_time": _safe_int(item.get("fire"), 0),
+                    "aoi_version": _safe_int(item.get("aoi"), 0),
+                    "power": pwr_val,
+                    "known_power": pwr_val is not None,
+                    "army_kill": r_info["army_kill"] if r_info is not None else None,
+                    "online": r_info["online"] if r_info is not None else None,
+                    "roster_rank": r_info["roster_rank"] if r_info is not None else None,
+                }
+                hq_updates.append(rec)
+                radar_out.append({
+                    "kind": "base",
+                    "uid": uid,
+                    "name": pname,
+                    "tag": tag,
+                    "level": lv,
+                    "x": x,
+                    "y": y,
+                    "server_id": srv,
+                    "has_shield": pe > now_ts,
+                    "protect_end_time": pe,
+                    "power": pwr_val,
+                })
+            elif pt == 7:
+                idx = _safe_int(item.get("idx"), 0)
+                rid = _safe_int(item.get("rid"), 0)
+                if idx <= 0 or rid <= 0:
+                    continue
+                rtype, r_lvl, r_reserve, tbl_ev = gather_tbl.get(rid, (0, 0, 0, False))
+                occ = bool(item.get("occ"))
+                ev_id = str(item.get("ev") or "").strip()
+                is_ev = bool(tbl_ev or (rid in _SPECIAL_EVENT_RESOURCE_IDS) or ev_id)
+                r_name = _RESOURCE_TYPE_LABELS.get(rtype, f"Resource #{rid}")
+                rss_uid = f"rss:{srv}:{idx}"
+                rss_rec = {
+                    "kind": "rss",
+                    "uid": rss_uid,
+                    "name": f"Lv.{r_lvl} {r_name}" + (" (Event)" if is_ev else ""),
+                    "tag": "EVENT" if is_ev else r_name,
+                    "alliance": "Occupied" if occ else "Open",
+                    "level": r_lvl,
+                    "x": x,
+                    "y": y,
+                    "server_id": srv,
+                    "resource_id": rid,
+                    "resource_type": rtype,
+                    "resource_name": r_name,
+                    "reserve": r_reserve,
+                    "occupied": occ,
+                    "gather_uuid": 1 if occ else 0,
+                    "owner_uid": "",
+                    "event_id": ev_id,
+                    "is_event_node": is_ev,
+                    "has_shield": False,
+                    "power": None,
+                    "known_power": False,
+                }
+                rss_updates.append(rss_rec)
+                radar_out.append({
+                    "kind": "rss",
+                    "uid": rss_uid,
+                    "name": rss_rec["name"],
+                    "resource_name": r_name,
+                    "level": r_lvl,
+                    "x": x,
+                    "y": y,
+                    "server_id": srv,
+                    "occupied": occ,
+                    "reserve": r_reserve,
+                    "is_event_node": is_ev,
+                })
+
+        if hq_updates or rss_updates:
+            global _MAP_INDEX_SEQ
+            with _MAP_INDEX_LOCK:
+                for idx_obj in _WORLD_MAP_INDEX_CACHE.values():
+                    if not isinstance(idx_obj, dict):
+                        continue
+                    changed = False
+                    hqs_by_uid = idx_obj.get("hqs_by_uid")
+                    dedup_hqs = idx_obj.get("dedup_hqs")
+                    hqs_list = idx_obj.get("hqs")
+                    hqs_by_srv = idx_obj.get("hqs_by_server")
+                    for hrec in hq_updates:
+                        u = hrec["uid"]
+                        s = hrec["server_id"]
+                        if isinstance(hqs_by_uid, dict):
+                            prev = hqs_by_uid.get(u)
+                            if isinstance(prev, dict):
+                                prev.update(hrec)
+                                prev.pop("_search_hay", None)
+                            else:
+                                hqs_by_uid[u] = dict(hrec)
+                                if isinstance(dedup_hqs, list):
+                                    dedup_hqs.append(hqs_by_uid[u])
+                                if isinstance(hqs_list, list) and hqs_list is not dedup_hqs:
+                                    hqs_list.append(hqs_by_uid[u])
+                                if isinstance(hqs_by_srv, dict):
+                                    hqs_by_srv.setdefault(s, []).append(hqs_by_uid[u])
+                            changed = True
+                    rss_list = idx_obj.get("rss")
+                    if rss_updates and isinstance(rss_list, list):
+                        rss_map = idx_obj.get("_live_rss_by_uid")
+                        if not isinstance(rss_map, dict):
+                            rss_map = {r.get("uid"): r for r in rss_list if isinstance(r, dict) and r.get("uid")}
+                            idx_obj["_live_rss_by_uid"] = rss_map
+                        for rrec in rss_updates:
+                            ru = rrec["uid"]
+                            prev_r = rss_map.get(ru)
+                            if isinstance(prev_r, dict):
+                                prev_r.update(rrec)
+                            else:
+                                copy_r = dict(rrec)
+                                rss_map[ru] = copy_r
+                                rss_list.append(copy_r)
+                            changed = True
+                    if changed:
+                        _MAP_INDEX_SEQ += 1
+                        idx_obj["_index_seq"] = _MAP_INDEX_SEQ
+        return radar_out
+
+    def get_live_map_delta(self, since_seq: int = 0) -> dict[str, Any]:
+        """Read-only sub-millisecond live camera, self-HQ, and AOI world point stream for Interactive Map."""
+        seq_in = max(0, _safe_int(since_seq, 0))
+        if client_discovery is None:
+            return {"ok": True, "live": False, "in_world": False, "latest_seq": seq_in, "updated_points": []}
+
+        running = self._discover_running_clients(query_lua=False)
+        if not running:
+            return {"ok": True, "live": False, "in_world": False, "latest_seq": seq_in, "updated_points": []}
+
+        with self._lock:
+            sel_lbl = str(getattr(self, "selected_client_label", "Auto") or "Auto").strip()
+
+        target = None
+        if sel_lbl and sel_lbl.lower() != "auto":
+            for c in running:
+                if str(c.get("label") or "").lower() == sel_lbl.lower():
+                    target = c
+                    break
+        if target is None:
+            for c in running:
+                if str(c.get("role") or "").lower() == "main":
+                    target = c
+                    break
+        if target is None:
+            target = running[0]
+
+        pid = int(target["pid"])
+        lbl = str(target.get("label") or f"PID {pid}")
+        try:
+            if hasattr(client_discovery, "_xlua_loaded") and not client_discovery._xlua_loaded(pid):
+                return {"ok": True, "live": False, "in_world": False, "latest_seq": seq_in, "updated_points": []}
+        except Exception:
+            return {"ok": True, "live": False, "in_world": False, "latest_seq": seq_in, "updated_points": []}
+
+        lua = f"""
+local rjson = (package and package.loaded and package.loaded.rapidjson) or nil
+if not rjson then
+  local okR, mR = pcall(require, 'rapidjson')
+  if okR and mR then rjson = mR end
+end
+if not rjson then return '' end
+local mgr = DataCenter and DataCenter.WorldPointManager
+local p = LuaEntry and LuaEntry.Player
+local bm = DataCenter and DataCenter.BuildManager
+local sid = 0
+if mgr and tonumber(mgr.aoiServerId or 0) and tonumber(mgr.aoiServerId) > 0 then
+  sid = tonumber(mgr.aoiServerId)
+elseif p and p.GetSelfServerId then
+  local okS, s = pcall(p.GetSelfServerId, p)
+  if okS and tonumber(s) then sid = tonumber(s) end
+end
+local inWorld = (mgr ~= nil and mgr.isInit == true)
+local tw = TileCountX or 1000
+local function toXY(idx)
+  local z = idx - 1
+  local py = math.floor(z / tw)
+  return z - py * tw, py
+end
+local camX, camY = nil, nil
+if inWorld then
+  local csW = CS and CS.SceneManager and CS.SceneManager.World
+  if csW and SceneUtils and SceneUtils.WorldToTileXZ and ForceChangeScene then
+    local okC, wx, wy, wz = pcall(csW.GetCurTarget, csW)
+    if okC and wx and wz and (wx > 0 or wz > 0) then
+      local tx, ty = SceneUtils.WorldToTileXZ(wx, wz, ForceChangeScene.World)
+      if tx and ty and tx >= 0 and ty >= 0 then camX, camY = math.floor(tx), math.floor(ty) end
+    end
+  end
+  if not camX and _G._lastValidCamX and _G._lastValidCamY then
+    camX, camY = math.floor(_G._lastValidCamX), math.floor(_G._lastValidCamY)
+  end
+end
+local hqX, hqY, pUid, pName = nil, nil, '', ''
+if p then
+  pUid = tostring(p.uid or '')
+  pName = tostring(p.name or '')
+  local hqIdx = tonumber(p.cityPointIndex or (bm and bm.CityPointIndex) or 0) or 0
+  if hqIdx > 0 then hqX, hqY = toXY(hqIdx) end
+end
+local sinceSeq = {seq_in}
+local latestSeq = tonumber(_G._MasterLivePointSeq or 0) or 0
+local pts = {{}}
+local seen = {{}}
+local function packPt(k, pi, pSid)
+  if type(pi) ~= 'table' or seen[k] or #pts >= 220 then return end
+  local pt = tonumber(pi.pointType or pi.PointType or 0) or 0
+  local mIdx = tonumber(pi.mainIndex or pi.pointIndex or pi.id or k) or k
+  if mIdx <= 0 then mIdx = k end
+  if seen[mIdx] then return end
+  if pt == 6 then
+    local bi = pi.buildInfo
+    if type(bi) == 'table' and tonumber(bi.buildId or 0) == 400000 then
+      local ouid = tostring(bi.ownerUid or '')
+      if ouid ~= '' then
+        seen[k] = true; seen[mIdx] = true
+        local px, py = toXY(mIdx)
+        pts[#pts + 1] = {{
+          pt = 6, idx = mIdx, x = px, y = py, srv = tonumber(pi.serverId or pSid or sid) or sid,
+          uid = ouid, name = tostring(bi.name or ''), tag = tostring(bi.alAbbr or ''),
+          lv = tonumber(bi.level or 0) or 0, pe = tonumber(bi.protectEndTime or 0) or 0,
+          hp = tonumber(bi.currentHp or 0) or 0, fire = tonumber(bi.fireEndTime or 0) or 0,
+          aoi = tonumber(pi.aoiVersion or 0) or 0
+        }}
+      end
+    end
+  elseif pt == 7 then
+    local ri = pi.resourceInfo
+    if type(ri) == 'table' then
+      local rid = tonumber(ri.resourceId or 0) or 0
+      if rid > 0 then
+        seen[k] = true; seen[mIdx] = true
+        local px, py = toXY(mIdx)
+        local gu = tonumber(ri.gatherUuid or 0) or 0
+        local ro = tostring(ri.ownerUid or '')
+        pts[#pts + 1] = {{
+          pt = 7, idx = mIdx, x = px, y = py, srv = tonumber(pi.serverId or pSid or sid) or sid,
+          rid = rid, occ = (gu ~= 0 or (ro ~= '' and ro ~= '0')), ev = tostring(ri.eventId or '')
+        }}
+      end
+    end
+  end
+end
+local ring = _G._MasterLivePointRing
+local cacheBySrv = _G._PersistentWorldPointCacheByServer
+if type(ring) == 'table' then
+  for _, item in pairs(ring) do
+    if type(item) == 'table' and (tonumber(item.seq) or 0) > sinceSeq then
+      local ik = tonumber(item.k)
+      local isid = tonumber(item.sid) or sid
+      local pi = (cacheBySrv and cacheBySrv[isid] and cacheBySrv[isid][ik])
+        or (mgr and mgr.allViewPoints and mgr.allViewPoints[ik] and mgr.allViewPoints[ik].pointInfo)
+      if pi and ik then packPt(ik, pi, isid) end
+    end
+  end
+end
+if inWorld and camX and camY and #pts < 220 then
+  local prevCx = tonumber(_G._HzUiLastSweepCamX or -9999)
+  local prevCy = tonumber(_G._HzUiLastSweepCamY or -9999)
+  if sinceSeq == 0 or math.abs(camX - prevCx) >= 12 or math.abs(camY - prevCy) >= 12 then
+    _G._HzUiLastSweepCamX = camX
+    _G._HzUiLastSweepCamY = camY
+    local grid = _G._MasterSpatialGrid
+    if type(grid) == 'table' then
+      local bx0 = math.max(0, math.floor((camX - 75) / 50))
+      local bx1 = math.min(32, math.floor((camX + 75) / 50))
+      local by0 = math.max(0, math.floor((camY - 75) / 50))
+      local by1 = math.min(32, math.floor((camY + 75) / 50))
+      for bx = bx0, bx1 do
+        for by = by0, by1 do
+          local bucket = grid[by * 4096 + bx]
+          if type(bucket) == 'table' then
+            for k, entry in pairs(bucket) do
+              if type(entry) == 'table' and entry.pointInfo then
+                packPt(k, entry.pointInfo, sid)
+                if #pts >= 220 then break end
+              end
+            end
+          end
+          if #pts >= 220 then break end
+        end
+        if #pts >= 220 then break end
+      end
+    end
+  end
+end
+return rjson.encode({{
+  ok = true, srv = sid, in_world = inWorld,
+  cam_x = camX, cam_y = camY,
+  hq_x = hqX, hq_y = hqY, p_uid = pUid, p_name = pName,
+  latest_seq = latestSeq, pts = pts
+}})
+"""
+        try:
+            ok_eval, raw_json = client_discovery.frida_eval_lua(pid, lua, timeout=2.5, retries=0)
+        except Exception:
+            return {"ok": True, "live": False, "in_world": False, "latest_seq": seq_in, "updated_points": []}
+
+        if not ok_eval or not raw_json or not str(raw_json).strip().startswith("{"):
+            return {"ok": True, "live": False, "in_world": False, "latest_seq": seq_in, "updated_points": []}
+
+        try:
+            parsed = json.loads(raw_json)
+        except Exception:
+            return {"ok": True, "live": False, "in_world": False, "latest_seq": seq_in, "updated_points": []}
+
+        now_ts = time.time()
+        data_dir = _resolve_map_data_dir()
+        raw_pts = parsed.get("pts") if isinstance(parsed.get("pts"), list) else []
+        updated_points = self._merge_live_map_points(data_dir, raw_pts, now_ts)
+
+        in_world = bool(parsed.get("in_world"))
+        cx = _safe_int(parsed.get("cam_x"), None)
+        cy = _safe_int(parsed.get("cam_y"), None)
+        hx = _safe_int(parsed.get("hq_x"), None)
+        hy = _safe_int(parsed.get("hq_y"), None)
+        srv_out = _safe_int(parsed.get("srv"), 0)
+
+        hq_obj = {
+            "x": hx,
+            "y": hy,
+            "uid": str(parsed.get("p_uid") or ""),
+            "name": str(parsed.get("p_name") or lbl),
+        } if (hx is not None and hy is not None) else None
+        out_seq = max(seq_in, _safe_int(parsed.get("latest_seq"), seq_in))
+        return {
+            "ok": True,
+            "live": True,
+            "pid": pid,
+            "label": lbl,
+            "client_label": lbl,
+            "server_id": srv_out,
+            "in_world": in_world,
+            "cam": {"x": cx, "y": cy} if (in_world and cx is not None and cy is not None) else None,
+            "hq": hq_obj,
+            "player_hq": hq_obj,
+            "seq": out_seq,
+            "latest_seq": out_seq,
+            "updated_count": len(updated_points),
+            "radar_points": updated_points,
+            "updated_points": updated_points,
+        }
+
     def get_map_rip_overview(self) -> dict[str, Any]:
         """Return world_map_cache metadata, KPI counts, server/alliance lists, origin, world_season, and schema defaults."""
         data_dir = _resolve_map_data_dir()
@@ -10545,7 +10932,7 @@ class HubBackend:
         self,
         email: str = "",
         label: str = "",
-        window_style: str = "borderless",
+        window_style: str = "normal",
         security_pin: str = "",
         auto_enter_pin: bool = False,
     ) -> dict[str, Any]:
@@ -10645,7 +11032,7 @@ class HubBackend:
         self,
         account_id: str = "",
         mode: str = "vanilla",
-        window_style: str = "borderless",
+        window_style: str = "normal",
     ) -> dict[str, Any]:
         """Launch a bound account in Pure Vanilla (0 hooks, exits HeinZ) or Enhanced (opens Hub + full engine)."""
         av = self._load_account_vault_mod()

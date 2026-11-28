@@ -1127,5 +1127,93 @@ class TestLiveGameRegressions(unittest.TestCase):
         self.assertNotIn("Building #460000", b_names)
 
 
+
+class TestEventsTabSidebarAndLiveMapUpgrades(unittest.TestCase):
+    """Verify A-Z sidebar order (Overview on top), clean Seasonal vs Events split, HQ<->World lag fix, and live map delta."""
+
+    def test_sidebar_overview_top_then_strict_a_to_z_and_events_seasonal_split(self) -> None:
+        for root_dir in (PROJECT_ROOT, PROJECT_ROOT.parent / "V1-LastZ-PC-Master-Overhaul"):
+            html_file = root_dir / "launcher" / "web" / "index.html"
+            if not html_file.is_file():
+                continue
+            html = html_file.read_text(encoding="utf-8")
+            nav_m = re.search(r'<nav class="nav-list">(.*?)</nav>', html, flags=re.S)
+            self.assertIsNotNone(nav_m)
+            btns = re.findall(r'<button[^>]*data-view="([^"]+)"[^>]*>.*?<span[^>]*>([^<]+)</span>', nav_m.group(1), flags=re.S)
+            self.assertEqual(btns[0][0], "overview")
+            rest_labels = [ re.sub(r"&amp;", "&", lbl.strip()) for _, lbl in btns[1:] ]
+            self.assertEqual(rest_labels, sorted(rest_labels, key=lambda s: s.lower()), f"Sidebar below Overview not A-Z in {root_dir.name}: {rest_labels}")
+            view_ids = [vid for vid, _ in btns]
+            self.assertIn("events", view_ids)
+            self.assertIn("seasonal", view_ids)
+
+            ev_sec = re.search(r'<section class="view-pane" id="view-events">(.*?)</section>', html, flags=re.S)
+            se_sec = re.search(r'<section class="view-pane" id="view-seasonal">(.*?)</section>', html, flags=re.S)
+            self.assertIsNotNone(ev_sec)
+            self.assertIsNotNone(se_sec)
+            # Events holds clocks, World Schedule, Golden Windows & VS, and Lucky Number
+            self.assertIn('id="seasonal-clock-bar"', ev_sec.group(1))
+            self.assertIn('id="card-lucky-number"', ev_sec.group(1))
+            self.assertIn('id="seasonal-fp-panel"', ev_sec.group(1))
+            self.assertIn('id="seasonal-vs-panel"', ev_sec.group(1))
+            self.assertIn('id="events-subtabs"', ev_sec.group(1))
+            # Seasonal holds pure Season 1+ progression, account cards, and collapsed themes reference
+            self.assertNotIn('id="seasonal-clock-bar"', se_sec.group(1))
+            self.assertNotIn('id="card-lucky-number"', se_sec.group(1))
+            self.assertIn('id="seasonal-account-cards"', se_sec.group(1))
+            self.assertIn('id="seasonal-selected-detail"', se_sec.group(1))
+            self.assertIn('id="seasonal-playbook-details"', se_sec.group(1))
+
+    def test_get_live_map_delta_merges_live_camera_and_points_into_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = _make_stub_backend(tmp)
+            fake_payload = json.dumps({
+                "ok": True,
+                "in_world": True,
+                "srv": 702,
+                "latest_seq": 9,
+                "cam_x": 512,
+                "cam_y": 488,
+                "hq_x": 510,
+                "hq_y": 490,
+                "p_uid": "u_self",
+                "p_name": "TestMain",
+                "pts": [
+                    {"pt": 6, "idx": 486515, "x": 514, "y": 486, "srv": 702, "uid": "u_enemy_1", "name": "EnemyOne", "tag": "FOE", "lv": 30, "pe": 0},
+                    {"pt": 7, "idx": 487516, "x": 515, "y": 487, "srv": 702, "rid": 1506, "occ": False, "ev": ""},
+                ],
+            })
+            fake_cd = MagicMock()
+            fake_cd._xlua_loaded.return_value = True
+            fake_cd.frida_eval_lua.return_value = (True, fake_payload)
+            idx_entry: dict[str, Any] = {
+                "sig": ("mock",),
+                "built_ts": 1000.0,
+                "meta": {"has_world_cache": True, "servers": [702], "deduped_hq_count": 0},
+                "hqs": [],
+                "dedup_hqs": [],
+                "hqs_by_uid": {},
+                "hqs_by_server": {},
+                "rss": [],
+            }
+            with (
+                patch.object(hub, "client_discovery", fake_cd),
+                patch.object(backend, "_discover_running_clients", return_value=[{"pid": 4242, "label": "Main", "role": "main", "server_id": 702}]),
+                patch.object(hub, "_WORLD_MAP_INDEX_CACHE", {tmp: idx_entry}),
+            ):
+                res = backend.get_live_map_delta(since_seq=0)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["live"])
+                self.assertTrue(res["in_world"])
+                self.assertEqual(res["cam"], {"x": 512, "y": 488})
+                self.assertEqual(res["hq"]["x"], 510)
+                self.assertEqual(res["hq"]["y"], 490)
+                self.assertEqual(res["seq"], 9)
+                self.assertEqual(res["updated_count"], 2)
+                kinds = {p["kind"] for p in res["radar_points"]}
+                self.assertEqual(kinds, {"base", "rss"})
+                self.assertIn("u_enemy_1", idx_entry["hqs_by_uid"])
+
+
 if __name__ == "__main__":
     unittest.main()

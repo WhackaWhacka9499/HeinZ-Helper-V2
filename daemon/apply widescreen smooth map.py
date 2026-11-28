@@ -387,17 +387,15 @@ function _G.RestoreWorldMapCache(serverId)
     end
     mgr.allViewPoints = mgr.allViewPoints or {}
     SyncSpatialGridIfReplaced(mgr)
-    local v2 = CS and CS.UnityEngine and CS.UnityEngine.Vector2
-    for k, pi in pairs(ptCache or {}) do
+
+    local function _restorePointEntry(k, pi)
         local entry = mgr.allViewPoints[k]
         local pType = (type(pi) == "table" and (pi.pointType or pi.PointType)) or 0
         local px, py = FastIndexToXY(k)
-        local mv2 = v2 and v2(px, py) or nil
         if not entry then
             entry = {
                 pointIndex = k,
                 mainIndex = (type(pi) == "table" and (pi.mainIndex or pi.id)) or k,
-                mainIndexV2 = mv2,
                 pointType = pType,
                 pointInfo = pi,
                 _px = px,
@@ -410,19 +408,17 @@ function _G.RestoreWorldMapCache(serverId)
             entry._py = py
             if entry.pointType == nil or entry.pointType == 0 then entry.pointType = pType end
             if entry.mainIndex == nil then entry.mainIndex = k end
-            if entry.mainIndexV2 == nil and mv2 then entry.mainIndexV2 = mv2 end
         end
         IndexViewPoint(mgr, k, entry, true)
     end
-    for k, di in pairs(desertCache or {}) do
+
+    local function _restoreDesertEntry(k, di)
         local entry = mgr.allViewPoints[k]
         local px, py = FastIndexToXY(k)
-        local mv2 = v2 and v2(px, py) or nil
         if not entry then
             entry = {
                 pointIndex = k,
                 mainIndex = k,
-                mainIndexV2 = mv2,
                 desertInfo = di,
                 _px = px,
                 _py = py,
@@ -432,10 +428,97 @@ function _G.RestoreWorldMapCache(serverId)
             entry.desertInfo = di
             entry._px = px
             entry._py = py
-            if entry.mainIndexV2 == nil and mv2 then entry.mainIndexV2 = mv2 end
         end
         IndexViewPoint(mgr, k, entry, true)
     end
+
+    local tmInst = TimerManager and TimerManager.GetInstance and TimerManager:GetInstance() or nil
+    local hasLargeCache = false
+    if tmInst and tmInst.DelayInvoke and type(ptCache) == "table" then
+        local probeCnt = 0
+        for _ in pairs(ptCache) do
+            probeCnt = probeCnt + 1
+            if probeCnt > 2500 then
+                hasLargeCache = true
+                break
+            end
+        end
+    end
+
+    if not hasLargeCache then
+        for k, pi in pairs(ptCache or {}) do
+            _restorePointEntry(k, pi)
+        end
+        for k, di in pairs(desertCache or {}) do
+            _restoreDesertEntry(k, di)
+        end
+        mgr._masterRestoredAllViewRef = mgr.allViewPoints
+        return
+    end
+
+    -- Viewport-first (<1ms) synchronous restore + time-sliced background outer restore to eliminate HQ -> World transition lag
+    local camX, camY = 500, 500
+    local ws = SceneManager and SceneManager.World
+    if _G._lastValidCamX and _G._lastValidCamY then
+        camX, camY = _G._lastValidCamX, _G._lastValidCamY
+    else
+        local p = LuaEntry and LuaEntry.Player
+        local bm = DataCenter and DataCenter.BuildManager
+        local myHqIdx = (p and p.cityPointIndex) or (bm and bm.CityPointIndex) or 0
+        if myHqIdx and myHqIdx > 0 then
+            camX, camY = FastIndexToXY(myHqIdx)
+        end
+    end
+    for k, pi in pairs(ptCache or {}) do
+        local px, py = FastIndexToXY(k)
+        if math.abs(px - camX) <= 165 and math.abs(py - camY) <= 165 then
+            _restorePointEntry(k, pi)
+        end
+    end
+    mgr._masterRestoredAllViewRef = mgr.allViewPoints
+
+    local restoreTok = (_G._MasterAsyncRestoreToken or 0) + 1
+    _G._MasterAsyncRestoreToken = restoreTok
+    local targetVpRef = mgr.allViewPoints
+    local nextPtK, nextPtV = next(ptCache or {}, nil)
+    local nextDesK, nextDesV = next(desertCache or {}, nil)
+
+    local function _restoreSlice()
+        if _G._MasterAsyncRestoreToken ~= restoreTok then return end
+        local curMgr = DataCenter and DataCenter.WorldPointManager
+        if not curMgr or curMgr.allViewPoints ~= targetVpRef then return end
+        local startClk = os.clock()
+        local n = 0
+        while nextPtK ~= nil do
+            local ck, cv = nextPtK, nextPtV
+            local okN, nk, nv = pcall(next, ptCache, ck)
+            if okN then nextPtK, nextPtV = nk, nv else nextPtK, nextPtV = nil, nil end
+            if targetVpRef[ck] == nil or targetVpRef[ck].pointInfo == nil then
+                _restorePointEntry(ck, cv)
+            end
+            n = n + 1
+            if nextPtK ~= nil and (n % 64 == 0) and (os.clock() - startClk) >= 0.0018 then
+                tmInst:DelayInvoke(_restoreSlice, 0.025)
+                return
+            end
+        end
+        while nextDesK ~= nil do
+            local ck, cv = nextDesK, nextDesV
+            local okN, nk, nv = pcall(next, desertCache, ck)
+            if okN then nextDesK, nextDesV = nk, nv else nextDesK, nextDesV = nil, nil end
+            if targetVpRef[ck] == nil or targetVpRef[ck].desertInfo == nil then
+                _restoreDesertEntry(ck, cv)
+            end
+            n = n + 1
+            if nextDesK ~= nil and (n % 64 == 0) and (os.clock() - startClk) >= 0.0018 then
+                tmInst:DelayInvoke(_restoreSlice, 0.025)
+                return
+            end
+        end
+        _G._ForceStreamRescan = true
+        pcall(_G.RefreshMasterOverlayUI)
+    end
+    tmInst:DelayInvoke(_restoreSlice, 0.03)
 end
 
 _G._MasterToggles = _G._MasterToggles or {
@@ -2448,27 +2531,21 @@ function _G.ApplyLastZWorldMaster()
         proto._origCloseV8 = origClose
         proto.Close = function(self, ...)
             local sid = ResolveCacheServerId(nil, self)
-            local ptCache, desertCache = GetServerCacheTables(sid, self)
-            if self.allViewPoints then
-                for k, v in pairs(self.allViewPoints) do
-                    if type(v) == "table" then
-                        if v.pointInfo ~= nil and ptCache[k] ~= v.pointInfo then
-                            ptCache[k] = v.pointInfo
-                            MarkWorldCacheDirty(sid, 1)
-                        end
-                        if v.desertInfo ~= nil and desertCache[k] ~= v.desertInfo then
-                            desertCache[k] = v.desertInfo
-                            MarkWorldCacheDirty(sid, 1)
-                        end
-                    end
-                end
+            local tmClose = TimerManager and TimerManager.GetInstance and TimerManager:GetInstance() or nil
+            if tmClose and tmClose.DelayInvoke then
+                -- Defer disk flush until after City scene finishes opening so World -> HQ never stalls on JSON encoding
+                tmClose:DelayInvoke(function()
+                    _G.SaveWorldCacheToDisk(sid, false)
+                end, 1.8)
+            else
+                _G.SaveWorldCacheToDisk(sid, true)
             end
-            _G.SaveWorldCacheToDisk(sid, true)
             _clearAllProxyRenderers(self)
             local ret = nil
             if origClose then
                 ret = origClose(self, ...)
             end
+            _G._MasterAsyncRestoreToken = (_G._MasterAsyncRestoreToken or 0) + 1
             _G._MasterSpatialGrid = {}
             _G._MasterDirtyBuckets = {}
             _G._MasterViewPointCount = 0
@@ -2548,6 +2625,18 @@ function _G.ApplyLastZWorldMaster()
                     if ptCache[pKey] ~= pInfo then
                         ptCache[pKey] = pInfo
                         MarkWorldCacheDirty(sid, 1)
+                        local ptVal = (type(pInfo) == "table" and tonumber(pInfo.pointType or pInfo.PointType or 0)) or 0
+                        if ptVal == 6 or ptVal == 7 or ptVal == 11 or ptVal == 15 or ptVal == 16 or ptVal == 29 or ptVal == 32 then
+                            local seq = (_G._MasterLivePointSeq or 0) + 1
+                            _G._MasterLivePointSeq = seq
+                            local ring = _G._MasterLivePointRing
+                            if type(ring) ~= "table" then
+                                ring = {}
+                                _G._MasterLivePointRing = ring
+                            end
+                            local slot = ((seq - 1) % 600) + 1
+                            ring[slot] = { seq = seq, k = pKey, sid = sid }
+                        end
                     end
                     if self.allViewPoints and not self.allViewPoints[pKey] then
                         self.allViewPoints[pKey] = { pointIndex = pKey, pointInfo = pInfo }
@@ -2804,32 +2893,21 @@ function _G.ApplyLastZWorldMaster()
         end
     end
 
-    -- Restore all cached viewpoints from persistent memory/disk and sync spatial buckets
-    pcall(_G.RestoreWorldMapCache)
-    if mgr.allViewPoints then
-        local sidSync = ResolveCacheServerId(nil, mgr)
-        local ptSync, desSync = GetServerCacheTables(sidSync, mgr)
-        for k, v in pairs(mgr.allViewPoints) do
-            if type(v) == "table" then
-                if v.pointInfo ~= nil and ptSync[k] ~= v.pointInfo then
-                    ptSync[k] = v.pointInfo
-                    MarkWorldCacheDirty(sidSync, 1)
-                end
-                if v.desertInfo ~= nil and desSync[k] ~= v.desertInfo then
-                    desSync[k] = v.desertInfo
-                    MarkWorldCacheDirty(sidSync, 1)
-                end
-            end
-        end
-        RebuildSpatialGrid(mgr)
-    else
+    -- Restore cached viewpoints once per world session (avoid redundant 50k scans on world entry while keeping small/direct tables indexed)
+    if mgr.allViewPoints and mgr._masterRestoredAllViewRef == mgr.allViewPoints and _G._MasterGridTableRef == mgr.allViewPoints and (_G._MasterViewPointCount or 0) > 2500 then
         SyncSpatialGridIfReplaced(mgr)
+    else
+        pcall(_G.RestoreWorldMapCache)
+        if mgr.allViewPoints and ((_G._MasterViewPointCount or 0) <= 2500 or _G._MasterGridTableRef ~= mgr.allViewPoints) then
+            RebuildSpatialGrid(mgr)
+        else
+            SyncSpatialGridIfReplaced(mgr)
+        end
     end
 
-    -- Preload and stream all spatial buckets on world entry (viewport-first concentric rings, deduplicated by mainIndex)
+    -- Stream immediate camera viewport first (capped at 180 objects on frame 1 so HQ -> World is instant; camera streamer fills outer rings)
     local initCamX, initCamY = GetActualCameraTilePos(mgr, ws)
     if mgr.isInit == true and mgr.allViewPoints and mgr.AddToBuildList then
-        -- Reset any stale duplicate sub-tile queue entries before clean deduplicated viewport-first streaming
         if type(mgr.toBuildList) == "table" and #mgr.toBuildList > 2000 then
             mgr.toBuildList = {}
             mgr.toBuildListHead = 1
@@ -2838,10 +2916,10 @@ function _G.ApplyLastZWorldMaster()
         local grid = _G._MasterSpatialGrid
         local camBx = math.floor(initCamX / BUCKET_SIZE)
         local camBy = math.floor(initCamY / BUCKET_SIZE)
-        local minBx = math.max(0, math.floor((initCamX - 300) / BUCKET_SIZE))
-        local maxBx = math.min(20, math.floor((initCamX + 300) / BUCKET_SIZE))
-        local minBy = math.max(0, math.floor((initCamY - 300) / BUCKET_SIZE))
-        local maxBy = math.min(20, math.floor((initCamY + 300) / BUCKET_SIZE))
+        local minBx = math.max(0, math.floor((initCamX - 125) / BUCKET_SIZE))
+        local maxBx = math.min(32, math.floor((initCamX + 125) / BUCKET_SIZE))
+        local minBy = math.max(0, math.floor((initCamY - 125) / BUCKET_SIZE))
+        local maxBy = math.min(32, math.floor((initCamY + 125) / BUCKET_SIZE))
         local ordered = {}
         for bx = minBx, maxBx do
             for by = minBy, maxBy do
@@ -2854,6 +2932,7 @@ function _G.ApplyLastZWorldMaster()
             end
         end
         table.sort(ordered, function(a, b) return a.d2 < b.d2 end)
+        local queuedInit = 0
         for i = 1, #ordered do
             local bucket = grid[ordered[i].key]
             if bucket then
@@ -2862,11 +2941,14 @@ function _G.ApplyLastZWorldMaster()
                         if not (mgr.allObj and mgr.allObj[k]) and not (mgr.toBuildSet and mgr.toBuildSet[k]) then
                             if ShouldBuildPointNow(mgr, k, v, initCamX, initCamY, false) then
                                 mgr:AddToBuildList(k)
+                                queuedInit = queuedInit + 1
+                                if queuedInit >= 180 then break end
                             end
                         end
                     end
                 end
             end
+            if queuedInit >= 180 then break end
         end
     end
 
@@ -3363,18 +3445,16 @@ if sm and not sm._masterAutoWorldHooked then
     sm._masterAutoWorldHooked = true
     local oldChangeToWorld = sm.ChangeToWorld
     sm.ChangeToWorld = function(self, ...)
-        pcall(_G.RestoreWorldMapCache)
         local res = oldChangeToWorld(self, ...)
         if TimerManager then
-            TimerManager:GetInstance():DelayInvoke(function()
-                if _G.ApplyLastZWorldMaster then pcall(_G.ApplyLastZWorldMaster) end
-            end, 0.05)
-            TimerManager:GetInstance():DelayInvoke(function()
-                if _G.ApplyLastZWorldMaster then pcall(_G.ApplyLastZWorldMaster) end
-            end, 0.5)
-            TimerManager:GetInstance():DelayInvoke(function()
-                if _G.ApplyLastZWorldMaster then pcall(_G.ApplyLastZWorldMaster) end
-            end, 1.5)
+            local function _applyWhenWorldReady()
+                local curMgr = DataCenter and DataCenter.WorldPointManager
+                if curMgr and curMgr.isInit == true and not curMgr._masterAppliedForThisWorldSession then
+                    if _G.ApplyLastZWorldMaster then pcall(_G.ApplyLastZWorldMaster) end
+                end
+            end
+            TimerManager:GetInstance():DelayInvoke(_applyWhenWorldReady, 0.08)
+            TimerManager:GetInstance():DelayInvoke(_applyWhenWorldReady, 0.45)
         end
         return res
     end

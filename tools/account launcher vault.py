@@ -44,7 +44,8 @@ REPO_ROOT = TOOLS_DIR.parent
 READYGO_REG_BASE = r"Software\ReadyGo"
 GPU_PREF_KEY = r"Software\Microsoft\DirectX\UserGpuPreferences"
 
-VALID_WINDOW_STYLES: tuple[str, ...] = ("borderless", "windowed", "fullscreen")
+DEFAULT_WINDOW_STYLE = "normal"
+VALID_WINDOW_STYLES: tuple[str, ...] = ("normal", "borderless", "windowed", "fullscreen")
 VALID_LAUNCH_MODES: tuple[str, ...] = ("vanilla", "enhanced")
 
 RESERVED_PROFILES: frozenset[str] = frozenset(
@@ -384,14 +385,14 @@ def validate_email(email: str) -> tuple[bool, str]:
 def _normalize_window_style(style: str | None, strict: bool = False) -> str:
     raw = str(style or "").strip().lower()
     if not raw:
-        return "borderless"
+        return DEFAULT_WINDOW_STYLE
     if raw in VALID_WINDOW_STYLES:
         return raw
     if strict:
         raise ValueError(
             f"Invalid window_style '{style}' (expected one of {', '.join(VALID_WINDOW_STYLES)})"
         )
-    return "borderless"
+    return DEFAULT_WINDOW_STYLE
 
 
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -1092,7 +1093,7 @@ def sync_discovered_accounts(save: bool = True) -> list[dict[str, Any]]:
                     "exe_name": exe_name,
                     "game_dir": game_dir,
                     "exe_path": exe_path,
-                    "window_style": _normalize_window_style(client.get("window_style") or "borderless"),
+                    "window_style": _normalize_window_style(client.get("window_style") or DEFAULT_WINDOW_STYLE),
                     "source": "imported",
                     "created_at": now_ts,
                     "last_mode": "",
@@ -1227,7 +1228,7 @@ def _invoke_ensure_account_slot(
 def bind_new_account(
     email: str,
     label: str = "",
-    window_style: str = "borderless",
+    window_style: str = DEFAULT_WINDOW_STYLE,
     source_game_dir: str | None = None,
     engine_root: Path | None = None,
     skip_registry_clear: bool = False,
@@ -1570,7 +1571,7 @@ def _detect_primary_monitor_size() -> tuple[int, int]:
 
 def build_launch_args(
     exe_path: Path,
-    window_style: str = "borderless",
+    window_style: str = DEFAULT_WINDOW_STYLE,
     width: int = 0,
     height: int = 0,
 ) -> list[str]:
@@ -1579,6 +1580,9 @@ def build_launch_args(
     token = base64.b64encode(f"{int(time.time())}|LZ".encode("utf-8")).decode("utf-8")
     args = [str(exe_path), f"--from-launcher={token}"]
 
+    if eff_style == "normal":
+        # Open natively like the standard game client (preserves saved Windows title bar, snap, and size; no -popupwindow).
+        return args
     if eff_style == "borderless":
         if int(width or 0) > 0 and int(height or 0) > 0:
             w, h = int(width), int(height)
@@ -1647,6 +1651,13 @@ def _repair_window_and_gpu_direct(unity_profile: str, exe_path: Path) -> None:
                     if sval < -100 or sval > 10000:
                         winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, default_val)
                         repaired = True
+                try:
+                    fs_cur, fs_typ = winreg.QueryValueEx(key, "Screenmanager Fullscreen mode_h3630240806")
+                    if fs_typ == winreg.REG_DWORD and fs_cur == 1:
+                        # Repair stuck Unity FullScreenWindow (1 = borderless) back to normal Windowed (3).
+                        repaired = True
+                except FileNotFoundError:
+                    pass
                 if repaired:
                     winreg.SetValueEx(
                         key,
