@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import weakref
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -33,7 +33,7 @@ _HEX_COLOR_TIP_RE = re.compile(r"^#?[0-9A-Fa-f]{6,8}(?:\s*\(#?[0-9A-Fa-f]{6,8}\)
 
 
 def _clean_in_game_tips(tips: Any) -> list[str]:
-    """Filter out Unity RichText hex color strings (e.g. E000000) and deduplicate consecutive/repeated tips."""
+    """Filter out Unity RichText hex color strings (e.g. E000000 / (#E000000)) and deduplicate consecutive/repeated tips."""
     if not isinstance(tips, (list, tuple)):
         return []
     cleaned: list[str] = []
@@ -42,7 +42,8 @@ def _clean_in_game_tips(tips: Any) -> list[str]:
         s = str(item or "").strip()
         if not s:
             continue
-        if _HEX_COLOR_TIP_RE.match(s) or s.upper() == "E000000":
+        su = s.upper()
+        if _HEX_COLOR_TIP_RE.match(s) or su == "E000000" or "(#E000000)" in su or "(E000000)" in su:
             continue
         if s not in seen:
             seen.add(s)
@@ -108,6 +109,7 @@ TASK_ORDER = (
     "alliance_daily",
     "daily_tasks_complete",
     "daily_claims",
+    "seasonal_dailies",
     "free_recruits",
     "research_queue",
     "vip_store_rewards",
@@ -284,6 +286,10 @@ local function _is_valid_tip(s)
   if type(s) ~= 'string' then return false end
   local clean = s:match('^%s*(.-)%s*$')
   if clean == '' then return false end
+  local up = clean:upper()
+  if up == 'E000000' or up:find('(#E000000)', 1, true) or up:find('(E000000)', 1, true) then
+    return false
+  end
   local bare = clean:gsub('^#', ''):gsub('%s*%b()$', '')
   if #bare >= 6 and #bare <= 8 and bare:match('^[0-9A-Fa-f]+$') then
     return false
@@ -532,19 +538,32 @@ local function _enc(v, d)
       local poppedTips = {}
       local seenTips = {}
       local poppedModals = {}
+      local nowDrainTs = os.time()
+      local logTs = type(_G.__hzPopupLogTs) == 'table' and _G.__hzPopupLogTs or nil
       for i = 1, #_G.__hzPopupLog do
         local item = _G.__hzPopupLog[i]
+        local itemTs = (logTs and tonumber(logTs[i])) or (type(item) == 'table' and tonumber(item.timestamp or item.ts)) or nil
+        local isStale = (itemTs ~= nil and itemTs > 0 and nowDrainTs >= itemTs and (nowDrainTs - itemTs) > 3)
         if type(item) == 'table' and item.type == 'modal_dialog' then
-          table.insert(poppedModals, item)
+          if not isStale then
+            table.insert(poppedModals, item)
+          end
+        elseif type(item) == 'table' and item.txt ~= nil then
+          local ts = tostring(item.txt or '')
+          if not isStale and _is_valid_tip(ts) and not seenTips[ts] then
+            seenTips[ts] = true
+            table.insert(poppedTips, ts)
+          end
         else
           local ts = tostring(item or '')
-          if _is_valid_tip(ts) and not seenTips[ts] then
+          if not isStale and _is_valid_tip(ts) and not seenTips[ts] then
             seenTips[ts] = true
             table.insert(poppedTips, ts)
           end
         end
       end
       _G.__hzPopupLog = {}
+      _G.__hzPopupLogTs = {}
       if v.in_game_tips == nil then
         v.in_game_tips = poppedTips
       end
@@ -816,7 +835,18 @@ end
 
 local function _install_popup_logger()
   if _G.__hzPopupLog == nil then _G.__hzPopupLog = {} end
-  if _G.__hzHookInstalledV3 then
+  if _G.__hzPopupLogTs == nil then _G.__hzPopupLogTs = {} end
+  local function _push_popup_entry(entry, tsVal)
+    if type(_G.__hzPopupLog) ~= 'table' then _G.__hzPopupLog = {} end
+    if type(_G.__hzPopupLogTs) ~= 'table' then _G.__hzPopupLogTs = {} end
+    table.insert(_G.__hzPopupLog, entry)
+    table.insert(_G.__hzPopupLogTs, tsVal or os.time())
+    while #_G.__hzPopupLog > 20 do
+      table.remove(_G.__hzPopupLog, 1)
+      if #_G.__hzPopupLogTs > 0 then table.remove(_G.__hzPopupLogTs, 1) end
+    end
+  end
+  if _G.__hzHookInstalledV4 then
     local uiOk = (not UIUtil) or (
       (type(UIUtil.ShowTipsId) ~= 'function' or UIUtil.ShowTipsId == _G.__hzWrapShowTipsIdMain)
       and (type(UIUtil.ShowTipsIdParams) ~= 'function' or UIUtil.ShowTipsIdParams == _G.__hzWrapShowTipsIdParamsMain)
@@ -844,18 +874,18 @@ local function _install_popup_logger()
     _G.__hzHookInstalled = true
     _G.__hzHookInstalledV2 = true
     _G.__hzHookInstalledV3 = true
+    _G.__hzHookInstalledV4 = true
     local function _is_silent_hosp_tip()
       local untilTs = tonumber(_G.__hzSilentHospitalTipsUntil or 0) or 0
       return untilTs > 0 and os.clock() < untilTs
     end
     if type(UIUtil.ShowTipsId) == 'function' and UIUtil.ShowTipsId ~= _G.__hzWrapShowTipsIdMain then
-      local orig = UIUtil.ShowTipsId
+      local orig = _G.__hzOrigShowTipsIdMain or UIUtil.ShowTipsId
       _G.__hzOrigShowTipsIdMain = orig
       local wrap = function(id, ...)
         local txt = _resolve_loc_str(id)
         if _is_valid_tip(txt) and _G.__hzPopupLog[#_G.__hzPopupLog] ~= txt then
-          table.insert(_G.__hzPopupLog, txt)
-          while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+          _push_popup_entry(txt, os.time())
         end
         if _is_silent_hosp_tip() then return end
         return orig(id, ...)
@@ -864,13 +894,12 @@ local function _install_popup_logger()
       UIUtil.ShowTipsId = wrap
     end
     if type(UIUtil.ShowTipsIdParams) == 'function' and UIUtil.ShowTipsIdParams ~= _G.__hzWrapShowTipsIdParamsMain then
-      local orig = UIUtil.ShowTipsIdParams
+      local orig = _G.__hzOrigShowTipsIdParamsMain or UIUtil.ShowTipsIdParams
       _G.__hzOrigShowTipsIdParamsMain = orig
       local wrap = function(id, ...)
         local txt = _resolve_loc_str(id)
         if _is_valid_tip(txt) and _G.__hzPopupLog[#_G.__hzPopupLog] ~= txt then
-          table.insert(_G.__hzPopupLog, txt)
-          while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+          _push_popup_entry(txt, os.time())
         end
         if _is_silent_hosp_tip() then return end
         return orig(id, ...)
@@ -879,13 +908,12 @@ local function _install_popup_logger()
       UIUtil.ShowTipsIdParams = wrap
     end
     if type(UIUtil.ShowTips) == 'function' and UIUtil.ShowTips ~= _G.__hzWrapShowTipsMain then
-      local orig = UIUtil.ShowTips
+      local orig = _G.__hzOrigShowTipsMain or UIUtil.ShowTips
       _G.__hzOrigShowTipsMain = orig
       local wrap = function(msg, ...)
         local txt = tostring(msg or '')
         if msg ~= nil and _is_valid_tip(txt) and _G.__hzPopupLog[#_G.__hzPopupLog] ~= txt then
-          table.insert(_G.__hzPopupLog, txt)
-          while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+          _push_popup_entry(txt, os.time())
         end
         if _is_silent_hosp_tip() then return end
         return orig(msg, ...)
@@ -894,76 +922,76 @@ local function _install_popup_logger()
       UIUtil.ShowTips = wrap
     end
     if type(UIUtil.ShowMessage) == 'function' and UIUtil.ShowMessage ~= _G.__hzWrapShowMessageMain then
-      local orig = UIUtil.ShowMessage
+      local orig = _G.__hzOrigShowMessageMain or UIUtil.ShowMessage
       _G.__hzOrigShowMessageMain = orig
       local wrap = function(tipText, btnNum, text1, text2, action1, action2, closeAction, titleText, ...)
         local t = (titleText ~= nil and tostring(titleText) ~= '') and tostring(titleText) or 'Tips'
         local c = tostring(tipText or '')
-        table.insert(_G.__hzPopupLog, {
+        local nowT = os.time()
+        _push_popup_entry({
           type = 'modal_dialog',
           source = 'UIUtil.ShowMessage',
           title = t,
           content = c,
-          timestamp = os.time(),
-        })
-        while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+          timestamp = nowT,
+        }, nowT)
         return orig(tipText, btnNum, text1, text2, action1, action2, closeAction, titleText, ...)
       end
       _G.__hzWrapShowMessageMain = wrap
       UIUtil.ShowMessage = wrap
     end
     if type(UIUtil.ShowMessageBig) == 'function' and UIUtil.ShowMessageBig ~= _G.__hzWrapShowMessageBigMain then
-      local orig = UIUtil.ShowMessageBig
+      local orig = _G.__hzOrigShowMessageBigMain or UIUtil.ShowMessageBig
       _G.__hzOrigShowMessageBigMain = orig
       local wrap = function(tipText, btnNum, text1, text2, action1, action2, closeAction, titleText, ...)
         local t = (titleText ~= nil and tostring(titleText) ~= '') and tostring(titleText) or 'Tips'
         local c = tostring(tipText or '')
-        table.insert(_G.__hzPopupLog, {
+        local nowT = os.time()
+        _push_popup_entry({
           type = 'modal_dialog',
           source = 'UIUtil.ShowMessageBig',
           title = t,
           content = c,
-          timestamp = os.time(),
-        })
-        while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+          timestamp = nowT,
+        }, nowT)
         return orig(tipText, btnNum, text1, text2, action1, action2, closeAction, titleText, ...)
       end
       _G.__hzWrapShowMessageBigMain = wrap
       UIUtil.ShowMessageBig = wrap
     end
     if type(UIUtil.ShowModal) == 'function' and UIUtil.ShowModal ~= _G.__hzWrapShowModalMain then
-      local orig = UIUtil.ShowModal
+      local orig = _G.__hzOrigShowModalMain or UIUtil.ShowModal
       _G.__hzOrigShowModalMain = orig
       local wrap = function(tipText, btnNum, text1, text2, action1, action2, closeAction, titleText, ...)
         local t = (titleText ~= nil and tostring(titleText) ~= '') and tostring(titleText) or 'Tips'
         local c = tostring(tipText or '')
-        table.insert(_G.__hzPopupLog, {
+        local nowT = os.time()
+        _push_popup_entry({
           type = 'modal_dialog',
           source = 'UIUtil.ShowModal',
           title = t,
           content = c,
-          timestamp = os.time(),
-        })
-        while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+          timestamp = nowT,
+        }, nowT)
         return orig(tipText, btnNum, text1, text2, action1, action2, closeAction, titleText, ...)
       end
       _G.__hzWrapShowModalMain = wrap
       UIUtil.ShowModal = wrap
     end
     if type(UIUtil.ShowServerError) == 'function' and UIUtil.ShowServerError ~= _G.__hzWrapShowServerErrorMain then
-      local orig = UIUtil.ShowServerError
+      local orig = _G.__hzOrigShowServerErrorMain or UIUtil.ShowServerError
       _G.__hzOrigShowServerErrorMain = orig
       local wrap = function(errorCode, ...)
         local txt = _resolve_loc_str(errorCode)
-        table.insert(_G.__hzPopupLog, {
+        local nowT = os.time()
+        _push_popup_entry({
           type = 'modal_dialog',
           source = 'UIUtil.ShowServerError',
           title = 'ServerError',
           content = txt,
           errorCode = tostring(errorCode or ''),
-          timestamp = os.time(),
-        })
-        while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+          timestamp = nowT,
+        }, nowT)
         return orig(errorCode, ...)
       end
       _G.__hzWrapShowServerErrorMain = wrap
@@ -973,18 +1001,18 @@ local function _install_popup_logger()
     -- Hook ShowCommonDialog for modal dialog interception
     if type(UIUtil.ShowCommonDialog) == 'function' and UIUtil.ShowCommonDialog ~= _G.__hzWrapShowCommonDialogMain then
       _G.__hzCommonDialogHookInstalled = true
-      local orig = UIUtil.ShowCommonDialog
+      local orig = _G.__hzOrigShowCommonDialogMain or UIUtil.ShowCommonDialog
       _G.__hzOrigShowCommonDialogMain = orig
       local wrap = function(arg1, arg2, arg3, arg4, ...)
         local t, c = _extract_dialog_info(arg1, arg2, arg3, arg4)
+        local nowT = os.time()
         local dlgEntry = {
           type = 'modal_dialog',
           title = t,
           content = c,
-          timestamp = os.time(),
+          timestamp = nowT,
         }
-        table.insert(_G.__hzPopupLog, dlgEntry)
-        while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+        _push_popup_entry(dlgEntry, nowT)
         return orig(arg1, arg2, arg3, arg4, ...)
       end
       _G.__hzWrapShowCommonDialogMain = wrap
@@ -996,17 +1024,17 @@ local function _install_popup_logger()
   if CommonDialog then
     if type(CommonDialog.Open) == 'function' and CommonDialog.Open ~= _G.__hzWrapCommonDialogOpen then
       _G.__hzCommonDialogOpenHookInstalled = true
-      local orig = CommonDialog.Open
+      local orig = _G.__hzOrigCommonDialogOpen or CommonDialog.Open
       _G.__hzOrigCommonDialogOpen = orig
       local wrap = function(a1, a2, ...)
         local t, c = _extract_dialog_info(a1, a2, nil, nil)
-        table.insert(_G.__hzPopupLog, {
+        local nowT = os.time()
+        _push_popup_entry({
           type = 'modal_dialog',
           title = t,
           content = c,
-          timestamp = os.time(),
-        })
-        while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+          timestamp = nowT,
+        }, nowT)
         return orig(a1, a2, ...)
       end
       _G.__hzWrapCommonDialogOpen = wrap
@@ -1014,17 +1042,17 @@ local function _install_popup_logger()
     end
     if type(CommonDialog.Show) == 'function' and CommonDialog.Show ~= _G.__hzWrapCommonDialogShow then
       _G.__hzCommonDialogShowHookInstalled = true
-      local orig = CommonDialog.Show
+      local orig = _G.__hzOrigCommonDialogShow or CommonDialog.Show
       _G.__hzOrigCommonDialogShow = orig
       local wrap = function(a1, a2, ...)
         local t, c = _extract_dialog_info(a1, a2, nil, nil)
-        table.insert(_G.__hzPopupLog, {
+        local nowT = os.time()
+        _push_popup_entry({
           type = 'modal_dialog',
           title = t,
           content = c,
-          timestamp = os.time(),
-        })
-        while #_G.__hzPopupLog > 20 do table.remove(_G.__hzPopupLog, 1) end
+          timestamp = nowT,
+        }, nowT)
         return orig(a1, a2, ...)
       end
       _G.__hzWrapCommonDialogShow = wrap
@@ -1044,19 +1072,32 @@ local function _drain_popup_log()
   local list = {}
   local seen = {}
   if type(_G.__hzPopupLog) == 'table' then
+    local nowDrainTs = os.time()
+    local logTs = type(_G.__hzPopupLogTs) == 'table' and _G.__hzPopupLogTs or nil
     for i = 1, #_G.__hzPopupLog do
       local item = _G.__hzPopupLog[i]
-      if type(item) == 'table' then
-        table.insert(list, item)
+      local itemTs = (logTs and tonumber(logTs[i])) or (type(item) == 'table' and tonumber(item.timestamp or item.ts)) or nil
+      local isStale = (itemTs ~= nil and itemTs > 0 and nowDrainTs >= itemTs and (nowDrainTs - itemTs) > 3)
+      if type(item) == 'table' and item.type == 'modal_dialog' then
+        if not isStale then
+          table.insert(list, item)
+        end
+      elseif type(item) == 'table' and item.txt ~= nil then
+        local ts = tostring(item.txt or '')
+        if not isStale and _is_valid_tip(ts) and not seen[ts] then
+          seen[ts] = true
+          table.insert(list, ts)
+        end
       else
         local ts = tostring(item or '')
-        if _is_valid_tip(ts) and not seen[ts] then
+        if not isStale and _is_valid_tip(ts) and not seen[ts] then
           seen[ts] = true
           table.insert(list, ts)
         end
       end
     end
     _G.__hzPopupLog = {}
+    _G.__hzPopupLogTs = {}
   end
   return list
 end
@@ -1511,6 +1552,8 @@ def _normalize_eval_payload(payload: dict[str, Any]) -> dict[str, Any]:
     ):
         if list_key in payload:
             lv = payload.get(list_key)
+            if list_key == "started" and isinstance(lv, bool):
+                continue
             if not isinstance(lv, list):
                 if isinstance(lv, tuple):
                     payload[list_key] = list(lv)
@@ -1762,6 +1805,21 @@ def _build_detail_lines(task_name: str, res: dict[str, Any]) -> list[str]:
                 lines.append(
                     f"  • Pass actId={pd.get('actId', pd.get('activityId', '?'))} ({pd.get('name', pd.get('manager', 'Pass'))}): "
                     f"claimed={pd.get('claimed', True)} red={pd.get('redCount', pd.get('claimable_tiers', 0))}"
+                )
+    elif task_name == "seasonal_dailies":
+        cats = res.get("categories_claimed") or {}
+        cat_parts = [f"{k}={v}" for k, v in cats.items() if v]
+        lines.append(
+            f"{dry_tag}Seasonal Dailies ({res.get('season_label', 'Season')}): "
+            f"action={res.get('action', 'none')}, claimable={res.get('total_claimable', 0)}, "
+            f"claimed={res.get('total_claimed', 0)}"
+            + (f" [{', '.join(cat_parts)}]" if cat_parts else "")
+        )
+        for cd_item in (res.get("claims_detail") or [])[:15]:
+            if isinstance(cd_item, dict):
+                lines.append(
+                    f"  - {cd_item.get('category', 'seasonal')}: {cd_item.get('title', cd_item.get('rpc', 'reward'))} "
+                    f"(count={cd_item.get('count', 1)}, actId={cd_item.get('activityId', 0)}, mode={'dry-run' if res.get('dry_run') else 'claimed'})"
                 )
     elif task_name == "free_recruits":
         lines.append(
@@ -2174,9 +2232,10 @@ def _with_task_telemetry(task_name: str) -> Callable[[Callable[..., dict[str, An
     return _decorator
 
 
-_HZ_COMMON_VERSION = 7
+_HZ_COMMON_VERSION = 8
 
 _LUA_COMMON_BOOTSTRAP = LUA_COMMON_HELPERS + f"""
+pcall(function() if CS and CS.UnityEngine and CS.UnityEngine.Application then CS.UnityEngine.Application.runInBackground = true end end)
 _G.__hzCommonVer = {_HZ_COMMON_VERSION}
 _G.__hzBridge = {{
   esc = _esc,
@@ -2212,6 +2271,7 @@ _LUA_COMMON_SHIM = f"""local _hzB = _G.__hzBridge
 if _G.__hzCommonVer ~= {_HZ_COMMON_VERSION} or type(_hzB) ~= 'table' then
   return '__HZ_NEED_BOOTSTRAP__'
 end
+pcall(function() if CS and CS.UnityEngine and CS.UnityEngine.Application then CS.UnityEngine.Application.runInBackground = true end end)
 local _esc = _hzB.esc
 local _is_valid_tip = _hzB.is_valid_tip
 local _enc = _hzB.enc
@@ -2238,7 +2298,7 @@ local _is_my_march_target = _hzB.is_my_march_target
 local _is_point_blacklisted = _hzB.is_point_blacklisted
 local _pick_free_formations = _hzB.pick_free_formations
 local _get_squad_occupancy = _hzB.get_squad_occupancy
-if (not _G.__hzHookInstalledV3) or ((os.time() - (tonumber(_G.__hzHeroWarnTs or 0) or 0)) >= 3600) or (UIUtil and ((type(UIUtil.ShowTipsId) == 'function' and UIUtil.ShowTipsId ~= _G.__hzWrapShowTipsIdMain) or (type(UIUtil.ShowTips) == 'function' and UIUtil.ShowTips ~= _G.__hzWrapShowTipsMain) or (type(UIUtil.ShowCommonDialog) == 'function' and UIUtil.ShowCommonDialog ~= _G.__hzWrapShowCommonDialogMain))) or (CommonDialog and type(CommonDialog.Open) == 'function' and CommonDialog.Open ~= _G.__hzWrapCommonDialogOpen) then
+if (not _G.__hzHookInstalledV4) or ((os.time() - (tonumber(_G.__hzHeroWarnTs or 0) or 0)) >= 3600) or (UIUtil and ((type(UIUtil.ShowTipsId) == 'function' and UIUtil.ShowTipsId ~= _G.__hzWrapShowTipsIdMain) or (type(UIUtil.ShowTips) == 'function' and UIUtil.ShowTips ~= _G.__hzWrapShowTipsMain) or (type(UIUtil.ShowCommonDialog) == 'function' and UIUtil.ShowCommonDialog ~= _G.__hzWrapShowCommonDialogMain))) or (CommonDialog and type(CommonDialog.Open) == 'function' and CommonDialog.Open ~= _G.__hzWrapCommonDialogOpen) then
   if UIUtil or CommonDialog then pcall(_hzB.install_popup_logger) end
 end
 """
@@ -2323,20 +2383,30 @@ def _eval_json(cd: Any, pid: int, lua_body: str, timeout: float = 8.0) -> dict[s
     with _HZ_BRIDGE_LOCK:
         is_bootstrapped = cache_key in _HZ_BOOTSTRAPPED_TARGETS
 
+    retry_timeout = max(float(timeout or 8.0), 10.0)
     if is_bootstrapped:
         lua = _LUA_COMMON_SHIM + "\n" + lua_body
         ok, raw = cd.frida_eval_lua(pid, lua, timeout=timeout)
+        if not ok and "lua tick timeout" in str(raw).lower():
+            time.sleep(0.6)
+            ok, raw = cd.frida_eval_lua(pid, lua, timeout=retry_timeout)
         if ok and isinstance(raw, str) and raw.strip() == "__HZ_NEED_BOOTSTRAP__":
             _invalidate_pid_ctime_cache(pid)
             with _HZ_BRIDGE_LOCK:
                 _HZ_BOOTSTRAPPED_TARGETS.pop(cache_key, None)
             lua_full = _LUA_COMMON_BOOTSTRAP + "\n" + lua_body
             ok, raw = cd.frida_eval_lua(pid, lua_full, timeout=timeout)
+            if not ok and "lua tick timeout" in str(raw).lower():
+                time.sleep(0.6)
+                ok, raw = cd.frida_eval_lua(pid, lua_full, timeout=retry_timeout)
             if ok and not (isinstance(raw, str) and raw.strip() == "__HZ_NEED_BOOTSTRAP__"):
                 _mark_hz_bootstrapped(cd, cache_key)
     else:
         lua = _LUA_COMMON_BOOTSTRAP + "\n" + lua_body
         ok, raw = cd.frida_eval_lua(pid, lua, timeout=timeout)
+        if not ok and "lua tick timeout" in str(raw).lower():
+            time.sleep(0.6)
+            ok, raw = cd.frida_eval_lua(pid, lua, timeout=retry_timeout)
         if ok and not (isinstance(raw, str) and raw.strip() == "__HZ_NEED_BOOTSTRAP__"):
             _mark_hz_bootstrapped(cd, cache_key)
 
@@ -5636,7 +5706,9 @@ if collectRes and bm.OneClickResourceCollection then
   out.resources_collected = true
 end
 
-local nowMs = _get_player_snapshot().serverSec * 1000
+local snap_bu = _get_player_snapshot()
+local nowMs = (tonumber(snap_bu and snap_bu.serverSec or 0) or 0) * 1000
+local unlockForms = tonumber(snap_bu and (snap_bu.unlockFormations or snap_bu.unlock_formations) or 0) or 0
 out.serverSec = math.floor(nowMs / 1000)
 -- Flush any finished building upgrades stuck in state~=0 while on World scene
 local finishedCount = 0
@@ -5713,6 +5785,12 @@ local function _can_upgrade_now(uuid)
   if tonumber(b.updateTime or 0) > 0 then return false, b, 0 end
   local bItemId = tonumber(b.itemId or 0) or 0
   if busyBuildingTypes[bItemId] then return false, b, 0 end
+  -- Guard locked Formation buildings (Formation II=793000, III=794000, IV=795000) against unlockFormations
+  if unlockForms > 0 then
+    if bItemId == 793000 and unlockForms < 2 then return false, b, 0 end
+    if bItemId == 794000 and unlockForms < 3 then return false, b, 0 end
+    if bItemId == 795000 and unlockForms < 4 then return false, b, 0 end
+  end
   if bm.isReachMax and bm:isReachMax(uuid) then return false, b, 0 end
   local nextTime = _get_next_lv_time(b)
   if nextTime <= 0 then return false, b, 0 end
@@ -5844,11 +5922,16 @@ if b then
     end)
   end
 end
-return _enc({{ ok = true, started = started, state = b and tonumber(b.state or 0) or -1, level = b and tonumber(b.level or 0) or -1, updateTime = b and tonumber(b.updateTime or 0) or 0, serverSec = tonumber(snap.serverSec or 0) or 0 }})
+return _enc({{ ok = true, upgrade_started = started, started = started, state = b and tonumber(b.state or 0) or 0, level = b and tonumber(b.level or 0) or -1, updateTime = b and tonumber(b.updateTime or 0) or 0, serverSec = tonumber(snap.serverSec or 0) or 0 }})
 """
         vres = _eval_json(cd, pid, verify_lua, timeout=6.0)
         res["verified"] = vres
-        if vres.get("ok") and not vres.get("started"):
+        upgrade_ok = bool(
+            vres.get("upgrade_started")
+            or (isinstance(vres.get("started"), bool) and vres.get("started"))
+            or int(vres.get("state") or 0) != 0
+        )
+        if vres.get("ok") and not upgrade_ok:
             res["ok"] = False
             res["action"] = "upgrade_rejected"
             res["reason"] = "server_rejected_upgrade"
@@ -11396,11 +11479,14 @@ return _enc(out)
                         battle_skipped = True
                         skips_triggered += 1
 
+                prev_ch = int(sent_res.get("prev_ch") or sent_res.get("prev_camp_ch") or 0)
                 prev_camp_lvl = int(sent_res.get("prev_camp_lvl") or sent_res.get("prev_lvl") or 0)
                 prev_camp_ch = int(sent_res.get("prev_camp_ch") or sent_res.get("prev_ch") or 0)
                 prev_unlock = int(sent_res.get("prev_unlock_lev") or 0)
+                is_quick_fight = bool(sent_res.get("is_quick_fight"))
                 chk: dict[str, Any] = {}
-                poll_deadline = time.time() + (3.0 if sent_res.get("is_quick_fight") else 6.5)
+                poll_start = time.time()
+                poll_deadline = poll_start + (3.0 if is_quick_fight else 6.5)
                 while True:
                     time.sleep(0.45)
                     check_lua = (
@@ -11435,21 +11521,36 @@ return _enc(out)
                     cur_l = int(chk.get("cur_lvl") or 0)
                     cur_u = int(chk.get("cur_unlock_lev") or 0)
                     cur_cc = int(chk.get("cur_camp_ch") or 0)
-                    if cur_l > prev_camp_lvl or cur_u > prev_unlock or cur_cc > prev_camp_ch or chk.get("failed_this_period"):
+                    cur_ch = int(chk.get("cur_ch") or 0)
+                    if (
+                        cur_l > prev_camp_lvl
+                        or cur_u > prev_unlock
+                        or cur_cc > prev_camp_ch
+                        or cur_ch > prev_ch
+                        or chk.get("failed_this_period")
+                    ):
                         break
-                    if not chk.get("in_bl") and time.time() + 1.0 < poll_deadline:
-                        # Settled in non-battle or quick-fight completed
-                        break
-                    if time.time() >= poll_deadline:
+                    now_poll = time.time()
+                    if not chk.get("in_bl") and now_poll + 1.0 < poll_deadline:
+                        if not is_quick_fight or (now_poll - poll_start) >= 1.8:
+                            # Settled in non-battle or quick-fight completed
+                            break
+                    if now_poll >= poll_deadline:
                         break
 
-                if not sent_res.get("is_quick_fight"):
+                if not is_quick_fight:
                     _ensure_exited_pve_cleanly(cd, pid)
 
                 new_camp_lvl = int(chk.get("cur_lvl") or 0)
                 new_unlock = int(chk.get("cur_unlock_lev") or 0)
                 new_camp_ch = int(chk.get("cur_camp_ch") or 0)
-                advanced = (new_camp_lvl > prev_camp_lvl) or (new_unlock > prev_unlock) or (new_camp_ch > prev_camp_ch)
+                new_ch = int(chk.get("cur_ch") or 0)
+                advanced = (
+                    (new_camp_lvl > prev_camp_lvl)
+                    or (new_unlock > prev_unlock)
+                    or (new_camp_ch > prev_camp_ch)
+                    or (new_ch > prev_ch)
+                )
                 failed_now = bool(chk.get("failed_this_period")) or not advanced
                 combined_tips = (sent_res.get("in_game_tips") or []) + (chk.get("in_game_tips") or [])
 
@@ -19251,6 +19352,3029 @@ def _load_bot_mine_melee_module() -> Any:
                 return mod
 
 
+# ---------------------------------------------------------------------------
+# Universal Season 1+ Catalog, World Events Schedule & Weekly Lucky Number
+# ---------------------------------------------------------------------------
+
+SEASON_THEMES_BY_PLAYSET: dict[int, dict[str, Any]] = {
+    1: {
+        "theme_id": 1,
+        "theme_key": "clash_of_thrones",
+        "world_season_id": 1,
+        "official_tab": "UIseason_tab_S1",
+        "official_label": "S1: Clash of Thrones",
+        "theme_name": "Clash of Thrones",
+        "biome": "Pre-Season Wasteland",
+        "resistance_building": "",
+        "generator_building": "",
+        "primary_resources": ["Zent", "Food", "Wood", "Steel"],
+        "theme_categories": ["battle_pass_ground", "present_and_lucky"],
+        "key_mechanics": [
+            "Neutral Cities Lv.1 to Lv.6 capture progression",
+            "State Chronicles milestones and Territory Triumph",
+            "First Capital Clash and Cross-State opening",
+        ],
+        "tips": [
+            "Establish state-wide NAP before the first Capital Clash so active alliances retain power for SvS.",
+            "Double-dip upgrades inside 08:00-12:00 and 20:00-00:00 Apocalypse Time (10:00-14:00 and 22:00-02:00 UTC) Golden Windows.",
+        ],
+    },
+    2: {
+        "theme_id": 2,
+        "theme_key": "wastes_watcher",
+        "world_season_id": 2,
+        "official_tab": "UIseason_tab_S2",
+        "official_label": "S2: Wastes Watcher",
+        "theme_name": "Wastes Watcher",
+        "biome": "Scorched Desert",
+        "resistance_building": "Virus Lab",
+        "generator_building": "Crystal Factory / Cactus Farm",
+        "primary_resources": ["Sandsouls", "Sapphires", "Cactus Fruit"],
+        "theme_categories": [
+            "season_pass",
+            "battle_pass_ground",
+            "season_weekly_pass",
+            "season_week_buff",
+            "season_influence",
+            "season_trial",
+            "present_and_lucky",
+        ],
+        "key_mechanics": [
+            "Virus Resistance gate on contaminated desert tiles and creeps",
+            "Season Influence (Force) stage chests and daily supplies",
+            "Season Mastery Battle and Support trees",
+            "Clash for Glory alliance war (Mon Target Lock, Tue War Day)",
+        ],
+        "tips": [
+            "Upgrade Virus Lab first to clear higher-level desert tiles without heavy infection casualties.",
+            "Claim free daily Season Weekly Pass chests, Weekly Buff chests, and Season Influence boxes.",
+        ],
+    },
+    3: {
+        "theme_id": 3,
+        "theme_key": "everfrost_era",
+        "world_season_id": 3,
+        "official_tab": "UIseason_tab_S3",
+        "official_label": "S3: Everfrost Era",
+        "theme_name": "Everfrost Era",
+        "biome": "Polar / Arctic Ice",
+        "resistance_building": "Bio Lab",
+        "generator_building": "Smart Greenhouse",
+        "primary_resources": ["Frost Cores", "Iceblooms", "Zazz Snowman"],
+        "theme_categories": [
+            "season_pass",
+            "battle_pass_ground",
+            "season_weekly_pass",
+            "season_week_buff",
+            "season_influence",
+            "season_trial",
+            "snowman_mania",
+            "present_and_lucky",
+        ],
+        "key_mechanics": [
+            "Bio Lab Virus Resistance against Snow Leopards and Frostbanes",
+            "Daily Frost Core cap, Snowman Mania tasks and milestone chests",
+            "Arctic Ice Pit fishing and Wandering Yeti roaming rallies",
+            "Trade Hubs Mon/Wed/Fri 11:00-12:00 UTC-2 (13:00-14:00 UTC)",
+        ],
+        "tips": [
+            "Prioritize Bio Lab upgrades before seasonal combat buildings to keep resistance ahead of tile targets.",
+            "Collect Snowman Mania bubble tasks, level rewards, and record chests daily for free progression.",
+        ],
+    },
+    4: {
+        "theme_id": 4,
+        "theme_key": "dinosaur_origin",
+        "world_season_id": 4,
+        "official_tab": "UIseason_tab_S4",
+        "official_label": "S4: Dinosaur Origin",
+        "theme_name": "Dinosaur Origin",
+        "biome": "Prehistoric Rainforest",
+        "resistance_building": "Resistance Lab",
+        "generator_building": "Fernleaf Nursery",
+        "primary_resources": ["Dino Scales", "Fernleaf", "Ancient Dino Eggs", "Fossils"],
+        "theme_categories": [
+            "season_pass",
+            "battle_pass_ground",
+            "season_weekly_pass",
+            "season_week_buff",
+            "season_influence",
+            "season_trial",
+            "fossil_album",
+            "present_and_lucky",
+        ],
+        "key_mechanics": [
+            "Resistance Lab and Fernleaf Nursery progression",
+            "Fossil Album collection and stage milestone chests",
+            "Hatch of Legends, Ancient Dinosaur bosses, and Dinosaur Siege",
+            "Trade Hubs Mon/Wed/Fri 11:00-12:00 UTC-2 (13:00-14:00 UTC)",
+        ],
+        "tips": [
+            "Claim Fossil Album book and stage rewards as soon as new specimens unlock.",
+            "Coordinate Dinosaur Siege wave reinforcements for weaker alliance HQs.",
+        ],
+    },
+    5: {
+        "theme_id": 5,
+        "theme_key": "moonlit_elegy",
+        "world_season_id": 5,
+        "official_tab": "UIseason_tab_S5",
+        "official_label": "S5: Moonlit Elegy",
+        "theme_name": "Moonlit Elegy",
+        "biome": "Gothic Eternal Night",
+        "resistance_building": "Serum Lab",
+        "generator_building": "Shadow Spring",
+        "primary_resources": ["Sanguine Crystals", "Holy Water", "Demon Stones", "Moon Tokens"],
+        "theme_categories": [
+            "season_pass",
+            "battle_pass_ground",
+            "season_weekly_pass",
+            "season_week_buff",
+            "season_influence",
+            "season_trial",
+            "moonlit_chests",
+            "present_and_lucky",
+        ],
+        "key_mechanics": [
+            "Serum Lab Virus Resistance against Werewolves and Succubi",
+            "Night Falls cycles at 00:00, 08:00, 16:00 UTC-2 (02:00, 10:00, 18:00 UTC)",
+            "Moonlight Card Collection and Favor Level chests",
+            "Night Sacrifice and Endless Night alliance rallies",
+        ],
+        "tips": [
+            "Track daily Demon Stone and Moonlight Voucher caps so no free event shop currency is missed.",
+            "Claim Moonlight Collection Favor Level chests as soon as they turn claimable.",
+        ],
+    },
+    6: {
+        "theme_id": 6,
+        "theme_key": "archipelago_frontier",
+        "world_season_id": 6,
+        "official_tab": "UIseason_tab_S6",
+        "official_label": "S6: Archipelago Frontier",
+        "theme_name": "Archipelago Frontier",
+        "biome": "16-Island Archipelago (1600x1600)",
+        "resistance_building": "Seasonal Lab",
+        "generator_building": "Island Harbors",
+        "primary_resources": ["Seasonal Crystals", "Island Supplies"],
+        "theme_categories": [
+            "season_pass",
+            "battle_pass_ground",
+            "season_weekly_pass",
+            "season_week_buff",
+            "season_influence",
+            "season_trial",
+            "present_and_lucky",
+        ],
+        "key_mechanics": [
+            "16-Island 1600x1600 Archipelago map",
+            "Universal Season Pass, Season Weekly Pass, Mastery, and Season Influence chests",
+        ],
+        "tips": [
+            "Claim all free Season Pass tiers, Season Weekly Pass daily chests, and Season Influence boxes daily.",
+        ],
+    },
+}
+
+SEASON_CATALOG: dict[int, dict[str, Any]] = {
+    (tid - 1): {
+        **copy.deepcopy(tdef),
+        "season_int": tid - 1,
+        "player_season_number": tid - 1,
+        "player_season_label": (
+            f"Pre-Season: {tdef['theme_name']}"
+            if tid == 1
+            else f"{tdef['theme_name']} ({tdef['biome']})"
+        ),
+    }
+    for tid, tdef in SEASON_THEMES_BY_PLAYSET.items()
+}
+
+LUCKY_ROSE_BUFFS: tuple[dict[str, Any], ...] = (
+    {
+        "number": 1,
+        "label": "Construction Speed",
+        "bonus": "+20%",
+        "buff": "Construction Speed +20%",
+        "hours": 2,
+        "category": "build",
+        "dialog_id": "912737",
+        "tip": "Stack with Sophia, Secretary of Construction, and Building Mastery before activating.",
+    },
+    {
+        "number": 2,
+        "label": "Troop Load",
+        "bonus": "+15%",
+        "buff": "Troop Load +15%",
+        "hours": 24,
+        "category": "economy",
+        "dialog_id": "912743",
+        "tip": "Ideal for full-day high-tier resource gathering and tile sweeps.",
+    },
+    {
+        "number": 3,
+        "label": "Gathering Speed",
+        "bonus": "+30%",
+        "buff": "Gathering Speed +30%",
+        "hours": 24,
+        "category": "economy",
+        "dialog_id": "912741",
+        "tip": "Pair with gathering marches ahead of Shelter Upgrade day.",
+    },
+    {
+        "number": 4,
+        "label": "Alliance Assist",
+        "bonus": "+120s",
+        "buff": "Alliance Assist +120s",
+        "hours": 24,
+        "category": "alliance",
+        "dialog_id": "900527",
+        "tip": "Boosts every Alliance Help click across big HQ and tech timers.",
+    },
+    {
+        "number": 5,
+        "label": "Research Speed",
+        "bonus": "+20%",
+        "buff": "Research Speed +20%",
+        "hours": 2,
+        "category": "research",
+        "dialog_id": "912739",
+        "tip": "Queue multi-day Lab upgrades right after activating this buff.",
+    },
+    {
+        "number": 6,
+        "label": "Alliance Assist",
+        "bonus": "+120s",
+        "buff": "Alliance Assist +120s",
+        "hours": 24,
+        "category": "alliance",
+        "dialog_id": "900527",
+        "tip": "Extra timer shave on every ally help click for 24 hours.",
+    },
+    {
+        "number": 7,
+        "label": "Troop ATK",
+        "bonus": "+10%",
+        "buff": "Troop ATK +10%",
+        "hours": 2,
+        "category": "combat",
+        "dialog_id": "912735",
+        "tip": "Save for SvS Capital rallies, Canyon Clash, or Enemy Buster.",
+    },
+    {
+        "number": 8,
+        "label": "Construction Speed",
+        "bonus": "+20%",
+        "buff": "Construction Speed +20%",
+        "hours": 2,
+        "category": "build",
+        "dialog_id": "912737",
+        "tip": "Pop immediately before starting HQ 31-35 or Lab upgrades.",
+    },
+    {
+        "number": 9,
+        "label": "Research Speed",
+        "bonus": "+20%",
+        "buff": "Research Speed +20%",
+        "hours": 2,
+        "category": "research",
+        "dialog_id": "912739",
+        "tip": "Ideal for Age of Science (Wednesday VS) Valor Medal pushes.",
+    },
+    {
+        "number": 10,
+        "label": "Troop ATK",
+        "bonus": "+10%",
+        "buff": "Troop ATK +10%",
+        "hours": 2,
+        "category": "combat",
+        "dialog_id": "912735",
+        "tip": "Activate right before Capital descent or major boss hits.",
+    },
+)
+
+LUCKY_ROSE_ACTIVATION_RULES: tuple[str, ...] = (
+    "Send the exact weekly lucky count (1-10) of Yellow Roses in a single gift to another player.",
+    "Splitting the count across multiple gifts does NOT trigger the buff.",
+    "Only Yellow Roses trigger the weekly lucky buff; red and pink roses do not count.",
+    "The buff activates on the sender only; resets every Monday 00:00 Apocalypse Time (02:00 UTC).",
+)
+
+LUCKY_ROSE_VERIFIED_HISTORY: tuple[dict[str, Any], ...] = (
+    {"week_start": "2026-10-19", "lucky_number": 4, "buff": "Alliance Assist +120s (24h)", "verified_by": "Verified after Monday 02:00 UTC reset"},
+    {"week_start": "2026-10-26", "lucky_number": 3, "buff": "Gathering Speed +30% (24h)", "verified_by": "Verified after Monday 02:00 UTC reset"},
+    {"week_start": "2026-11-02", "lucky_number": 7, "buff": "Troop ATK +10% (2h)", "verified_by": "Verified after Monday 02:00 UTC reset"},
+    {"week_start": "2026-11-09", "lucky_number": 5, "buff": "Research Speed +20% (2h)", "verified_by": "Verified after Monday 02:00 UTC reset"},
+    {"week_start": "2026-11-16", "lucky_number": 9, "buff": "Research Speed +20% (2h)", "verified_by": "Verified after Monday 02:00 UTC reset"},
+    {"week_start": "2026-11-23", "lucky_number": 2, "buff": "Troop Load +15% (24h)", "verified_by": "Verified after Monday 02:00 UTC reset"},
+)
+
+ALLIANCE_DUEL_SCHEDULE: tuple[dict[str, Any], ...] = (
+    {
+        "day": 1,
+        "dow_mon0": 0,
+        "dow_sun0": 1,
+        "weekday": "Monday",
+        "theme": "Modded Vehicle Boost",
+        "vs_points": 1,
+        "fp_overlap_theme": "Mod Vehicle Boost",
+        "key_tasks": "Golden Wrenches, Modification Blueprints, Vehicle Mod Chests, stacked Sunday Radar tasks, Boomer rallies",
+        "co_events": "Mine Cave Melee (Day 1), Clash for Glory Target Lock (02:30-01:00 UTC), Seasonal Trade Hubs (13:00-14:00 UTC)",
+        "tip": "Wait for 08:00-12:00 or 20:00-00:00 UTC-2 (10:00-14:00 / 22:00-02:00 UTC) Golden Windows before dumping Wrenches.",
+    },
+    {
+        "day": 2,
+        "dow_mon0": 1,
+        "dow_sun0": 2,
+        "weekday": "Tuesday",
+        "theme": "Shelter Upgrade",
+        "vs_points": 2,
+        "fp_overlap_theme": "Shelter Upgrade",
+        "key_tasks": "Finish staged HQ/building upgrades, Construction Speedups, Refugee Recruitment Tickets, Orange Bounty Missions (5x)",
+        "co_events": "Clash for Glory War Day, Mine Cave Melee (Day 2), Canyon Clash Vote",
+        "tip": "Pair Sophia 5-Star + Secretary of Construction (+15% / +3,600s) + Lucky Rose build buff before popping speedups.",
+    },
+    {
+        "day": 3,
+        "dow_mon0": 2,
+        "dow_sun0": 3,
+        "weekday": "Wednesday",
+        "theme": "Age of Science",
+        "vs_points": 2,
+        "fp_overlap_theme": "Age of Science",
+        "key_tasks": "Spend Valor Medals and Badges on tech trees, Research Speedups, Orange Intercity Trade Trucks (5x), Radar",
+        "co_events": "Canyon Clash Registration, Seasonal Trade Hubs (13:00-14:00 UTC)",
+        "tip": "Take Secretary of Research (+15% / +3,600s) before starting badge-heavy tech nodes in Golden Windows.",
+    },
+    {
+        "day": 4,
+        "dow_mon0": 3,
+        "dow_sun0": 4,
+        "weekday": "Thursday",
+        "theme": "Hero Initiative",
+        "vs_points": 2,
+        "fp_overlap_theme": "Hero Initiative",
+        "key_tasks": "Prime Recruitment Tickets, Hero Fragments, Exclusive Weapon parts, Hero EXP, Skill Books, Power Cores, Alloy",
+        "co_events": "Canyon Clash Matchmaking",
+        "tip": "Check live Full Preparedness tasks before burning fragments or cores; FP Hero Initiative focuses mainly on EXP and Prime Recruits.",
+    },
+    {
+        "day": 5,
+        "dow_mon0": 4,
+        "dow_sun0": 5,
+        "weekday": "Friday",
+        "theme": "Holistic Growth / Army Expansion",
+        "vs_points": 2,
+        "fp_overlap_theme": "Army Expansion",
+        "key_tasks": "Troop promotion (T8->T9->T10), Training Speedups, flexible Building + Research completions, Radar refresh",
+        "co_events": "Canyon Clash Battle Day, Seasonal Trade Hubs (13:00-14:00 UTC)",
+        "tip": "Pre-stage barracks queues so promotions finish inside the 10:00-14:00 or 22:00-02:00 UTC Golden Windows.",
+    },
+    {
+        "day": 6,
+        "dow_mon0": 5,
+        "dow_sun0": 6,
+        "weekday": "Saturday",
+        "theme": "Enemy Buster",
+        "vs_points": 4,
+        "fp_overlap_theme": "Mixed / Combat",
+        "key_tasks": "PvP unit defeats, SvS / Capital Clash rallies, Healing Speedups, or 24h Peace Shield discipline",
+        "co_events": "SvS / Capital Clash (12:00 UTC peak)",
+        "tip": "Shield all farm accounts at least 10 minutes before Saturday 02:00 UTC transition.",
+    },
+    {
+        "day": 0,
+        "dow_mon0": 6,
+        "dow_sun0": 0,
+        "weekday": "Sunday",
+        "theme": "Recovery & Prep Day",
+        "vs_points": 0,
+        "fp_overlap_theme": "Rotating Tasks",
+        "key_tasks": "Weekly VS settlement; stack Radar tasks, stage builds/tech/troops for Monday, prep Lucky Yellow Rose",
+        "co_events": "Furylord 4x Daily, Full Preparedness, Weekly Reset Countdown",
+        "tip": "Hold Golden Wrenches and completed Sunday Radar tasks until Monday 02:00 UTC for instant VS Day 1 points.",
+    },
+)
+
+FULL_PREPAREDNESS_SLOTS: tuple[dict[str, Any], ...] = (
+    {"slot": 1, "start_hour_apoc": 0, "end_hour_apoc": 4, "apoc_window": "00:00 - 04:00 UTC-2", "utc_window": "02:00 - 06:00 UTC", "is_golden_overlap": False, "note": "Rotation 1 (3 activity chests)"},
+    {"slot": 2, "start_hour_apoc": 4, "end_hour_apoc": 8, "apoc_window": "04:00 - 08:00 UTC-2", "utc_window": "06:00 - 10:00 UTC", "is_golden_overlap": False, "note": "Rotation 2 (3 activity chests)"},
+    {"slot": 3, "start_hour_apoc": 8, "end_hour_apoc": 12, "apoc_window": "08:00 - 12:00 UTC-2", "utc_window": "10:00 - 14:00 UTC", "is_golden_overlap": True, "note": "Golden Window 1 (Overlaps VS Duel Theme)"},
+    {"slot": 4, "start_hour_apoc": 12, "end_hour_apoc": 16, "apoc_window": "12:00 - 16:00 UTC-2", "utc_window": "14:00 - 18:00 UTC", "is_golden_overlap": False, "note": "Rotation 4 (3 activity chests)"},
+    {"slot": 5, "start_hour_apoc": 16, "end_hour_apoc": 20, "apoc_window": "16:00 - 20:00 UTC-2", "utc_window": "18:00 - 22:00 UTC", "is_golden_overlap": False, "note": "Rotation 5 (3 activity chests)"},
+    {"slot": 6, "start_hour_apoc": 20, "end_hour_apoc": 24, "apoc_window": "20:00 - 24:00 UTC-2", "utc_window": "22:00 - 02:00 UTC", "is_golden_overlap": True, "note": "Golden Window 2 (Overlaps VS Duel Theme)"},
+)
+
+FURYLORD_DAILY_SLOTS: tuple[dict[str, Any], ...] = (
+    {"round": 1, "start_hour_apoc": 0, "end_hour_apoc": 3, "apoc_window": "00:00 - 03:00 UTC-2", "utc_window": "02:00 - 05:00 UTC"},
+    {"round": 2, "start_hour_apoc": 6, "end_hour_apoc": 9, "apoc_window": "06:00 - 09:00 UTC-2", "utc_window": "08:00 - 11:00 UTC"},
+    {"round": 3, "start_hour_apoc": 12, "end_hour_apoc": 15, "apoc_window": "12:00 - 15:00 UTC-2", "utc_window": "14:00 - 17:00 UTC"},
+    {"round": 4, "start_hour_apoc": 18, "end_hour_apoc": 21, "apoc_window": "18:00 - 21:00 UTC-2", "utc_window": "20:00 - 23:00 UTC"},
+)
+
+WORLD_CLOCK_ZONES: tuple[dict[str, Any], ...] = (
+    {"id": "apocalypse", "label": "Apocalypse", "code": "UTC-2", "tz": "Etc/GMT+2", "offset_hours": -2.0, "featured": True},
+    {"id": "utc", "label": "UTC", "code": "UTC", "tz": "UTC", "offset_hours": 0.0, "featured": False},
+    {"id": "pacific", "label": "Pacific", "code": "US", "tz": "America/Los_Angeles", "offset_hours": -8.0, "featured": False},
+    {"id": "eastern", "label": "Eastern", "code": "US", "tz": "America/New_York", "offset_hours": -5.0, "featured": False},
+    {"id": "london", "label": "London", "code": "UK", "tz": "Europe/London", "offset_hours": 0.0, "featured": False},
+    {"id": "istanbul", "label": "Istanbul", "code": "TR", "tz": "Europe/Istanbul", "offset_hours": 3.0, "featured": False},
+    {"id": "india", "label": "India", "code": "IN", "tz": "Asia/Kolkata", "offset_hours": 5.5, "featured": False},
+    {"id": "jakarta", "label": "Jakarta", "code": "ID", "tz": "Asia/Jakarta", "offset_hours": 7.0, "featured": False},
+    {"id": "tokyo", "label": "Tokyo", "code": "JP", "tz": "Asia/Tokyo", "offset_hours": 9.0, "featured": False},
+    {"id": "sydney", "label": "Sydney", "code": "AU", "tz": "Australia/Sydney", "offset_hours": 11.0, "featured": False},
+)
+
+CANYON_CLASH_OBJECTIVES: tuple[dict[str, Any], ...] = (
+    {"id": "10010", "name": "Military Base (2x)", "coords": "(456,518) / (482,544)", "open_sec": 600, "first_ally_pts": 2700, "tick_ally_pts": 1800, "notes": "Opens at 10m; highest per-minute points plus major combat buffs."},
+    {"id": "10000", "name": "Field Hospital (2x)", "coords": "(475,475) / (525,525)", "open_sec": 0, "first_ally_pts": 1800, "tick_ally_pts": 1200, "notes": "Open at start; speeds battlefield healing and lowers cost."},
+    {"id": "10050", "name": "Water Refinery (12x)", "coords": "12 perimeter nodes", "open_sec": 0, "first_ally_pts": 900, "tick_ally_pts": 600, "notes": "Sweep perimeter nodes early with small squads for steady ticks."},
+    {"id": "10060", "name": "Canyon Captain (Boss)", "coords": "(544,456)", "open_sec": 300, "first_ally_pts": 900, "tick_ally_pts": 600, "notes": "Spawns at 5m, 15m, 25m; grants +50% capture speed and +50% alliance points for 300s."},
+    {"id": "10020", "name": "Energy Station", "coords": "(500,500)", "open_sec": 0, "first_ally_pts": 0, "tick_ally_pts": 0, "notes": "Spawns Energy Cells every 20m; escort to your Alliance Beacon."},
+)
+
+TYRANT_CHECKLIST: tuple[str, ...] = (
+    "Recall all gathering and stray marches at least 5 minutes before the 15-minute Tyrant attack window.",
+    "Lead rallies with your strongest damage formation; fill existing rallies bottom-up.",
+    "Enable Engage Offline if unavailable so your squad still participates.",
+    "Primary dependable Steel source for HQ 31+ progression.",
+)
+
+ZOMBIE_SIEGE_CHECKLIST: tuple[str, ...] = (
+    "Peace shields do NOT block Zombie Siege waves; do not waste shields.",
+    "Station your single strongest hero formation on your Wall and recall all marches.",
+    "2 failed defenses knock your HQ out (~1h 45m, 30 waves total).",
+    "Knocked-out HQs should immediately reinforce surviving alliance members in waves 15-30.",
+)
+
+# Strictly forbidden spend/IAP RPC identifiers that must NEVER appear in seasonal_dailies claim Lua
+FORBIDDEN_SEASONAL_SPEND_TOKENS: tuple[str, ...] = (
+    "BuyBattlePassLevel",
+    "SeasonWeekCardBuy",
+    "BuyCommonShopGoods",
+    "BuyInDiscountShop",
+    "LuckyRollLottery",
+    "MoonlightCollectionLottery",
+    "MoonlightCollectionDonate",
+    "SendLikeGift",
+    "RoseSend",
+    "MasteryLearn",
+    "MasteryUseSkill",
+    "ResetPoint",
+)
+
+
+def format_duration_compact(seconds: int | float) -> str:
+    """Format a duration in seconds into compact human-readable form (e.g. '1d 4h 12m' or '42m 10s')."""
+    total = max(0, int(seconds or 0))
+    if total == 0:
+        return "0s"
+    days = total // 86400
+    hours = (total % 86400) // 3600
+    mins = (total % 3600) // 60
+    secs = total % 60
+    parts: list[str] = []
+    if days > 0:
+        parts.append(f"{days}d")
+    if hours > 0 or days > 0:
+        parts.append(f"{hours}h")
+    if mins > 0 or hours > 0 or days > 0:
+        parts.append(f"{mins}m")
+    if days == 0 and hours == 0:
+        parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+def get_apocalypse_clock(now_utc_ts: float | None = None) -> dict[str, Any]:
+    """Compute deterministic Last Z UTC and Apocalypse (UTC-2 / Etc/GMT+2) clocks and reset countdowns."""
+    ts = float(now_utc_ts if now_utc_ts is not None else time.time())
+    utc_dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    apoc_tz = timezone(timedelta(hours=-2))
+    apoc_dt = utc_dt.astimezone(apoc_tz)
+
+    # Python weekday(): 0=Mon .. 6=Sun; dow_sun0: 0=Sun, 1=Mon .. 6=Sat
+    dow_mon0 = apoc_dt.weekday()
+    dow_sun0 = (dow_mon0 + 1) % 7
+    weekday_names = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+    weekday_name = weekday_names[dow_mon0]
+
+    secs_into_day = apoc_dt.hour * 3600 + apoc_dt.minute * 60 + apoc_dt.second
+    sec_until_daily = max(0, 86400 - secs_into_day)
+    next_daily_utc = utc_dt + timedelta(seconds=sec_until_daily)
+
+    week_start_apoc = apoc_dt.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=dow_mon0)
+    week_start_utc = week_start_apoc.astimezone(timezone.utc)
+    next_weekly_utc = week_start_utc + timedelta(days=7)
+    sec_until_weekly = max(0, int((next_weekly_utc - utc_dt).total_seconds()))
+    week_key = week_start_apoc.strftime("%Y-%m-%d")
+
+    world_zones: list[dict[str, Any]] = []
+    try:
+        from zoneinfo import ZoneInfo  # Python 3.9+
+    except Exception:
+        ZoneInfo = None  # type: ignore[assignment]
+
+    for z in WORLD_CLOCK_ZONES:
+        z_dt = None
+        if ZoneInfo is not None:
+            try:
+                z_dt = utc_dt.astimezone(ZoneInfo(str(z["tz"])))
+            except Exception:
+                z_dt = None
+        if z_dt is None:
+            z_dt = utc_dt.astimezone(timezone(timedelta(hours=float(z["offset_hours"]))))
+        world_zones.append({
+            "id": z["id"],
+            "label": z["label"],
+            "code": z["code"],
+            "time": z_dt.strftime("%H:%M"),
+            "date": z_dt.strftime("%a %b %d"),
+            "featured": bool(z.get("featured", False)),
+        })
+
+    return {
+        "now_utc_ts": round(ts, 3),
+        "utc_iso": utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "utc_label": utc_dt.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "apoc_iso": apoc_dt.strftime("%Y-%m-%dT%H:%M:%S-02:00"),
+        "apoc_label": apoc_dt.strftime("%Y-%m-%d %H:%M:%S UTC-2"),
+        "apoc_date": apoc_dt.strftime("%Y-%m-%d"),
+        "apoc_hour": int(apoc_dt.hour),
+        "apoc_minute": int(apoc_dt.minute),
+        "apoc_second": int(apoc_dt.second),
+        "apoc_weekday": weekday_name,
+        "dow_mon0": dow_mon0,
+        "dow_sun0": dow_sun0,
+        "apocalypse_week_key": week_key,
+        "daily_reset_utc": "02:00:00 UTC",
+        "daily_reset_apoc": "00:00:00 UTC-2",
+        "seconds_until_daily_reset": sec_until_daily,
+        "daily_reset_countdown": format_duration_compact(sec_until_daily),
+        "next_daily_reset_utc_iso": next_daily_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "weekly_reset_utc": "Monday 02:00:00 UTC",
+        "weekly_reset_apoc": "Monday 00:00:00 UTC-2",
+        "seconds_until_weekly_reset": sec_until_weekly,
+        "weekly_reset_countdown": format_duration_compact(sec_until_weekly),
+        "next_weekly_reset_utc_iso": next_weekly_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "world_zones": world_zones,
+    }
+
+
+def resolve_season_profile(
+    season_int: int | None = None,
+    config_season: int | None = None,
+    world_season_id: int | None = None,
+    season_key: str = "",
+    season_show_name: str = "",
+    is_season_open: bool | None = None,
+    *,
+    cur_ser_season: int | None = None,
+    activity_season: int | None = None,
+    build_season: int | None = None,
+    quest_season: int | None = None,
+    play_type: int | None = None,
+    show_icon: str = "",
+    season_show_title: str = "",
+    active_event_categories: dict[str, Any] | list[str] | set[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve chronological bracket Season Number and active Theme Playset (1..6) independently across rotated server brackets."""
+    def _to_int_or_none(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    # 1) Resolve Chronological Bracket Season Number (0=Pre-Season, 1=Season 1, 2=Season 2, 3=Season 3, ...)
+    resolved_int: int | None = None
+    css_i = _to_int_or_none(cur_ser_season)
+    si_i = _to_int_or_none(season_int)
+    cs_i = _to_int_or_none(config_season)
+
+    if css_i is not None and 1 <= css_i <= 20:
+        resolved_int = css_i
+    elif css_i == 0 and (si_i is None or si_i == 0) and (cs_i is None or cs_i == 0):
+        resolved_int = 0
+
+    if resolved_int is None:
+        for cand in (si_i, cs_i):
+            if cand is not None and 0 <= cand <= 20:
+                resolved_int = cand
+                break
+
+    ws_i = _to_int_or_none(world_season_id)
+    if resolved_int is None and ws_i is not None:
+        resolved_int = 0 if ws_i <= 0 else max(0, ws_i - 1)
+
+    if resolved_int is None and season_key:
+        sk = str(season_key).strip().lower()
+        key_map = {
+            "pre_season_1": 0,
+            "season_1": 0,
+            "season_2": 1,
+            "season_3": 2,
+            "season_4": 3,
+            "season_5": 4,
+            "season_6": 5,
+        }
+        resolved_int = key_map.get(sk)
+
+    if resolved_int is None:
+        resolved_int = 0
+
+    # Localize show_name / show_title if numeric dialog IDs
+    show_clean = str(season_show_name or "").strip()
+    if show_clean.isdigit():
+        loc_show = _localize_id(show_clean)
+        if loc_show and loc_show != show_clean:
+            show_clean = loc_show
+    title_clean = str(season_show_title or "").strip()
+    if title_clean.isdigit():
+        loc_title = _localize_id(title_clean)
+        if loc_title and loc_title != title_clean:
+            title_clean = loc_title
+
+    # 2) Independently resolve Active Theme Playset (theme_id 1..6) using Priorities A-E
+    theme_id: int | None = None
+
+    # Priority A: Pre-Season explicitly closed -> Clash of Thrones (1)
+    if resolved_int == 0 and is_season_open is False:
+        theme_id = 1
+
+    # Priority B: Explicit name match in season_show_name / season_show_title
+    if theme_id is None:
+        combined_name = f"{show_clean} {title_clean}".strip().lower()
+        if combined_name:
+            if any(tok in combined_name for tok in ("everfrost", "frost", "snow", "polar", "arctic")):
+                theme_id = 3
+            elif any(tok in combined_name for tok in ("wastes", "desert", "sand")):
+                theme_id = 2
+            elif any(tok in combined_name for tok in ("dino", "origin", "jurassic", "fossil")):
+                theme_id = 4
+            elif any(tok in combined_name for tok in ("moon", "elegy", "gothic", "sanguine")):
+                theme_id = 5
+            elif any(tok in combined_name for tok in ("archipelago", "island")):
+                theme_id = 6
+            elif "throne" in combined_name:
+                theme_id = 1
+
+    # Priority C: Live playset ID from activity_season, world_season_id, play_type, build_season, quest_season, or show_icon
+    if theme_id is None:
+        for cand_raw in (activity_season, world_season_id, play_type, build_season, quest_season):
+            cand_i = _to_int_or_none(cand_raw)
+            if cand_i is not None and 1 <= cand_i <= 6:
+                theme_id = cand_i
+                break
+
+    icon_clean = str(show_icon or "").strip()
+    if theme_id is None and icon_clean:
+        m_icon = re.search(r"season[_-]?([1-6])", icon_clean.lower())
+        if m_icon:
+            theme_id = int(m_icon.group(1))
+
+    # Priority D: Active theme event act_id > 0 (snowman_mania -> 3, fossil_album -> 4, moonlit_chests -> 5)
+    if theme_id is None and active_event_categories is not None:
+        if isinstance(active_event_categories, dict):
+            sm_cat = active_event_categories.get("snowman_mania")
+            fa_cat = active_event_categories.get("fossil_album")
+            ml_cat = active_event_categories.get("moonlit_chests")
+            if isinstance(sm_cat, dict) and (_to_int_or_none(sm_cat.get("act_id")) or 0) > 0:
+                theme_id = 3
+            elif isinstance(fa_cat, dict) and (_to_int_or_none(fa_cat.get("act_id")) or 0) > 0:
+                theme_id = 4
+            elif isinstance(ml_cat, dict) and (_to_int_or_none(ml_cat.get("act_id")) or 0) > 0:
+                theme_id = 5
+        elif isinstance(active_event_categories, (list, tuple, set)):
+            act_set = {str(x).strip().lower() for x in active_event_categories}
+            if "snowman_mania" in act_set:
+                theme_id = 3
+            elif "fossil_album" in act_set:
+                theme_id = 4
+            elif "moonlit_chests" in act_set:
+                theme_id = 5
+
+    # Priority E: Offline fallback when only chronological season_int is known
+    if theme_id is None:
+        theme_id = min(6, max(1, resolved_int + 1))
+
+    theme_def = SEASON_THEMES_BY_PLAYSET.get(theme_id, SEASON_THEMES_BY_PLAYSET[1])
+    prof = copy.deepcopy(theme_def)
+    prof["season_int"] = resolved_int
+    prof["player_season_number"] = resolved_int
+    prof["theme_id"] = theme_id
+    prof["theme_key"] = str(theme_def["theme_key"])
+    prof["theme_name"] = str(theme_def["theme_name"])
+    prof["theme_categories"] = list(theme_def.get("theme_categories") or [])
+    prof["world_season_id"] = ws_i if (ws_i is not None and ws_i > 0) else theme_id
+    prof["official_tab"] = f"UIseason_tab_S{theme_id}"
+    prof["official_label"] = f"S{theme_id}: {prof['theme_name']}"
+    prof["season_show_name"] = show_clean
+    prof["show_icon"] = icon_clean
+    pt_i = _to_int_or_none(play_type)
+    prof["play_type"] = pt_i if (pt_i is not None and pt_i > 0) else None
+    prof["is_pre_season"] = bool(resolved_int == 0)
+    prof["is_season_open"] = bool(is_season_open) if is_season_open is not None else (resolved_int > 0)
+    prof["bracket_rotated"] = bool(resolved_int > 0 and theme_id != resolved_int + 1)
+    dyn_label = (
+        f"Pre-Season: {prof['theme_name']}"
+        if resolved_int == 0
+        else f"Season {resolved_int}: {prof['theme_name']}"
+    )
+    prof["player_season_label"] = dyn_label
+    prof["badge_text"] = dyn_label
+    return prof
+
+
+def build_lucky_number_payload(
+    now_utc_ts: float | None = None,
+    cache_state: dict[str, Any] | None = None,
+    live_probes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build deterministic + live-augmented Lucky Number of the Week (1-10 Weekly Lucky Yellow Rose) payload."""
+    clock = get_apocalypse_clock(now_utc_ts)
+    week_key = clock["apocalypse_week_key"]
+    cstate = dict(cache_state) if isinstance(cache_state, dict) else {}
+
+    buff_by_num = {int(b["number"]): dict(b) for b in LUCKY_ROSE_BUFFS}
+
+    # Merge verified history with any user/live persisted history
+    hist_by_week: dict[str, dict[str, Any]] = {}
+    for entry in LUCKY_ROSE_VERIFIED_HISTORY:
+        wk = str(entry["week_start"])
+        hist_by_week[wk] = dict(entry)
+    for entry in (cstate.get("history") or []):
+        if isinstance(entry, dict) and entry.get("week_start"):
+            num = int(entry.get("lucky_number") or entry.get("number") or 0)
+            if 1 <= num <= 10:
+                b_info = buff_by_num[num]
+                hist_by_week[str(entry["week_start"])] = {
+                    "week_start": str(entry["week_start"]),
+                    "lucky_number": num,
+                    "buff": f"{b_info['buff']} ({b_info['hours']}h)",
+                    "verified_by": str(entry.get("verified_by") or "Confirmed in HeinZ Hub"),
+                }
+
+    # Live client probe overrides/augments current week
+    live_detected_num: int | None = None
+    live_client_statuses: list[dict[str, Any]] = []
+    for lp in (live_probes or []):
+        if not isinstance(lp, dict):
+            continue
+        det_n = lp.get("detected_lucky_number")
+        try:
+            det_i = int(det_n) if det_n is not None else 0
+        except (TypeError, ValueError):
+            det_i = 0
+        if 1 <= det_i <= 10 and live_detected_num is None:
+            live_detected_num = det_i
+        live_client_statuses.append({
+            "label": str(lp.get("label") or "Client"),
+            "pid": lp.get("pid"),
+            "present_open": bool(lp.get("present_open", False)),
+            "roses_sent_today": int(lp.get("roses_sent_today") or 0),
+            "active_buff_detected": bool(lp.get("active_buff_detected", False)),
+            "active_buff_label": str(lp.get("active_buff_label") or ""),
+            "active_buff_remain_sec": int(lp.get("active_buff_remain_sec") or 0),
+            "detected_lucky_number": det_i if 1 <= det_i <= 10 else None,
+            "daily_gift_claimable": bool(lp.get("daily_gift_claimable", False)),
+        })
+
+    # Determine active weekly number priority:
+    # 1) Live client detected number for this week
+    # 2) Cached confirmed number matching current week_key
+    # 3) Verified history matching exact week_key
+    # 4) Unconfirmed (number=None, buff=None) while exposing prior week in last_known_number
+    current_num: int | None = None
+    source = "unconfirmed"
+    verified_by = "Awaiting confirmation after Monday 02:00 UTC reset"
+    is_confirmed_this_week = False
+
+    if live_detected_num is not None:
+        current_num = live_detected_num
+        source = "live_client"
+        verified_by = "Auto-detected from active Lucky Rose buff on attached client"
+        is_confirmed_this_week = True
+    elif str(cstate.get("week_key") or "") == week_key:
+        try:
+            cn = int(cstate.get("confirmed_number") or 0)
+        except (TypeError, ValueError):
+            cn = 0
+        if 1 <= cn <= 10:
+            current_num = cn
+            source = str(cstate.get("confirmed_source") or "cached_confirmed")
+            verified_by = str(cstate.get("verified_by") or "Confirmed for current Apocalypse week")
+            is_confirmed_this_week = True
+
+    if current_num is None and week_key in hist_by_week:
+        current_num = int(hist_by_week[week_key]["lucky_number"])
+        source = "verified_history"
+        verified_by = str(hist_by_week[week_key].get("verified_by") or "Verified weekly log")
+        is_confirmed_this_week = True
+
+    last_confirmed_entry: dict[str, Any] | None = None
+    last_known_number: int | None = None
+    last_known_week_start = ""
+    last_known_buff: dict[str, Any] | None = None
+    sorted_hist = sorted(hist_by_week.values(), key=lambda x: str(x.get("week_start") or ""), reverse=True)
+    if sorted_hist:
+        last_confirmed_entry = sorted_hist[0]
+        lk_num = int(last_confirmed_entry.get("lucky_number") or 0)
+        if 1 <= lk_num <= 10:
+            last_known_number = lk_num
+            last_known_week_start = str(last_confirmed_entry.get("week_start") or "")
+            last_known_buff = copy.deepcopy(buff_by_num[lk_num])
+        if current_num is None and last_known_number is not None:
+            source = "unconfirmed"
+            verified_by = f"Awaiting confirmation for week {week_key} (last week {last_known_week_start} was #{last_known_number})"
+
+    failed_raw = cstate.get("failed_numbers") if str(cstate.get("week_key") or "") == week_key else []
+    failed_nums = sorted({
+        int(x) for x in (failed_raw or [])
+        if isinstance(x, (int, float, str)) and str(x).isdigit() and 1 <= int(x) <= 10
+    })
+
+    active_buff = copy.deepcopy(buff_by_num[current_num]) if (is_confirmed_this_week and current_num is not None and current_num in buff_by_num) else None
+    if current_num is not None and is_confirmed_this_week and week_key not in hist_by_week:
+        sorted_hist.insert(0, {
+            "week_start": week_key,
+            "lucky_number": current_num,
+            "buff": f"{active_buff['buff']} ({active_buff['hours']}h)" if active_buff else "",
+            "verified_by": verified_by,
+        })
+
+    return {
+        "title": "Lucky Number of the Week (Yellow Rose)",
+        "week_key": week_key,
+        "number": current_num if is_confirmed_this_week else None,
+        "is_confirmed_this_week": is_confirmed_this_week,
+        "status": "confirmed" if is_confirmed_this_week else "awaiting_confirmation",
+        "source": source,
+        "verified_by": verified_by,
+        "buff": active_buff,
+        "last_known_number": last_known_number,
+        "last_known_week_start": last_known_week_start,
+        "last_known_buff": last_known_buff,
+        "next_reset_utc_iso": clock["next_weekly_reset_utc_iso"],
+        "next_reset_countdown": clock["weekly_reset_countdown"],
+        "seconds_until_reset": clock["seconds_until_weekly_reset"],
+        "failed_numbers": failed_nums,
+        "all_buffs": [dict(b) for b in LUCKY_ROSE_BUFFS],
+        "history": sorted_hist[:12],
+        "activation_rules": list(LUCKY_ROSE_ACTIVATION_RULES),
+        "live_clients": live_client_statuses,
+    }
+
+
+def build_deterministic_world_events_schedule(
+    now_utc_ts: float | None = None,
+    live_events: dict[str, Any] | None = None,
+    active_season_int: int | None = None,
+) -> dict[str, Any]:
+    """Build deterministic UTC/Apocalypse weekly world event schedule augmented with live client telemetry."""
+    clock = get_apocalypse_clock(now_utc_ts)
+    live = dict(live_events) if isinstance(live_events, dict) else {}
+    dow_mon0 = int(clock["dow_mon0"])  # 0=Mon .. 6=Sun
+    apoc_hour = int(clock["apoc_hour"])
+    secs_into_day = apoc_hour * 3600 + int(clock["apoc_minute"]) * 60 + int(clock["apoc_second"])
+
+    # 1) Alliance Duel (VS)
+    vs_days: list[dict[str, Any]] = []
+    today_vs: dict[str, Any] = dict(ALLIANCE_DUEL_SCHEDULE[0])
+    for d in ALLIANCE_DUEL_SCHEDULE:
+        item = dict(d)
+        item["is_today"] = (int(d["dow_mon0"]) == dow_mon0)
+        if item["is_today"]:
+            today_vs = item
+        vs_days.append(item)
+
+    live_vs = live.get("alliance_duel") if isinstance(live.get("alliance_duel"), dict) else {}
+    vs_is_rest = (dow_mon0 == 6)
+    vs_active = bool(live_vs.get("open")) if "open" in live_vs else (not vs_is_rest)
+    alliance_duel = {
+        "active": vs_active,
+        "is_rest_day": vs_is_rest,
+        "current_day": int(live_vs.get("day") or today_vs["day"]),
+        "weekday": today_vs["weekday"],
+        "theme": str(live_vs.get("theme") or today_vs["theme"]),
+        "vs_points": int(today_vs["vs_points"]),
+        "fp_overlap_theme": today_vs["fp_overlap_theme"],
+        "key_tasks": today_vs["key_tasks"],
+        "co_events": today_vs["co_events"],
+        "tip": today_vs["tip"],
+        "total_weekly_points": 13,
+        "next_reset_countdown": clock["daily_reset_countdown"],
+        "seconds_until_reset": clock["seconds_until_daily_reset"],
+        "live_augmented": bool(live_vs),
+        "live_cur_score": int(live_vs.get("cur_score") or 0),
+        "live_max_score": int(live_vs.get("max_score") or 0),
+        "days": vs_days,
+    }
+
+    # 2) Full Preparedness (6 x 4h slots starting 00:00 UTC-2 = 02:00 UTC)
+    cur_fp_idx = min(5, max(0, apoc_hour // 4))
+    next_fp_boundary_sec = (cur_fp_idx + 1) * 4 * 3600
+    sec_until_next_fp = max(0, next_fp_boundary_sec - secs_into_day)
+    live_fp = live.get("full_preparedness") if isinstance(live.get("full_preparedness"), dict) else {}
+
+    fp_slots: list[dict[str, Any]] = []
+    for idx, slot_def in enumerate(FULL_PREPAREDNESS_SLOTS):
+        s_item = dict(slot_def)
+        if idx == cur_fp_idx:
+            s_item["status"] = "live_now"
+            s_item["countdown_sec"] = sec_until_next_fp
+            s_item["countdown_label"] = f"Ends in {format_duration_compact(sec_until_next_fp)}"
+        elif idx > cur_fp_idx:
+            starts_in = max(0, int(slot_def["start_hour_apoc"]) * 3600 - secs_into_day)
+            s_item["status"] = "upcoming"
+            s_item["countdown_sec"] = starts_in
+            s_item["countdown_label"] = f"Starts in {format_duration_compact(starts_in)}"
+        else:
+            s_item["status"] = "completed"
+            s_item["countdown_sec"] = 0
+            s_item["countdown_label"] = "Completed"
+        if s_item["is_golden_overlap"]:
+            s_item["expected_theme"] = today_vs["fp_overlap_theme"]
+        else:
+            s_item["expected_theme"] = "Rotating Theme"
+        fp_slots.append(s_item)
+
+    cur_fp_slot = fp_slots[cur_fp_idx]
+    next_fp_slot = fp_slots[(cur_fp_idx + 1) % 6]
+    full_preparedness = {
+        "current_slot_index": cur_fp_idx,
+        "current_slot": cur_fp_slot,
+        "next_slot": next_fp_slot,
+        "is_golden_window": bool(cur_fp_slot["is_golden_overlap"]),
+        "seconds_until_next_rotation": sec_until_next_fp,
+        "next_rotation_countdown": format_duration_compact(sec_until_next_fp),
+        "live_augmented": bool(live_fp),
+        "live_theme": str(live_fp.get("theme") or (today_vs["fp_overlap_theme"] if cur_fp_slot["is_golden_overlap"] else "Rotating Theme")),
+        "live_cur_score": int(live_fp.get("cur_score") or 0),
+        "live_max_score": int(live_fp.get("max_score") or 0),
+        "live_score_labels": list(live_fp.get("score_labels") or []),
+        "slots": fp_slots,
+    }
+
+    # 3) Furylord (4 daily 3h windows at 00-03, 06-09, 12-15, 18-21 UTC-2)
+    live_fl = live.get("furylord") if isinstance(live.get("furylord"), dict) else {}
+    fl_status = "upcoming"
+    fl_cd = 0
+    fl_window_apoc = ""
+    fl_window_utc = ""
+    fl_round = 1
+    for slot in FURYLORD_DAILY_SLOTS:
+        s_sec = int(slot["start_hour_apoc"]) * 3600
+        e_sec = int(slot["end_hour_apoc"]) * 3600
+        if s_sec <= secs_into_day < e_sec:
+            fl_status = "live_now"
+            fl_cd = e_sec - secs_into_day
+            fl_window_apoc = slot["apoc_window"]
+            fl_window_utc = slot["utc_window"]
+            fl_round = int(slot["round"])
+            break
+    if fl_status != "live_now":
+        next_fl = None
+        for slot in FURYLORD_DAILY_SLOTS:
+            s_sec = int(slot["start_hour_apoc"]) * 3600
+            if s_sec > secs_into_day:
+                next_fl = (slot, s_sec - secs_into_day)
+                break
+        if next_fl is None:
+            first_slot = FURYLORD_DAILY_SLOTS[0]
+            next_fl = (first_slot, 86400 - secs_into_day)
+        fl_window_apoc = next_fl[0]["apoc_window"]
+        fl_window_utc = next_fl[0]["utc_window"]
+        fl_round = int(next_fl[0]["round"])
+        fl_cd = int(next_fl[1])
+    if live_fl.get("open"):
+        fl_status = "live_now"
+
+    # Helper: seconds until target weekday (dow_mon0_target 0..6) at target apoc_hour
+    def _secs_until_weekday_hour(target_dow_mon0: int, target_hour_apoc: int = 0) -> int:
+        days_ahead = (target_dow_mon0 - dow_mon0) % 7
+        target_sec = days_ahead * 86400 + target_hour_apoc * 3600
+        if target_sec <= secs_into_day:
+            target_sec += 7 * 86400
+        return max(0, target_sec - secs_into_day)
+
+    # 4) Mine Cave Melee (Mon & Tue all day UTC-2)
+    live_mc = live.get("mine_cave_melee") if isinstance(live.get("mine_cave_melee"), dict) else {}
+    mc_active = bool(live_mc.get("open")) if "open" in live_mc else (dow_mon0 in (0, 1))
+    if mc_active:
+        mc_rem = (2 - dow_mon0) * 86400 - secs_into_day if dow_mon0 in (0, 1) else clock["seconds_until_daily_reset"]
+        mc_cd = max(0, mc_rem)
+        mc_cd_lbl = f"Ends in {format_duration_compact(mc_cd)}"
+    else:
+        mc_cd = _secs_until_weekday_hour(0, 0)
+        mc_cd_lbl = f"Next Mon in {format_duration_compact(mc_cd)}"
+
+    # 5) Canyon Clash (Mon-Tue Vote, Wed Reg, Thu Match, Fri Battle)
+    live_cc = live.get("canyon_clash") if isinstance(live.get("canyon_clash"), dict) else {}
+    cc_phases = {
+        0: ("upcoming", "Vote Day 1 (Mon-Tue)"),
+        1: ("upcoming", "Vote Day 2 (Mon-Tue)"),
+        2: ("upcoming", "Registration Day (Wed)"),
+        3: ("upcoming", "Matchmaking Day (Thu)"),
+        4: ("live_now", "Battle Day (Fri)"),
+        5: ("scheduled", "Off-Window (Next Vote Mon)"),
+        6: ("scheduled", "Off-Window (Next Vote Mon)"),
+    }
+    cc_status, cc_phase_lbl = cc_phases[dow_mon0]
+    if live_cc.get("open"):
+        cc_status = "live_now"
+    cc_cd = clock["seconds_until_daily_reset"] if dow_mon0 == 4 else _secs_until_weekday_hour(4, 0)
+    cc_cd_lbl = f"Battle ends in {format_duration_compact(cc_cd)}" if dow_mon0 == 4 else f"Battle Day in {format_duration_compact(cc_cd)}"
+
+    # 6) SvS / Capital Clash (Saturday peak 12:00 UTC = 10:00 UTC-2)
+    live_svs = live.get("capital_clash_svs") if isinstance(live.get("capital_clash_svs"), dict) else {}
+    svs_active = bool(live_svs.get("open")) if "open" in live_svs else (dow_mon0 == 5)
+    svs_cd = clock["seconds_until_daily_reset"] if dow_mon0 == 5 else _secs_until_weekday_hour(5, 10)
+    svs_cd_lbl = f"Active today ({format_duration_compact(svs_cd)} left)" if svs_active else f"Next Sat peak in {format_duration_compact(svs_cd)}"
+
+    # 7) Clash for Glory (Mon Target Lock, Tue War Day - seasonal)
+    live_gl = live.get("clash_for_glory") if isinstance(live.get("clash_for_glory"), dict) else {}
+    if live_gl.get("open") or dow_mon0 == 1:
+        gl_status = "live_now"
+        gl_badge = "War Day (Tue)"
+        gl_cd = clock["seconds_until_daily_reset"]
+        gl_cd_lbl = f"Ends in {format_duration_compact(gl_cd)}"
+    elif dow_mon0 == 0:
+        gl_status = "upcoming"
+        gl_badge = "Target Lock (Mon)"
+        gl_cd = clock["seconds_until_daily_reset"]
+        gl_cd_lbl = f"War Day in {format_duration_compact(gl_cd)}"
+    else:
+        gl_status = "scheduled"
+        gl_badge = "Weekly Mon-Tue"
+        gl_cd = _secs_until_weekday_hour(0, 0)
+        gl_cd_lbl = f"Target Lock in {format_duration_compact(gl_cd)}"
+
+    # 8) Tyrant & Zombie Siege (R4/R5 Alliance Scheduled + live detection)
+    live_ty = live.get("tyrant") if isinstance(live.get("tyrant"), dict) else {}
+    ty_open = bool(live_ty.get("open") or live_ty.get("in_battle"))
+    live_zs = live.get("zombie_siege") if isinstance(live.get("zombie_siege"), dict) else {}
+    zs_open = bool(live_zs.get("open"))
+
+    # 9) Lucky Discounter / Roulette / Lucky Chest
+    live_lk = live.get("lucky_events") if isinstance(live.get("lucky_events"), dict) else {}
+    lk_open = bool(live_lk.get("open"))
+
+    # 10) Seasonal Trade Hub (Mon/Wed/Fri 11:00-12:00 UTC-2 = 13:00-14:00 UTC)
+    trade_days = (0, 2, 4)
+    th_live = (dow_mon0 in trade_days) and (11 * 3600 <= secs_into_day < 12 * 3600)
+    if th_live:
+        th_cd = 12 * 3600 - secs_into_day
+        th_cd_lbl = f"Closes in {format_duration_compact(th_cd)}"
+    else:
+        th_cd = min(_secs_until_weekday_hour(d, 11) for d in trade_days)
+        th_cd_lbl = f"Opens in {format_duration_compact(th_cd)}"
+
+    world_events: list[dict[str, Any]] = [
+        {
+            "id": "alliance_duel",
+            "name": "Alliance Duel (VS)",
+            "category": "weekly_core",
+            "status": "live_now" if vs_active else "rest",
+            "badge": f"Day {alliance_duel['current_day']}: {alliance_duel['theme']}" if vs_active else "Sunday Prep",
+            "cadence": "Mon-Sat (Sun Rest)",
+            "window_apoc": "00:00 - 24:00 UTC-2",
+            "window_utc": "02:00 - 02:00 UTC",
+            "countdown_sec": clock["seconds_until_daily_reset"],
+            "countdown_label": f"Day reset in {clock['daily_reset_countdown']}",
+            "summary": alliance_duel["key_tasks"],
+            "tip": alliance_duel["tip"],
+            "live_augmented": bool(live_vs),
+            "live_data": live_vs,
+        },
+        {
+            "id": "full_preparedness",
+            "name": "Full Preparedness",
+            "category": "daily_rotation",
+            "status": "live_now",
+            "badge": f"Slot {cur_fp_idx + 1}/6 {'GOLDEN' if cur_fp_slot['is_golden_overlap'] else 'Active'}",
+            "cadence": "Every 4 hours (6 slots/day)",
+            "window_apoc": cur_fp_slot["apoc_window"],
+            "window_utc": cur_fp_slot["utc_window"],
+            "countdown_sec": sec_until_next_fp,
+            "countdown_label": f"Next slot in {format_duration_compact(sec_until_next_fp)}",
+            "summary": f"Active theme: {full_preparedness['live_theme']}. Golden overlaps at 10:00-14:00 & 22:00-02:00 UTC.",
+            "tip": "Pair timed builds, research, and training inside Golden Windows to double-dip VS and FP.",
+            "live_augmented": bool(live_fp),
+            "live_data": live_fp,
+        },
+        {
+            "id": "furylord",
+            "name": "Furylord",
+            "category": "world_boss",
+            "status": fl_status,
+            "badge": f"Round {fl_round}/4 LIVE" if fl_status == "live_now" else f"Next Round {fl_round}/4",
+            "cadence": "4x Daily (3h windows)",
+            "window_apoc": fl_window_apoc,
+            "window_utc": fl_window_utc,
+            "countdown_sec": fl_cd,
+            "countdown_label": (f"Ends in {format_duration_compact(fl_cd)}" if fl_status == "live_now" else f"Spawns in {format_duration_compact(fl_cd)}"),
+            "summary": "4 daily spawns at 02:00, 08:00, 14:00, and 20:00 UTC (Squad 1 x4 hits for damage chests).",
+            "tip": "Send Formation 1 during the 3-hour window to claim all 4 daily boss reward tiers.",
+            "live_augmented": bool(live_fl),
+            "live_data": live_fl,
+        },
+        {
+            "id": "tyrant",
+            "name": "The Tyrant",
+            "category": "alliance_boss",
+            "status": "live_now" if ty_open else "scheduled",
+            "badge": "LIVE RALLY WINDOW" if ty_open else "Alliance Scheduled",
+            "cadence": "Recurring Alliance Boss (15m attack)",
+            "window_apoc": "R4/R5 Scheduled",
+            "window_utc": "R4/R5 Scheduled",
+            "countdown_sec": int(live_ty.get("remain_sec") or 0),
+            "countdown_label": (f"Ends in {format_duration_compact(live_ty.get('remain_sec', 0))}" if ty_open and live_ty.get("remain_sec") else ("Active now" if ty_open else "Set by R4/R5")),
+            "summary": "15-minute alliance rally boss yielding high Steel for HQ 31+ progression.",
+            "tip": TYRANT_CHECKLIST[0],
+            "live_augmented": bool(live_ty),
+            "live_data": live_ty,
+        },
+        {
+            "id": "canyon_clash",
+            "name": "Canyon Clash",
+            "category": "alliance_war",
+            "status": cc_status,
+            "badge": cc_phase_lbl,
+            "cadence": "Weekly (Mon-Fri cycle)",
+            "window_apoc": "Mon-Tue Vote / Wed Reg / Thu Match / Fri Battle",
+            "window_utc": "Resets 02:00 UTC daily",
+            "countdown_sec": cc_cd,
+            "countdown_label": cc_cd_lbl,
+            "summary": "30v30 alliance battlefield with 7 map objectives (Military Bases, Field Hospitals, Refineries, Canyon Captain).",
+            "tip": "Secure Field Hospitals at 0m, Canyon Captain at 5m/15m/25m, and Military Bases at 10m.",
+            "live_augmented": bool(live_cc),
+            "live_data": live_cc,
+        },
+        {
+            "id": "capital_clash_svs",
+            "name": "SvS / Capital Clash",
+            "category": "cross_state",
+            "status": "live_now" if svs_active else "upcoming",
+            "badge": "KILL EVENT / CAPITAL DAY" if svs_active else "Saturday 12:00 UTC Peak",
+            "cadence": "Biweekly 14-day State Ruler cycle",
+            "window_apoc": "Sat 10:00 UTC-2 Peak",
+            "window_utc": "Sat 12:00 UTC Peak",
+            "countdown_sec": svs_cd,
+            "countdown_label": svs_cd_lbl,
+            "summary": "Cross-state Capital Clash and Enemy Buster (4 VS matchup points). Shield unshielded farms before 02:00 UTC.",
+            "tip": "Coordinate Mud Zone rallies and Capitol cannon coverage ahead of 12:00 UTC.",
+            "live_augmented": bool(live_svs),
+            "live_data": live_svs,
+        },
+        {
+            "id": "zombie_siege",
+            "name": "Zombie Siege",
+            "category": "alliance_defense",
+            "status": "live_now" if zs_open else "scheduled",
+            "badge": "ACTIVE WAVES" if zs_open else "30 Waves (Alliance Scheduled)",
+            "cadence": "Alliance R4/R5 Scheduled (~1h 45m)",
+            "window_apoc": "R4/R5 Scheduled",
+            "window_utc": "R4/R5 Scheduled",
+            "countdown_sec": int(live_zs.get("remain_sec") or 0),
+            "countdown_label": (f"Ends in {format_duration_compact(live_zs.get('remain_sec', 0))}" if zs_open and live_zs.get("remain_sec") else ("Active now" if zs_open else "Set by R4/R5")),
+            "summary": "30 waves of base defense; 2 failed defenses knock your HQ out. Peace shields do not block waves.",
+            "tip": ZOMBIE_SIEGE_CHECKLIST[1],
+            "live_augmented": bool(live_zs),
+            "live_data": live_zs,
+        },
+        {
+            "id": "mine_cave_melee",
+            "name": "Mine Cave Melee",
+            "category": "weekly_resource",
+            "status": "live_now" if mc_active else "upcoming",
+            "badge": "LIVE (Mon-Tue)" if mc_active else "Mon-Tue Weekly",
+            "cadence": "Monday & Tuesday (5 free daily detections)",
+            "window_apoc": "Mon 00:00 - Wed 00:00 UTC-2",
+            "window_utc": "Mon 02:00 - Wed 02:00 UTC",
+            "countdown_sec": mc_cd,
+            "countdown_label": mc_cd_lbl,
+            "summary": "Zero troop-loss Gold/XP & Crystal event mines with 5 free daily detections.",
+            "tip": "Target empty Lv7 mines via the Mining Event bot task to avoid PvP retaliation.",
+            "live_augmented": bool(live_mc),
+            "live_data": live_mc,
+        },
+        {
+            "id": "clash_for_glory",
+            "name": "Clash for Glory",
+            "category": "seasonal_war",
+            "status": gl_status,
+            "badge": gl_badge,
+            "cadence": "Weekly Seasonal (Mon Lock / Tue War)",
+            "window_apoc": "Mon Target Lock / Tue War",
+            "window_utc": "Resets 02:00 UTC",
+            "countdown_sec": gl_cd,
+            "countdown_label": gl_cd_lbl,
+            "summary": "Seasonal alliance stronghold battle (60m war window; destroy defending AC1 or hold to timeout).",
+            "tip": "Coordinate resistance builds and online turnout before Tuesday war declaration.",
+            "live_augmented": bool(live_gl),
+            "live_data": live_gl,
+        },
+        {
+            "id": "seasonal_trade_hub",
+            "name": "Seasonal Trade Hubs",
+            "category": "seasonal_economy",
+            "status": "live_now" if th_live else "upcoming",
+            "badge": "OPEN NOW" if th_live else "Mon / Wed / Fri",
+            "cadence": "Mon, Wed, Fri (1-hour window)",
+            "window_apoc": "11:00 - 12:00 UTC-2",
+            "window_utc": "13:00 - 14:00 UTC",
+            "countdown_sec": th_cd,
+            "countdown_label": th_cd_lbl,
+            "summary": "Limited seasonal exchange window for rare progression goods (Everfrost / Dinosaur+ seasons).",
+            "tip": "Prioritize Power Cores, Orange Hero Fragments, and Golden Wrenches over common RSS.",
+            "live_augmented": False,
+            "live_data": {"relevant_season": active_season_int is None or int(active_season_int) >= 2},
+        },
+        {
+            "id": "bounties_and_trucks",
+            "name": "Bounties & Intercity Trade Trucks",
+            "category": "daily_economy",
+            "status": "live_now",
+            "badge": "Daily Reset 02:00 UTC",
+            "cadence": "Daily (02:00 UTC reset)",
+            "window_apoc": "00:00 - 24:00 UTC-2",
+            "window_utc": "02:00 - 02:00 UTC",
+            "countdown_sec": clock["seconds_until_daily_reset"],
+            "countdown_label": f"Resets in {clock['daily_reset_countdown']}",
+            "summary": "4 personal Trade Trucks/day + Guild Bounties. Best VS 5x synergy: Tue (Bounties) and Wed (Trucks).",
+            "tip": "Lock Orange Bounties before refreshing and roll Orange Trucks on Wednesday Age of Science.",
+            "live_augmented": False,
+            "live_data": {},
+        },
+        {
+            "id": "lucky_discounter_roulette",
+            "name": "Lucky Discounter / Lucky Chest / Roulette",
+            "category": "rotating_store",
+            "status": "live_now" if lk_open else "scheduled",
+            "badge": "ACTIVE EVENT" if lk_open else "Rotating Calendar",
+            "cadence": "Rotating limited-time (daily freebies reset 02:00 UTC)",
+            "window_apoc": "Daily 00:00 UTC-2 free draw reset",
+            "window_utc": "Daily 02:00 UTC free draw reset",
+            "countdown_sec": clock["seconds_until_daily_reset"],
+            "countdown_label": f"Daily freebie reset in {clock['daily_reset_countdown']}",
+            "summary": "Lucky Discounter (10-90% off, guaranteed 90% at draws 5/9/18/32), Lucky Chest, and Hero Roulette.",
+            "tip": "Always collect daily free draws; Seasonal Dailies automatically grabs free daily Lucky Roll chests with zero spend.",
+            "live_augmented": bool(live_lk),
+            "live_data": live_lk,
+        },
+    ]
+
+    return {
+        "clock": clock,
+        "alliance_duel": alliance_duel,
+        "full_preparedness": full_preparedness,
+        "world_events": world_events,
+        "guides": {
+            "canyon_objectives": [dict(x) for x in CANYON_CLASH_OBJECTIVES],
+            "tyrant_checklist": list(TYRANT_CHECKLIST),
+            "zombie_siege_checklist": list(ZOMBIE_SIEGE_CHECKLIST),
+        },
+        "seasons_catalog": [copy.deepcopy(SEASON_CATALOG[k]) for k in sorted(SEASON_CATALOG.keys())],
+    }
+
+
+def inspect_seasonal_state(
+    cd: Any,
+    pid: int,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Strictly READ-ONLY inspection of Season 0-5+ telemetry, 10 free-claim categories, live events, and Lucky Rose buff state."""
+    lua = r"""
+local dc = DataCenter
+local out = {
+  ok = true,
+  read_only = true,
+  server_id = 0,
+  uid = '',
+  player_name = '',
+  hq_level = 0,
+  server_time = 0,
+  season_core = {
+    season = nil,
+    cur_ser_season = nil,
+    config_season = nil,
+    world_season = nil,
+    quest_season = nil,
+    build_season = nil,
+    activity_season = nil,
+    play_type = nil,
+    show_icon = '',
+    is_season_open = false,
+    is_season_activity_open = false,
+    is_using_season_asset = false,
+    cur_stage = 0,
+    season_stage = 0,
+    season_show_name = '',
+    season_show_title = '',
+    start_time = 0,
+    settle_time = 0,
+    end_time = 0,
+    duration_day = 0,
+    cur_week_index = 0,
+    all_weeks = 0,
+    fight_win_lv = 0,
+    monster_force = 0,
+  },
+  mastery = {
+    available = false,
+    level = 0,
+    exp = 0,
+    need_exp = 0,
+    rest_point = 0,
+    max_level = 0,
+    red_num = 0,
+    plan_index = 0,
+  },
+  buildings = {},
+  resources = {},
+  virus_resistance = 0,
+  categories = {
+    season_pass = { claimable_count = 0, act_ids = {}, level = 0, exp = 0, unlock = false, pass_red = 0, task_red = 0, challenge_red = 0, extra_claimable = false },
+    battle_pass_ground = { claimable_count = 0, act_ids = {} },
+    season_weekly_pass = { claimable_count = 0, free_claimable = 0, owned_claimable = 0, act_ids = {} },
+    season_week_buff = { claimable_count = 0, can_receive = false, has_buff = false, end_time = 0 },
+    season_influence = { claimable_count = 0, cur_stage = 0, stage_claimable = 0, daily_force_claimable = 0 },
+    season_trial = { claimable_count = 0, act_id = 0, red_count = 0, claimable_indices = {}, chronicle_joined_id = 0 },
+    snowman_mania = { claimable_count = 0, in_progress = false, act_id = 0, level = 0, task_red = 0, lv_red = 0, log_red = 0, claimable_levels = {} },
+    fossil_album = { claimable_count = 0, is_open = false, act_id = 0, red_count = 0, claimable_books = {}, claimable_stages = {} },
+    moonlit_chests = { claimable_count = 0, act_id = 0, has_red = false, claimable_levels = {} },
+    present_and_lucky = { claimable_count = 0, present_open = false, daily_claimable = false, claimable_levels = {}, lucky_roll_daily_act_ids = {} },
+  },
+  total_claimable = 0,
+  live_events = {},
+  lucky_number_probe = {
+    present_open = false,
+    roses_sent_today = 0,
+    active_buff_detected = false,
+    active_buff_label = '',
+    active_buff_remain_sec = 0,
+    detected_lucky_number = nil,
+    daily_gift_claimable = false,
+    egg_count = 0,
+  },
+  errors = {},
+}
+
+local function _num(v, d)
+  local n = tonumber(v)
+  if n == nil then return d or 0 end
+  return n
+end
+
+local curTime = os.time()
+pcall(function()
+  if UITimeManager and UITimeManager.GetInstance then
+    local tm = UITimeManager:GetInstance()
+    if tm then
+      local st = (tm.GetServerTime and tm:GetServerTime()) or (tm.GetServerSeconds and tm:GetServerSeconds()) or 0
+      if _num(st, 0) > 1000000000 then
+        curTime = _num(st, curTime)
+        if curTime > 100000000000 then curTime = math.floor(curTime / 1000) end
+      end
+    end
+  end
+end)
+out.server_time = curTime
+
+local function _is_same_server_day(tsA, tsB)
+  local a = _num(tsA, 0)
+  if a <= 0 then return false end
+  local okSame, resSame = pcall(function()
+    if UITimeManager and UITimeManager.GetInstance then
+      local tm = UITimeManager:GetInstance()
+      if tm and tm.IsSameDayForServer then
+        return tm:IsSameDayForServer(a, tsB)
+      end
+    end
+    return nil
+  end)
+  if okSame and type(resSame) == 'boolean' then return resSame end
+  local aSec = (a > 100000000000) and math.floor(a / 1000) or a
+  local bSec = (tsB > 100000000000) and math.floor(tsB / 1000) or tsB
+  return math.floor((aSec - 7200) / 86400) == math.floor((bSec - 7200) / 86400)
+end
+
+-- Player / Server basic identity
+pcall(function()
+  local snap = _get_player_snapshot()
+  if type(snap) == 'table' then
+    out.server_id = _num(snap.serverId or snap.selfServerId, 0)
+    out.uid = tostring(snap.uid or '')
+    out.player_name = tostring(snap.name or '')
+    out.hq_level = _num(snap.hqLv or snap.hqLevel or snap.mainCityLevel, 0)
+  end
+end)
+pcall(function()
+  local am = dc and dc.AccountManager
+  if am and out.server_id <= 0 then
+    out.server_id = _num(am.curServerId or am.serverId, 0)
+  end
+end)
+pcall(function()
+  local bm = dc and dc.BuildManager
+  if bm and out.hq_level <= 0 then
+    local mlv = _num(bm.MainLv, 0)
+    if mlv <= 0 and bm.GetMainCityLv then
+      mlv = _num(_safe_call(function() return bm:GetMainCityLv() end, 0), 0)
+    end
+    if mlv > 0 then out.hq_level = mlv end
+  end
+end)
+
+-- Active activities index
+local activeActs = {}
+local actMgr = dc and dc.ActivityListDataManager
+if actMgr then
+  for _, tblName in ipairs({'nowActivityList', 'activityList'}) do
+    local t = actMgr[tblName]
+    if type(t) == 'table' then
+      for k, a in pairs(t) do
+        local aid = _num((type(a) == 'table' and (a.id or a.activityId or a.key)) or k, 0)
+        if aid > 0 then
+          activeActs[aid] = (type(a) == 'table' and a) or { id = aid }
+        end
+      end
+    end
+  end
+end
+
+-- 1) SeasonDataManager core telemetry
+pcall(function()
+  local sdm = dc and dc.SeasonDataManager
+  if not sdm then return end
+  local sc = out.season_core
+  local function _try(fnName, fieldName)
+    if type(sdm[fnName]) == 'function' then
+      local okV, v = pcall(sdm[fnName], sdm)
+      if okV and v ~= nil then return v end
+    end
+    if fieldName and sdm[fieldName] ~= nil then return sdm[fieldName] end
+    return nil
+  end
+  local sVal = _try('GetSeason', 'season')
+  if sVal ~= nil then sc.season = _num(sVal, 0) end
+  local cssVal = _try('GetCurSerSeason', 'curSerSeason')
+  if cssVal ~= nil then sc.cur_ser_season = _num(cssVal, 0) end
+  local csVal = _try('GetConfigSeason', 'config_season')
+  if csVal ~= nil then sc.config_season = _num(csVal, 0) end
+  local wsVal = _try('GetWorldSeason', 'world_season')
+  if wsVal ~= nil then sc.world_season = _num(wsVal, 0) end
+  local qsVal = _try('GetQuestSeason', nil)
+  if qsVal ~= nil then sc.quest_season = _num(qsVal, 0) end
+  local bsVal = _try('GetBuildSeason', nil)
+  if bsVal ~= nil then sc.build_season = _num(bsVal, 0) end
+  local asVal = _try('GetActivitySeason', nil)
+  if asVal ~= nil then sc.activity_season = _num(asVal, 0) end
+  local ptVal = _try('GetSeasonPlayType', 'seasonPlayType')
+  if ptVal ~= nil then sc.play_type = _num(ptVal, 0) end
+  local siVal = _try('GetSeasonShowIcon', 'seasonShowIcon')
+  if siVal ~= nil then sc.show_icon = tostring(siVal) end
+  sc.is_season_open = _try('IsSeasonOpen', nil) and true or false
+  sc.is_season_activity_open = _try('IsSeasonActivityOpen', nil) and true or false
+  sc.is_using_season_asset = _try('IsUsingSeasonAsset', nil) and true or false
+  sc.cur_stage = _num(_try('GetCurStage', nil), 0)
+  sc.season_stage = _num(_try('GetSeasonStage', nil), 0)
+  local sn = _try('GetSeasonShowName', nil)
+  if sn ~= nil then sc.season_show_name = tostring(_resolve_loc_str(sn)) end
+  local st = _try('GetSeasonShowTitle', nil)
+  if st ~= nil then sc.season_show_title = tostring(_resolve_loc_str(st)) end
+  sc.start_time = _num(_try('GetSeasonStartTime', 'seasonStartTime'), 0)
+  if sc.start_time <= 0 then sc.start_time = _num(sdm.seasonStartTime or sdm.startTime, 0) end
+  sc.settle_time = _num(_try('GetSeasonSettleTime', 'settleTime'), 0)
+  if sc.settle_time <= 0 then sc.settle_time = _num(sdm.settleTime or sdm.seasonSettleTime, 0) end
+  sc.end_time = _num(_try('GetSeasonEndTime', 'endTime'), 0)
+  if sc.end_time <= 0 then sc.end_time = _num(sdm.endTime or sdm.seasonEndTime or sc.settle_time, 0) end
+  sc.duration_day = _num(_try('GetSeasonDurationDay', nil), 0)
+  sc.cur_week_index = _num(_try('GetCurSeasonWeekIndex', nil), 0)
+  sc.all_weeks = _num(_try('GetSeasonAllWeek', nil), 0)
+  sc.fight_win_lv = _num(_try('GetSeasonFightWinLv', nil), 0)
+  sc.monster_force = _num(_try('GetSeasonMonsterForce', nil), 0)
+end)
+
+-- 2) MasteryManager read-only telemetry
+pcall(function()
+  local mm = dc and dc.MasteryManager
+  if not mm then return end
+  local m = out.mastery
+  m.available = true
+  local md = (mm.GetData and _safe_call(function() return mm:GetData() end, nil)) or mm.data
+  if type(md) == 'table' then
+    m.level = _num(md.level or md.lv, 0)
+    m.exp = _num(md.exp, 0)
+    m.need_exp = _num(md.needExp, 0)
+    m.plan_index = _num(md.planIndex, 0)
+  end
+  if mm.GetRestPoint then m.rest_point = _num(_safe_call(function() return mm:GetRestPoint() end, 0), 0) end
+  if mm.GetSeasonMaxLevel then m.max_level = _num(_safe_call(function() return mm:GetSeasonMaxLevel() end, 0), 0) end
+  if mm.GetRedNum then m.red_num = _num(_safe_call(function() return mm:GetRedNum() end, 0), 0) end
+end)
+
+-- 3) Seasonal Buildings, Seasonal Bag Items & Virus Resistance read-only telemetry
+pcall(function()
+  local bm = dc and dc.BuildManager
+  local seenBldg = {}
+  local kwList = {'virus', 'bio lab', 'greenhouse', 'crystal', 'cactus', 'fernleaf', 'serum', 'shadow spring', 'resistance', 'land office', 'season', 'frost', 'dino', 'moon', 'sanguine', 'honor', 'altar', 'furnace', 'heater', 'mastery hall'}
+  local function _add_bldg(b, forceSeason)
+    if type(b) ~= 'table' then return end
+    local bType = _num(b.type or b.buildType or b.itemId or b.buildId, 0)
+    local bItem = _num(b.itemId or b.type or b.buildType or b.buildId, 0)
+    local lv = _num(b.level or b.lv, 0)
+    local rawName = tostring(b.name or '')
+    if rawName == '' and b.GetName then
+      rawName = tostring(_safe_call(function() return b:GetName() end, '') or '')
+    end
+    local locName = _resolve_loc_str(rawName)
+    if locName == '' and bItem > 0 then
+      local btm = dc and dc.BuildTemplateManager
+      if btm and btm.GetBuildingDesTemplate then
+        local dTpl = _safe_call(function() return btm:GetBuildingDesTemplate(bItem) end, nil)
+        if type(dTpl) == 'table' and dTpl.name ~= nil and tostring(dTpl.name) ~= '' then
+          locName = _resolve_loc_str(dTpl.name)
+        end
+      end
+    end
+    if locName == '' and bItem > 0 and LocalController and LocalController.instance then
+      local okLc, lc = pcall(function() return LocalController.instance() end)
+      if okLc and lc and lc.getLine then
+        local okLine, line = pcall(function() return lc:getLine('building', tostring(bItem)) end)
+        if okLine and type(line) == 'table' and line.name ~= nil and tostring(line.name) ~= '' then
+          locName = _resolve_loc_str(line.name)
+        elseif okLine and type(line) == 'string' and line ~= '' then
+          locName = _resolve_loc_str(line)
+        end
+      end
+    end
+    if locName == '' and (bItem == 320000 or bType == 320000) then
+      locName = 'Mastery Hall'
+    end
+    local nl = string.lower(locName)
+    local isSeasonal = forceSeason or (bItem == 320000) or (bType == 320000) or (bType >= 460000 and bType <= 499999) or (b.isSeason == true)
+    if not isSeasonal and nl ~= '' then
+      for _, kw in ipairs(kwList) do
+        if string.find(nl, kw, 1, true) then isSeasonal = true; break end
+      end
+    end
+    if isSeasonal then
+      local dedupKey = tostring(b.uuid or (tostring(bItem) .. ':' .. tostring(bType) .. ':' .. locName))
+      if not seenBldg[dedupKey] then
+        seenBldg[dedupKey] = true
+        table.insert(out.buildings, {
+          type = bType,
+          itemId = bItem,
+          name = (locName ~= '' and locName) or ('Building #' .. tostring(bItem > 0 and bItem or bType)),
+          level = lv,
+          state = _num(b.state, 0),
+        })
+        if string.find(nl, 'virus', 1, true) or string.find(nl, 'bio lab', 1, true) or string.find(nl, 'resistance', 1, true) or string.find(nl, 'serum', 1, true) then
+          out.virus_resistance = out.virus_resistance + (lv * 100)
+        end
+      end
+    end
+  end
+  if bm then
+    local builds = (bm.GetAllBuilds and _safe_call(function() return bm:GetAllBuilds() end, nil)) or nil
+    if type(builds) == 'table' then
+      for _, b in pairs(builds) do _add_bldg(b, false) end
+    end
+    if type(bm.allBuilding) == 'table' then
+      for _, b in pairs(bm.allBuilding) do _add_bldg(b, false) end
+    end
+  end
+  local ddm = dc and dc.DesertDataManager
+  if ddm and type(ddm.seasonBuildList) == 'table' then
+    for _, sb in pairs(ddm.seasonBuildList) do
+      if type(sb) == 'table' then
+        _add_bldg(sb, true)
+      elseif bm and bm.GetBuildingDataByUuid then
+        local bObj = _safe_call(function() return bm:GetBuildingDataByUuid(sb) end, nil)
+        if type(bObj) == 'table' then _add_bldg(bObj, true) end
+      end
+    end
+  end
+  if LuaEntry and LuaEntry.Effect and LuaEntry.Effect.GetGameEffect and EffectDefine then
+    for _, effName in ipairs({'SEASON_VIRUS_RESISTANCE', 'VIRUS_RESISTANCE', 'SEASON_RESISTANCE', 'APS_SEASON_RESISTANCE'}) do
+      if EffectDefine[effName] then
+        local ev = _num(_safe_call(function() return LuaEntry.Effect:GetGameEffect(EffectDefine[effName]) end, 0), 0)
+        if ev > 0 then out.virus_resistance = ev; break end
+      end
+    end
+  end
+end)
+
+-- 4) Category 1: SeasonPassManager (type 45, live seasonPassInfoDic / passDataDic)
+pcall(function()
+  local spm = dc and dc.SeasonPassManager
+  local cat = out.categories.season_pass
+  if not spm then return end
+  local seen = {}
+  local cands = {}
+  for _, dicName in ipairs({'seasonPassInfoDic', 'passDataDic'}) do
+    local dic = spm[dicName]
+    if type(dic) == 'table' then
+      for k, sp in pairs(dic) do
+        local aid = _num((type(sp) == 'table' and (sp.activityId or k)) or k, 0)
+        if aid > 0 and not seen[aid] then
+          seen[aid] = true
+          table.insert(cands, { aid = aid, raw = sp })
+        end
+      end
+    end
+  end
+  for aid, actObj in pairs(activeActs) do
+    if _num(actObj.type, 0) == 45 and not seen[aid] then
+      seen[aid] = true
+      table.insert(cands, { aid = aid, raw = nil })
+    end
+  end
+  for _, entry in ipairs(cands) do
+    local aid = entry.aid
+    table.insert(cat.act_ids, aid)
+    local pData = (spm.GetSeasonPassInfo and _safe_call(function() return spm:GetSeasonPassInfo(aid) end, nil)) or entry.raw
+    local pdRedNum = 0
+    if type(pData) == 'table' then
+      local curLv = (pData.CheckCurStageRewardLv and _num(_safe_call(function() return pData:CheckCurStageRewardLv() end, 0), 0)) or 0
+      if curLv <= 0 then curLv = _num(pData.level or pData.lv, 0) end
+      local curExp = (pData.GetCurScore and _num(_safe_call(function() return pData:GetCurScore() end, 0), 0)) or 0
+      if curExp <= 0 then curExp = _num(pData.exp or pData.score, 0) end
+      cat.level = math.max(cat.level, curLv)
+      cat.exp = math.max(cat.exp, curExp)
+      if pData.unlock or pData.isUnlock then cat.unlock = true end
+      if pData.GetPassRedCount then cat.pass_red = cat.pass_red + _num(_safe_call(function() return pData:GetPassRedCount() end, 0), 0) end
+      if pData.GetTaskRedCount then cat.task_red = cat.task_red + _num(_safe_call(function() return pData:GetTaskRedCount() end, 0), 0) end
+      if pData.GetChallengeRedCount then cat.challenge_red = cat.challenge_red + _num(_safe_call(function() return pData:GetChallengeRedCount() end, 0), 0) end
+      if pData.GetRedNum then pdRedNum = _num(_safe_call(function() return pData:GetRedNum() end, 0), 0) end
+      if pData.CanClaimExtraReward then
+        if _safe_call(function() return pData:CanClaimExtraReward() end, false) then cat.extra_claimable = true end
+      elseif pData.HasExtraRewardRed then
+        if _safe_call(function() return pData:HasExtraRewardRed() end, false) then cat.extra_claimable = true end
+      end
+    end
+    local totRed = spm.GetTotalRedCount and _num(_safe_call(function() return spm:GetTotalRedCount(aid) end, 0), 0) or 0
+    local subSum = cat.pass_red + cat.task_red + cat.challenge_red + (cat.extra_claimable and 1 or 0)
+    cat.claimable_count = math.max(cat.claimable_count, totRed, pdRedNum, subSum)
+  end
+end)
+
+-- 5) Category 2: ActBattlePassData / GroundPassManager
+pcall(function()
+  local abp = dc and dc.ActBattlePassData
+  local gpm = dc and dc.GroundPassManager
+  local cat = out.categories.battle_pass_ground
+  local seen = {}
+  local function _check_bp(aid, info)
+    if aid <= 0 or seen[aid] then return end
+    seen[aid] = true
+    local rc = 0
+    local hasRedFn = false
+    if abp and abp.GetActRed then
+      local rVal = _safe_call(function() return abp:GetActRed(aid) end, nil)
+      if rVal ~= nil then
+        hasRedFn = true
+        rc = _num(rVal, 0)
+      end
+    end
+    if not hasRedFn and type(info) == 'table' then
+      local bpLv = _num((type(info.battlePass) == 'table' and info.battlePass.level) or info.level, 0)
+      for _, st in pairs(info.stateInfo or {}) do
+        if type(st) == 'table' then
+          local stLv = _num(st.level, 0)
+          if stLv > 0 and stLv <= bpLv and _num(st.normalState, 0) == 0 then rc = rc + 1 end
+        end
+      end
+      for _, grp in pairs(info.taskList or info.taskArr or {}) do
+        if type(grp) == 'table' then
+          if grp.taskId ~= nil then
+            if _num(grp.state, 0) == 1 then rc = rc + 1 end
+          else
+            for _, t in pairs(grp) do
+              if type(t) == 'table' and _num(t.state, 0) == 1 then rc = rc + 1 end
+            end
+          end
+        end
+      end
+    end
+    if rc > 0 then
+      table.insert(cat.act_ids, aid)
+      cat.claimable_count = cat.claimable_count + rc
+    end
+  end
+  if abp and type(abp.list) == 'table' then
+    for k, info in pairs(abp.list) do
+      local aid = _num((type(info) == 'table' and (info.activityId or k)) or k, 0)
+      _check_bp(aid, info)
+    end
+  end
+  if gpm and gpm.GetCurrentBattlePassInfo then
+    local gInfo = _safe_call(function() return gpm:GetCurrentBattlePassInfo() end, nil)
+    if type(gInfo) == 'table' then
+      _check_bp(_num(gInfo.activityId or gInfo.id, 0), gInfo)
+    end
+  end
+end)
+
+-- 6) Category 3: ActSeasonWeekCardData (Free Daily Chest + Owned Active Pass)
+pcall(function()
+  local asw = dc and dc.ActSeasonWeekCardData
+  local cat = out.categories.season_weekly_pass
+  if not asw then return end
+  local lst = type(asw.list) == 'table' and asw.list or {}
+  for k, info in pairs(lst) do
+    local aid = _num((type(info) == 'table' and (info.activityId or k)) or k, 0)
+    if aid > 0 then
+      table.insert(cat.act_ids, aid)
+      local freeOk = false
+      local ownedOk = false
+      if type(info) == 'table' then
+        if info.lastReceiveFreeTime ~= nil then
+          freeOk = not _is_same_server_day(info.lastReceiveFreeTime, curTime)
+        end
+        local endT = _num(info.endTime, 0)
+        if endT > 100000000000 then endT = math.floor(endT / 1000) end
+        if endT > curTime and not _is_same_server_day(info.lastReceiveTime or 0, curTime) then
+          ownedOk = true
+        end
+      end
+      if not freeOk and not ownedOk and asw.GetActRed then
+        local r = _num(_safe_call(function() return asw:GetActRed(aid) end, 0), 0)
+        if r > 0 then freeOk = true end
+      end
+      if freeOk then cat.free_claimable = cat.free_claimable + 1 end
+      if ownedOk then cat.owned_claimable = cat.owned_claimable + 1 end
+    end
+  end
+  cat.claimable_count = cat.free_claimable + cat.owned_claimable
+end)
+
+-- 7) Category 4: SeasonWeekManager (Weekly Buff Milestone Chest)
+pcall(function()
+  local swm = dc and dc.SeasonWeekManager
+  local cat = out.categories.season_week_buff
+  if not swm then return end
+  local swData = swm.GetData and _safe_call(function() return swm:GetData() end, nil) or nil
+  if type(swData) == 'table' and swData.CanReceive then
+    cat.can_receive = _safe_call(function() return swData:CanReceive() end, false) and true or false
+  end
+  if swm.HasBuff then
+    cat.has_buff = _safe_call(function() return swm:HasBuff() end, false) and true or false
+  end
+  if swm.GetCurSeasonWeekEndTime then
+    cat.end_time = _num(_safe_call(function() return swm:GetCurSeasonWeekEndTime() end, 0), 0)
+  end
+  cat.claimable_count = cat.can_receive and 1 or 0
+end)
+
+-- 8) Category 5: DesertDataManager (Season Influence / Force - shared S1-S5)
+pcall(function()
+  local ddm = dc and dc.DesertDataManager
+  local cat = out.categories.season_influence
+  if not ddm then return end
+  if ddm.GetCurrentRewardStage then
+    cat.cur_stage = _num(_safe_call(function() return ddm:GetCurrentRewardStage() end, 0), 0)
+  end
+  if ddm.GetSeasonRewardList then
+    local rList = _safe_call(function() return ddm:GetSeasonRewardList() end, nil)
+    if type(rList) == 'table' then
+      for _, rw in pairs(rList) do
+        if type(rw) == 'table' then
+          local st = _num(rw.state or rw.status, 0)
+          if st == 1 or rw.canReceive == true or rw.canGet == true then
+            cat.stage_claimable = cat.stage_claimable + 1
+          end
+        end
+      end
+    end
+  end
+  local fr = ddm.force_rewards
+  if type(fr) == 'table' then
+    local fCnt = 0
+    for _, v in pairs(fr) do
+      if type(v) == 'table' then
+        if _num(v.state or v.status, 0) == 1 or v.canReceive == true or _num(v.num or v.count, 0) > 0 then
+          fCnt = fCnt + 1
+        end
+      elseif _num(v, 0) > 0 then
+        fCnt = fCnt + 1
+      end
+    end
+    cat.daily_force_claimable = fCnt
+  elseif ddm.hasOldCrystal or ddm.hasOldMoney then
+    cat.daily_force_claimable = 1
+  end
+  cat.claimable_count = cat.stage_claimable + cat.daily_force_claimable
+  -- Seasonal resource metrics if exposed on DesertDataManager
+  for _, rk in ipairs({'sandsoul', 'sapphire', 'frostCore', 'icebloom', 'dinoScale', 'fernleaf', 'sanguineCrystal', 'holyWater', 'force', 'honor', 'influence'}) do
+    if ddm[rk] ~= nil and _num(ddm[rk], -1) >= 0 then
+      out.resources[rk] = _num(ddm[rk], 0)
+    end
+  end
+end)
+
+-- 8b) Scan ItemData.ItemInfos for seasonal items (tpl.type == 120 or seasonal resource items) when resources is empty or sparse
+pcall(function()
+  local idata = (dc and dc.ItemData) or ItemData
+  local itm = (dc and dc.ItemTemplateManager) or ItemTemplateManager
+  if not idata or type(idata.ItemInfos) ~= 'table' then return end
+  local seasonalBag = {}
+  local bagCount = 0
+  for k, info in pairs(idata.ItemInfos) do
+    if type(info) == 'table' then
+      local cnt = _num(info.count or info.num, 0)
+      local iid = _num(info.itemId or info.id or k, 0)
+      if cnt > 0 and iid > 0 then
+        local tpl = (itm and itm.GetItemTemplate and _safe_call(function() return itm:GetItemTemplate(iid) end, nil)) or nil
+        local tType = (type(tpl) == 'table' and _num(tpl.type, 0)) or 0
+        local rawNm = ''
+        if type(tpl) == 'table' then
+          if tpl.GetName then rawNm = tostring(_safe_call(function() return tpl:GetName() end, '') or '') end
+          if rawNm == '' and tpl.name then rawNm = tostring(tpl.name) end
+        end
+        local nm = _resolve_loc_str(rawNm)
+        local nl = string.lower(nm)
+        local isHeroBattlefieldEmblem = (iid >= 183000 and iid <= 183015)
+          or string.find(nl, 'wings of dawn', 1, true)
+          or string.find(nl, 'blood rose', 1, true)
+          or string.find(nl, 'guard of order', 1, true)
+        local isSeasonItem = (not isHeroBattlefieldEmblem) and ((tType == 120)
+          or string.find(nl, 'snowman', 1, true)
+          or string.find(nl, 'frost core', 1, true)
+          or string.find(nl, 'icebloom', 1, true)
+          or string.find(nl, 'sandsoul', 1, true)
+          or string.find(nl, 'sapphire', 1, true)
+          or string.find(nl, 'dino scale', 1, true)
+          or string.find(nl, 'fernleaf', 1, true)
+          or string.find(nl, 'sanguine', 1, true)
+          or string.find(nl, 'holy water', 1, true)
+          or string.find(nl, 'demon stone', 1, true))
+        if isSeasonItem then
+          local keyNm = (nm ~= '' and nm) or ('Item #' .. tostring(iid))
+          seasonalBag[keyNm] = _num(seasonalBag[keyNm], 0) + cnt
+          bagCount = bagCount + 1
+        end
+      end
+    end
+  end
+  if bagCount > 0 then
+    local added = 0
+    for kn, kv in pairs(seasonalBag) do
+      if out.resources[kn] == nil and added < 20 then
+        out.resources[kn] = kv
+        added = added + 1
+      end
+    end
+  end
+end)
+
+-- 9) Category 6: SeasonTrialManager & PveMonumentManager
+pcall(function()
+  local stm = dc and dc.SeasonTrialManager
+  local cat = out.categories.season_trial
+  if stm then
+    cat.act_id = (stm.GetActId and _num(_safe_call(function() return stm:GetActId() end, 0), 0)) or 0
+    cat.red_count = (stm.GetActRed and _num(_safe_call(function() return stm:GetActRed() end, 0), 0)) or 0
+    if stm.IsScoreRewardCanReceive then
+      for idx = 1, 20 do
+        if _safe_call(function() return stm:IsScoreRewardCanReceive(idx) end, false) then
+          table.insert(cat.claimable_indices, idx)
+        end
+      end
+    end
+    cat.claimable_count = math.max(#cat.claimable_indices, cat.red_count)
+  end
+  local pvm = dc and dc.PveMonumentManager
+  if pvm and pvm.GetJoinedId then
+    cat.chronicle_joined_id = _num(_safe_call(function() return pvm:GetJoinedId() end, 0), 0)
+  end
+end)
+
+-- 10) Category 7: SnowManManager (Everfrost S2 & Hatch of Legends S3, live snowManInfo + snowManDataDic)
+pcall(function()
+  local smm = dc and dc.SnowManManager
+  local cat = out.categories.snowman_mania
+  if not smm then return end
+  local seen = {}
+  local cands = {}
+  for _, tblName in ipairs({'snowManInfo', 'snowManDataDic'}) do
+    local t = smm[tblName]
+    if type(t) == 'table' then
+      for k, v in pairs(t) do
+        local aid = _num((type(v) == 'table' and (v.activityId or v.actId or k)) or k, 0)
+        if aid > 0 and not seen[aid] then
+          seen[aid] = true
+          table.insert(cands, { aid = aid, info = (type(v) == 'table' and v) or nil })
+        end
+      end
+    end
+  end
+  local directAid = _num(smm.actId or smm.activityId or (smm.GetActId and _safe_call(function() return smm:GetActId() end, 0)), 0)
+  if directAid > 0 and not seen[directAid] then
+    seen[directAid] = true
+    table.insert(cands, { aid = directAid, info = smm.snowManData })
+  end
+  cat.act_ids = {}
+  for _, c in ipairs(cands) do
+    local aid = c.aid
+    table.insert(cat.act_ids, aid)
+    if cat.act_id == 0 then cat.act_id = aid end
+    local prog = false
+    if smm.IsActInProgress then
+      prog = (_safe_call(function() return smm:IsActInProgress(aid) end, false)) and true or false
+      if not prog then
+        prog = (_safe_call(function() return smm:IsActInProgress() end, false)) and true or false
+      end
+    end
+    if prog then cat.in_progress = true end
+    local tRed = (smm.GetTaskRedCount and _num(_safe_call(function() return smm:GetTaskRedCount(aid) end, 0), 0)) or 0
+    local lRed = (smm.GetLvRewardCount and _num(_safe_call(function() return smm:GetLvRewardCount(aid) end, 0), 0)) or 0
+    local gRed = 0
+    if smm.GetLogRedCount then
+      gRed = _num(_safe_call(function() return smm:GetLogRedCount(aid) end, 0), 0)
+    elseif smm.GetLogRewardCount then
+      gRed = _num(_safe_call(function() return smm:GetLogRewardCount(aid) end, 0), 0)
+    end
+    local totRed = (smm.GetRedCount and _num(_safe_call(function() return smm:GetRedCount(aid) end, 0), 0)) or 0
+    cat.task_red = cat.task_red + tRed
+    cat.lv_red = cat.lv_red + lRed
+    cat.log_red = cat.log_red + gRed
+    local sData = c.info
+      or (smm.GetSnowManData and _safe_call(function() return smm:GetSnowManData(aid) end, nil))
+      or smm.snowManData
+    if type(sData) == 'table' then
+      cat.level = math.max(cat.level, _num(sData.level or sData.lv, 0))
+      cat.exp = math.max(_num(cat.exp, 0), _num(sData.exp, 0))
+      local recvMap = {}
+      for _, rv in pairs(sData.receiveLevels or sData.receivedLevels or sData.rewardLevels or {}) do
+        recvMap[_num(rv, 0)] = true
+      end
+      if lRed > 0 and cat.level > 0 then
+        for lv = 1, math.min(cat.level, 50) do
+          if not recvMap[lv] then table.insert(cat.claimable_levels, lv) end
+        end
+      end
+    end
+    cat.claimable_count = cat.claimable_count + math.max(totRed, tRed + lRed + gRed)
+  end
+end)
+
+-- 11) Category 8: Season4FossilCollectionManager (Dinosaur Origin S3)
+pcall(function()
+  local fcm = dc and dc.Season4FossilCollectionManager
+  local cat = out.categories.fossil_album
+  if not fcm then return end
+  local rawOpen = (fcm.IsActOpen and _safe_call(function() return fcm:IsActOpen() end, false)) and true or false
+  cat.act_id = _num(fcm.activityId or fcm.actId or (fcm.GetActivityId and _safe_call(function() return fcm:GetActivityId() end, 0)), 0)
+  cat.is_open = (cat.act_id > 0 and rawOpen) and true or false
+  if cat.act_id <= 0 then return end
+  cat.red_count = (fcm.GetRedCount and _num(_safe_call(function() return fcm:GetRedCount() end, 0), 0)) or 0
+  if fcm.GetFossilCollectionList then
+    local books = _safe_call(function() return fcm:GetFossilCollectionList() end, nil)
+    if type(books) == 'table' then
+      for k, b in pairs(books) do
+        if type(b) == 'table' and (b.needRed == true or b.canGet == true or _num(b.state, 0) == 1) then
+          local bid = _num(b.bookId or b.id or k, 0)
+          if bid > 0 then table.insert(cat.claimable_books, bid) end
+        end
+      end
+    end
+  end
+  if fcm.GetFossilCollectionMainInfo then
+    local mi = _safe_call(function() return fcm:GetFossilCollectionMainInfo() end, nil)
+    if type(mi) == 'table' and type(mi.stageList) == 'table' then
+      for k, s in pairs(mi.stageList) do
+        if type(s) == 'table' and (s.canGet == true or s.needRed == true or _num(s.state, 0) == 1) then
+          local stg = _num(s.stage or s.id or k, 0)
+          if stg > 0 then table.insert(cat.claimable_stages, stg) end
+        end
+      end
+    end
+  end
+  cat.claimable_count = math.max(cat.red_count, #cat.claimable_books + #cat.claimable_stages)
+end)
+
+-- 12) Category 9: MoonlightCollectionDataManager (Moonlit Elegy S4)
+pcall(function()
+  local mcd = dc and dc.MoonlightCollectionDataManager
+  local cat = out.categories.moonlit_chests
+  if not mcd then return end
+  cat.act_id = (mcd.GetActivityId and _num(_safe_call(function() return mcd:GetActivityId() end, 0), 0)) or _num(mcd.activityId, 0)
+  cat.has_red = (mcd.CheckRewardRedPoint and _safe_call(function() return mcd:CheckRewardRedPoint() end, false)) and true or false
+  if mcd.GetChestStatus then
+    for lv = 1, 30 do
+      if _num(_safe_call(function() return mcd:GetChestStatus(lv) end, 0), 0) == 1 then
+        table.insert(cat.claimable_levels, lv)
+      end
+    end
+  end
+  cat.claimable_count = math.max(#cat.claimable_levels, cat.has_red and 1 or 0)
+end)
+
+-- 13) Category 10: PresentManager & ActLuckyRollInfo + Lucky Number of the Week Probe
+pcall(function()
+  local pm = dc and dc.PresentManager
+  local cat = out.categories.present_and_lucky
+  local lp = out.lucky_number_probe
+  if pm then
+    local pOpen = (pm.IsOpen and _safe_call(function() return pm:IsOpen() end, false)) and true or false
+    cat.present_open = pOpen
+    lp.present_open = pOpen
+    local pInfo = pm.info
+    if type(pInfo) == 'table' then
+      lp.roses_sent_today = _num(pInfo.todaysend or pInfo.todaySend or pInfo.sendNum, 0)
+      if pInfo.HasRed and _safe_call(function() return pInfo:HasRed() end, false) then
+        cat.daily_claimable = true
+        lp.daily_gift_claimable = true
+      end
+    end
+    if pm.HasPresentLevelRed and _safe_call(function() return pm:HasPresentLevelRed() end, false) then
+      for lv = 1, 30 do
+        local canLv = false
+        if pm.CanGetLevelReward then
+          canLv = _safe_call(function() return pm:CanGetLevelReward(lv) end, false) and true or false
+        elseif pm.GetLevelRewardState then
+          canLv = (_num(_safe_call(function() return pm:GetLevelRewardState(lv) end, 0), 0) == 1)
+        end
+        if canLv then table.insert(cat.claimable_levels, lv) end
+      end
+      if #cat.claimable_levels == 0 then table.insert(cat.claimable_levels, 1) end
+    end
+    -- Probe PresentManager:GetEggList() + StatusManager for active Lucky Yellow Rose buff
+    local eggList = pm.GetEggList and _safe_call(function() return pm:GetEggList() end, nil) or nil
+    if type(eggList) == 'table' then
+      local sm = dc and dc.StatusManager
+      local statusByNum = {}
+      local eCnt = 0
+      for k, egg in pairs(eggList) do
+        eCnt = eCnt + 1
+        if type(egg) == 'table' then
+          local eNum = _num(egg.luckynum or egg.luckyNum or egg.num or egg.count or k, 0)
+          local stId = _num(egg.statusId or egg.buffId or egg.status or egg.effectId, 0)
+          if stId > 0 and eNum >= 1 and eNum <= 10 then
+            statusByNum[stId] = eNum
+          end
+        end
+      end
+      lp.egg_count = eCnt
+      if sm then
+        local activeMap = sm.statusDic or sm.statusMap or sm.list or (sm.GetAllStatus and _safe_call(function() return sm:GetAllStatus() end, nil))
+        if type(activeMap) == 'table' then
+          for sk, stObj in pairs(activeMap) do
+            local sid = _num((type(stObj) == 'table' and (stObj.statusId or stObj.id or stObj.buffId)) or sk, 0)
+            local endT = _num(type(stObj) == 'table' and (stObj.endTime or stObj.endTs), 0)
+            if endT > 100000000000 then endT = math.floor(endT / 1000) end
+            if sid > 0 and statusByNum[sid] and (endT == 0 or endT > curTime) then
+              lp.active_buff_detected = true
+              lp.detected_lucky_number = statusByNum[sid]
+              lp.active_buff_remain_sec = (endT > curTime) and (endT - curTime) or 0
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+  local lri = dc and dc.ActLuckyRollInfo
+  if lri and type(lri.list) == 'table' then
+    for k, rInfo in pairs(lri.list) do
+      local aid = _num((type(rInfo) == 'table' and (rInfo.activityId or rInfo.actId or k)) or k, 0)
+      if aid > 0 and type(rInfo) == 'table' then
+        local canDaily = (rInfo.canGetDailyReward == true)
+          or (_num(rInfo.dailyRewardState, 0) == 1)
+          or (rInfo.GetDailyRewardRed and _safe_call(function() return rInfo:GetDailyRewardRed() end, false))
+        if canDaily then
+          table.insert(cat.lucky_roll_daily_act_ids, aid)
+        end
+      end
+    end
+  end
+  cat.claimable_count = (cat.daily_claimable and 1 or 0) + #cat.claimable_levels + #cat.lucky_roll_daily_act_ids
+end)
+
+-- Sum total_claimable across all 10 categories
+local totClaim = 0
+for _, cObj in pairs(out.categories) do
+  if type(cObj) == 'table' then
+    totClaim = totClaim + _num(cObj.claimable_count, 0)
+  end
+end
+out.total_claimable = totClaim
+
+-- 14) Live World Events Augmentation (read-only)
+pcall(function()
+  local le = out.live_events
+  local acm = dc and dc.AllianceCompeteDataManager
+  if acm then
+    local vsOpen = (acm.IsOpen and _safe_call(function() return acm:IsOpen() end, false)) or false
+    local vsDay = (acm.GetCurDay and _num(_safe_call(function() return acm:GetCurDay() end, 0), 0)) or _num(acm.curDay, 0)
+    le.alliance_duel = { open = vsOpen and true or false, day = vsDay }
+  end
+  local abm = dc and dc.AllianceBossManager
+  if abm then
+    local tyOpen = (abm.IsOpen and _safe_call(function() return abm:IsOpen() end, false)) or false
+    local tyBattle = (abm.IsInBattle and _safe_call(function() return abm:IsInBattle() end, false)) or false
+    le.tyrant = { open = (tyOpen or tyBattle) and true or false, in_battle = tyBattle and true or false }
+  end
+  local flm = dc and dc.ActBossDataManager
+  if flm then
+    local flOpen = (flm.IsOpen and _safe_call(function() return flm:IsOpen() end, false)) or false
+    le.furylord = { open = flOpen and true or false }
+  end
+  local ccm = dc and dc.ActCanyonManager
+  if ccm then
+    local ccOpen = (ccm.IsOpen and _safe_call(function() return ccm:IsOpen() end, false)) or false
+    le.canyon_clash = { open = ccOpen and true or false }
+  end
+  local cwm = dc and dc.CrossWonderManager
+  if cwm then
+    local svsOpen = (cwm.IsOpen and _safe_call(function() return cwm:IsOpen() end, false)) or false
+    le.capital_clash_svs = { open = svsOpen and true or false }
+  end
+  local mtd = dc and dc.ActMonsterTowerData
+  if mtd then
+    local zsOpen = (mtd.IsOpen and _safe_call(function() return mtd:IsOpen() end, false)) or false
+    le.zombie_siege = { open = zsOpen and true or false }
+  end
+  local mcm = dc and dc.MineCaveManager
+  if mcm then
+    local mcOpen = (mcm.IsOpen and _safe_call(function() return mcm:IsOpen() end, false)) or false
+    le.mine_cave_melee = { open = mcOpen and true or false }
+  end
+  local glm = dc and dc.GloryManager
+  if glm then
+    local glOpen = (glm.IsOpen and _safe_call(function() return glm:IsOpen() end, false)) or false
+    le.clash_for_glory = { open = glOpen and true or false }
+  end
+  local lsm = dc and dc.LuckyShopManager
+  local lri = dc and dc.ActLuckyRollInfo
+  if lsm or lri then
+    local lkOpen = (lsm and lsm.IsOpen and _safe_call(function() return lsm:IsOpen() end, false)) or false
+    if not lkOpen and lri and type(lri.list) == 'table' and next(lri.list) ~= nil then lkOpen = true end
+    le.lucky_events = { open = lkOpen and true or false }
+  end
+end)
+
+return _enc(out)
+"""
+    res = _eval_json(cd, pid, lua, timeout=timeout)
+    if not isinstance(res, dict):
+        return {"ok": False, "error": "invalid_seasonal_inspect_payload"}
+    if not res.get("ok"):
+        return res
+
+    sc = res.get("season_core") if isinstance(res.get("season_core"), dict) else {}
+    cats = res.get("categories") if isinstance(res.get("categories"), dict) else {}
+    profile = resolve_season_profile(
+        season_int=sc.get("season"),
+        config_season=sc.get("config_season"),
+        world_season_id=sc.get("world_season"),
+        season_show_name=str(sc.get("season_show_name") or ""),
+        is_season_open=sc.get("is_season_open"),
+        cur_ser_season=sc.get("cur_ser_season"),
+        activity_season=sc.get("activity_season"),
+        build_season=sc.get("build_season"),
+        quest_season=sc.get("quest_season"),
+        play_type=sc.get("play_type"),
+        show_icon=str(sc.get("show_icon") or ""),
+        season_show_title=str(sc.get("season_show_title") or ""),
+        active_event_categories=cats,
+    )
+
+    # Map unresolved seasonal resistance lab fallback (Building #460000) to the active theme's resistance building
+    res_bldg_fallback = str(profile.get("resistance_building") or "Seasonal Lab")
+    if isinstance(res.get("buildings"), list):
+        for b_item in res["buildings"]:
+            if not isinstance(b_item, dict):
+                continue
+            b_id = int(b_item.get("itemId") or b_item.get("type") or 0)
+            b_nm = str(b_item.get("name") or "").strip()
+            if b_id == 460000 and (not b_nm or b_nm == "Building #460000"):
+                b_item["name"] = res_bldg_fallback
+                if int(res.get("virus_resistance") or 0) <= 0 and int(b_item.get("level") or 0) > 0:
+                    res["virus_resistance"] = int(b_item["level"]) * 100
+
+    # Compute current day, week, and remaining days/seconds inside season
+    srv_time = int(res.get("server_time") or time.time())
+    start_ts = int(sc.get("start_time") or 0)
+    settle_ts = int(sc.get("settle_time") or 0)
+    end_ts = int(sc.get("end_time") or 0)
+    if start_ts > 100_000_000_000:
+        start_ts //= 1000
+    if settle_ts > 100_000_000_000:
+        settle_ts //= 1000
+    if end_ts > 100_000_000_000:
+        end_ts //= 1000
+    if end_ts <= 0 and settle_ts > 0:
+        end_ts = settle_ts
+    cur_day = 0
+    if start_ts > 0 and srv_time >= start_ts:
+        cur_day = int((srv_time - start_ts) // 86400) + 1
+    elif int(sc.get("cur_week_index") or 0) > 0:
+        cur_day = (int(sc.get("cur_week_index") or 1) - 1) * 7 + 1
+    cur_week = ((cur_day - 1) // 7) + 1 if cur_day > 0 else int(sc.get("cur_week_index") or 0)
+    rem_sec = max(0, end_ts - srv_time) if end_ts > srv_time else 0
+    days_rem = int(rem_sec // 86400) if rem_sec > 0 else 0
+    dur_days = int(sc.get("duration_day") or 0)
+    if dur_days <= 0 and start_ts > 0 and end_ts > start_ts:
+        dur_days = max(1, int((end_ts - start_ts) // 86400))
+    all_weeks = int(sc.get("all_weeks") or 0)
+    if all_weeks <= 0 and dur_days > 0:
+        all_weeks = max(1, int(math.ceil(dur_days / 7.0)))
+
+    profile["season_start_ts"] = start_ts
+    profile["season_end_ts"] = end_ts
+    profile["season_day"] = cur_day
+    profile["season_week"] = cur_week
+    profile["season_days_remaining"] = days_rem
+    profile["current_day"] = cur_day
+    profile["duration_day"] = dur_days
+    profile["cur_stage"] = int(sc.get("cur_stage") or sc.get("season_stage") or 0)
+    profile["cur_week_index"] = cur_week
+    profile["all_weeks"] = all_weeks
+    profile["remaining_sec"] = rem_sec
+    profile["remaining_label"] = format_duration_compact(rem_sec) if rem_sec > 0 else ""
+
+    res["season_start_ts"] = start_ts
+    res["season_end_ts"] = end_ts
+    res["season_day"] = cur_day
+    res["season_week"] = cur_week
+    res["season_days_remaining"] = days_rem
+
+    def _cat_cnt(key: str) -> int:
+        c = cats.get(key)
+        return int(c.get("claimable_count") or 0) if isinstance(c, dict) else 0
+
+    res["season_profile"] = profile
+    res["claimables_summary"] = {
+        "total_claimable": int(res.get("total_claimable") or 0),
+        "daily_tasks": _cat_cnt("snowman_mania") + _cat_cnt("season_trial"),
+        "free_supplies": _cat_cnt("season_weekly_pass") + _cat_cnt("season_week_buff") + _cat_cnt("present_and_lucky"),
+        "season_pass": _cat_cnt("season_pass") + _cat_cnt("battle_pass_ground"),
+        "milestones": _cat_cnt("season_influence") + _cat_cnt("fossil_album") + _cat_cnt("moonlit_chests"),
+    }
+    return res
+
+
+def run_seasonal_dailies(
+    cd: Any,
+    pid: int,
+    client_state: dict[str, Any],
+    cfg: dict[str, Any],
+    dry_run: bool = False,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Headlessly claim ALL available 100% FREE seasonal dailies, supplies, free pass tiers, and milestone chests across S0-S5+.
+
+    STRICT SAFETY: Never spends diamonds, gold, paid items, vouchers, roses, mastery points, or IAPs.
+    """
+    task_cfg = cfg.get("seasonal_dailies") if isinstance(cfg, dict) and isinstance(cfg.get("seasonal_dailies"), dict) else {}
+    c_sp = bool(task_cfg.get("claim_season_pass", True))
+    c_bp = bool(task_cfg.get("claim_battle_pass", True))
+    c_swp = bool(task_cfg.get("claim_season_weekly_pass", True))
+    c_swb = bool(task_cfg.get("claim_season_week_buff", True))
+    c_inf = bool(task_cfg.get("claim_season_influence", True))
+    c_tri = bool(task_cfg.get("claim_season_trial", True))
+    c_evt = bool(task_cfg.get("claim_season_events", True))
+    c_pre = bool(task_cfg.get("claim_present_and_lucky_free", True))
+
+    lua = f"""
+local dryRun = {str(bool(dry_run)).lower()}
+local cSp = {str(c_sp).lower()}
+local cBp = {str(c_bp).lower()}
+local cSwp = {str(c_swp).lower()}
+local cSwb = {str(c_swb).lower()}
+local cInf = {str(c_inf).lower()}
+local cTri = {str(c_tri).lower()}
+local cEvt = {str(c_evt).lower()}
+local cPre = {str(c_pre).lower()}
+
+local dc = DataCenter
+local dismissed = {{}}
+pcall(function() dismissed = _dismiss_modal_dialogs() or {{}} end)
+
+local out = {{
+  ok = true,
+  task = 'seasonal_dailies',
+  dry_run = dryRun,
+  skipped_paid_guard = true,
+  season_int = nil,
+  cur_ser_season = nil,
+  config_season = nil,
+  world_season = nil,
+  activity_season = nil,
+  build_season = nil,
+  quest_season = nil,
+  play_type = nil,
+  show_icon = '',
+  season_show_name = '',
+  season_show_title = '',
+  is_season_open = false,
+  total_claimable = 0,
+  total_claimed = 0,
+  categories_claimed = {{
+    season_pass = 0,
+    battle_pass_ground = 0,
+    season_weekly_pass = 0,
+    season_week_buff = 0,
+    season_influence = 0,
+    season_trial = 0,
+    snowman_mania = 0,
+    fossil_album = 0,
+    moonlit_chests = 0,
+    present_and_lucky = 0,
+  }},
+  claims_detail = {{}},
+  popped_modals = dismissed,
+  errors = {{}},
+  detail_lines = {{}},
+  action = 'none',
+}}
+
+local function _num(v, d)
+  local n = tonumber(v)
+  if n == nil then return d or 0 end
+  return n
+end
+
+local curTime = os.time()
+pcall(function()
+  if UITimeManager and UITimeManager.GetInstance then
+    local tm = UITimeManager:GetInstance()
+    if tm then
+      local st = (tm.GetServerTime and tm:GetServerTime()) or (tm.GetServerSeconds and tm:GetServerSeconds()) or 0
+      if _num(st, 0) > 1000000000 then
+        curTime = _num(st, curTime)
+        if curTime > 100000000000 then curTime = math.floor(curTime / 1000) end
+      end
+    end
+  end
+end)
+
+local function _is_same_server_day(tsA, tsB)
+  local a = _num(tsA, 0)
+  if a <= 0 then return false end
+  local okSame, resSame = pcall(function()
+    if UITimeManager and UITimeManager.GetInstance then
+      local tm = UITimeManager:GetInstance()
+      if tm and tm.IsSameDayForServer then
+        return tm:IsSameDayForServer(a, tsB)
+      end
+    end
+    return nil
+  end)
+  if okSame and type(resSame) == 'boolean' then return resSame end
+  local aSec = (a > 100000000000) and math.floor(a / 1000) or a
+  local bSec = (tsB > 100000000000) and math.floor(tsB / 1000) or tsB
+  return math.floor((aSec - 7200) / 86400) == math.floor((bSec - 7200) / 86400)
+end
+
+local function _record_claim(catKey, title, rpcName, actId, cnt)
+  local n = math.max(1, _num(cnt, 1))
+  out.total_claimable = out.total_claimable + n
+  out.total_claimed = out.total_claimed + n
+  out.categories_claimed[catKey] = _num(out.categories_claimed[catKey], 0) + n
+  table.insert(out.claims_detail, {{
+    category = catKey,
+    title = title,
+    rpc = rpcName,
+    activityId = _num(actId, 0),
+    count = n,
+    dry_run = dryRun,
+  }})
+  table.insert(out.detail_lines, string.format(
+    '%s%s (%s, actId=%d, count=%d)',
+    dryRun and '[DRY-RUN] Would claim ' or 'Claimed ',
+    title,
+    rpcName,
+    _num(actId, 0),
+    n
+  ))
+end
+
+-- Season core detection
+pcall(function()
+  local sdm = dc and dc.SeasonDataManager
+  if not sdm then return end
+  if sdm.GetSeason then out.season_int = _num(_safe_call(function() return sdm:GetSeason() end, nil), nil) end
+  if out.season_int == nil and sdm.season ~= nil then out.season_int = _num(sdm.season, nil) end
+  if sdm.GetCurSerSeason then out.cur_ser_season = _num(_safe_call(function() return sdm:GetCurSerSeason() end, nil), nil) end
+  if out.cur_ser_season == nil and sdm.curSerSeason ~= nil then out.cur_ser_season = _num(sdm.curSerSeason, nil) end
+  if sdm.GetConfigSeason then out.config_season = _num(_safe_call(function() return sdm:GetConfigSeason() end, nil), nil) end
+  if sdm.GetWorldSeason then out.world_season = _num(_safe_call(function() return sdm:GetWorldSeason() end, nil), nil) end
+  if sdm.GetActivitySeason then out.activity_season = _num(_safe_call(function() return sdm:GetActivitySeason() end, nil), nil) end
+  if sdm.GetBuildSeason then out.build_season = _num(_safe_call(function() return sdm:GetBuildSeason() end, nil), nil) end
+  if sdm.GetQuestSeason then out.quest_season = _num(_safe_call(function() return sdm:GetQuestSeason() end, nil), nil) end
+  if sdm.GetSeasonPlayType then out.play_type = _num(_safe_call(function() return sdm:GetSeasonPlayType() end, nil), nil) end
+  if out.play_type == nil and sdm.seasonPlayType ~= nil then out.play_type = _num(sdm.seasonPlayType, nil) end
+  if sdm.GetSeasonShowIcon then
+    local si = _safe_call(function() return sdm:GetSeasonShowIcon() end, '')
+    if si ~= nil then out.show_icon = tostring(si) end
+  end
+  if sdm.IsSeasonOpen then out.is_season_open = _safe_call(function() return sdm:IsSeasonOpen() end, false) and true or false end
+  if sdm.GetSeasonShowName then
+    local sn = _safe_call(function() return sdm:GetSeasonShowName() end, '')
+    if sn ~= nil then out.season_show_name = tostring(_resolve_loc_str(sn)) end
+  end
+  if sdm.GetSeasonShowTitle then
+    local st = _safe_call(function() return sdm:GetSeasonShowTitle() end, '')
+    if st ~= nil then out.season_show_title = tostring(_resolve_loc_str(st)) end
+  end
+end)
+
+-- Collect active activity map
+local activeActs = {{}}
+local actMgr = dc and dc.ActivityListDataManager
+if actMgr then
+  for _, tblName in ipairs({{'nowActivityList', 'activityList'}}) do
+    local t = actMgr[tblName]
+    if type(t) == 'table' then
+      for k, a in pairs(t) do
+        local aid = _num((type(a) == 'table' and (a.id or a.activityId or a.key)) or k, 0)
+        if aid > 0 then activeActs[aid] = (type(a) == 'table' and a) or {{ id = aid }} end
+      end
+    end
+  end
+end
+
+-- 1) SeasonPassManager (free tiers, tasks, challenges, extra chest; zero paid level buys)
+if cSp and dc and dc.SeasonPassManager then
+  pcall(function()
+    local spm = dc.SeasonPassManager
+    local seen = {{}}
+    local cands = {{}}
+    for _, dicName in ipairs({{'seasonPassInfoDic', 'passDataDic'}}) do
+      local dic = spm[dicName]
+      if type(dic) == 'table' then
+        for k, sp in pairs(dic) do
+          local aid = _num((type(sp) == 'table' and (sp.activityId or k)) or k, 0)
+          if aid > 0 and not seen[aid] then seen[aid] = true; table.insert(cands, {{ aid = aid, raw = sp }}) end
+        end
+      end
+    end
+    for aid, actObj in pairs(activeActs) do
+      if _num(actObj.type, 0) == 45 and not seen[aid] then
+        seen[aid] = true; table.insert(cands, {{ aid = aid, raw = nil }})
+      end
+    end
+    for _, entry in ipairs(cands) do
+      local aid = entry.aid
+      local pData = (spm.GetSeasonPassInfo and _safe_call(function() return spm:GetSeasonPassInfo(aid) end, nil)) or entry.raw
+      local passRed = (type(pData) == 'table' and pData.GetPassRedCount and _num(_safe_call(function() return pData:GetPassRedCount() end, 0), 0)) or 0
+      local taskRed = (type(pData) == 'table' and pData.GetTaskRedCount and _num(_safe_call(function() return pData:GetTaskRedCount() end, 0), 0)) or 0
+      local chalRed = (type(pData) == 'table' and pData.GetChallengeRedCount and _num(_safe_call(function() return pData:GetChallengeRedCount() end, 0), 0)) or 0
+      local pdRedNum = (type(pData) == 'table' and pData.GetRedNum and _num(_safe_call(function() return pData:GetRedNum() end, 0), 0)) or 0
+      local totRed = (spm.GetTotalRedCount and _num(_safe_call(function() return spm:GetTotalRedCount(aid) end, 0), 0)) or 0
+      local mainCnt = math.max(totRed, pdRedNum, passRed + taskRed + chalRed)
+      if mainCnt > 0 then
+        if not dryRun then
+          if spm.ClaimAllLevelRewardsReq then
+            local okS, errS = pcall(function() spm:ClaimAllLevelRewardsReq(aid, true) end)
+            if not okS then table.insert(out.errors, 'SeasonPass ClaimAll(' .. tostring(aid) .. '): ' .. tostring(errS)) end
+          elseif SFSNetwork and MsgDefines and MsgDefines.ClaimAllSeasonPassReward then
+            local okS, errS = pcall(function() SFSNetwork.SendMessage(MsgDefines.ClaimAllSeasonPassReward, aid, true) end)
+            if not okS then table.insert(out.errors, 'ClaimAllSeasonPassReward(' .. tostring(aid) .. '): ' .. tostring(errS)) end
+          end
+        end
+        _record_claim('season_pass', 'Season Pass Free Tiers & Tasks', 'ClaimAllSeasonPassReward', aid, mainCnt)
+      end
+      local extraOk = false
+      if type(pData) == 'table' then
+        if pData.CanClaimExtraReward then
+          extraOk = _safe_call(function() return pData:CanClaimExtraReward() end, false) and true or false
+        elseif pData.HasExtraRewardRed then
+          extraOk = _safe_call(function() return pData:HasExtraRewardRed() end, false) and true or false
+        end
+      end
+      if extraOk then
+        if not dryRun then
+          if spm.ClaimExtraRewardReq then
+            local okE, errE = pcall(function() spm:ClaimExtraRewardReq(aid) end)
+            if not okE then table.insert(out.errors, 'SeasonPass Extra(' .. tostring(aid) .. '): ' .. tostring(errE)) end
+          elseif SFSNetwork and MsgDefines and MsgDefines.ClaimSeasonPassExtraReward then
+            local okE, errE = pcall(function() SFSNetwork.SendMessage(MsgDefines.ClaimSeasonPassExtraReward, {{ activityId = aid }}) end)
+            if not okE then table.insert(out.errors, 'ClaimSeasonPassExtraReward(' .. tostring(aid) .. '): ' .. tostring(errE)) end
+          end
+        end
+        _record_claim('season_pass', 'Season Pass Extra Chest', 'ClaimSeasonPassExtraReward', aid, 1)
+      end
+    end
+  end)
+end
+
+-- 2) Standard / Ground Battle Pass Free Tasks & Tiers
+if cBp and dc then
+  pcall(function()
+    local abp = dc.ActBattlePassData
+    local gpm = dc.GroundPassManager
+    local seen = {{}}
+    local function _claim_bp(aid, info, lbl)
+      if aid <= 0 or seen[aid] then return end
+      seen[aid] = true
+      local rc = 0
+      local hasRedFn = false
+      if abp and abp.GetActRed then
+        local rVal = _safe_call(function() return abp:GetActRed(aid) end, nil)
+        if rVal ~= nil then
+          hasRedFn = true
+          rc = _num(rVal, 0)
+        end
+      end
+      if not hasRedFn and type(info) == 'table' then
+        local bpLv = _num((type(info.battlePass) == 'table' and info.battlePass.level) or info.level, 0)
+        for _, st in pairs(info.stateInfo or {{}}) do
+          if type(st) == 'table' then
+            local stLv = _num(st.level, 0)
+            if stLv > 0 and stLv <= bpLv and _num(st.normalState, 0) == 0 then rc = rc + 1 end
+          end
+        end
+        for _, grp in pairs(info.taskList or info.taskArr or {{}}) do
+          if type(grp) == 'table' then
+            if grp.taskId ~= nil then
+              if _num(grp.state, 0) == 1 then rc = rc + 1 end
+            else
+              for _, t in pairs(grp) do
+                if type(t) == 'table' and _num(t.state, 0) == 1 then rc = rc + 1 end
+              end
+            end
+          end
+        end
+      end
+      if rc > 0 then
+        if not dryRun and SFSNetwork and MsgDefines then
+          if MsgDefines.ReceiveBattlePassTaskReward and type(info) == 'table' then
+            for _, grp in pairs(info.taskList or info.taskArr or {{}}) do
+              if type(grp) == 'table' then
+                local items = grp.taskId ~= nil and {{grp}} or grp
+                for _, t in pairs(items) do
+                  if type(t) == 'table' and _num(t.state, 0) == 1 and _num(t.taskId, 0) > 0 then
+                    pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveBattlePassTaskReward, aid, _num(t.taskId, 0)) end)
+                  end
+                end
+              end
+            end
+          end
+          if MsgDefines.ReceiveBattlePassAllReward then
+            local okP, errP = pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveBattlePassAllReward, aid, 1) end)
+            if not okP then table.insert(out.errors, 'ReceiveBattlePassAllReward(' .. tostring(aid) .. '): ' .. tostring(errP)) end
+          end
+        end
+        _record_claim('battle_pass_ground', lbl .. ' Free Rewards', 'ReceiveBattlePassAllReward', aid, rc)
+      end
+    end
+    if abp and type(abp.list) == 'table' then
+      for k, info in pairs(abp.list) do
+        _claim_bp(_num((type(info) == 'table' and (info.activityId or k)) or k, 0), info, 'Battle Pass')
+      end
+    end
+    if gpm and gpm.GetCurrentBattlePassInfo then
+      local gInfo = _safe_call(function() return gpm:GetCurrentBattlePassInfo() end, nil)
+      if type(gInfo) == 'table' then
+        _claim_bp(_num(gInfo.activityId or gInfo.id, 0), gInfo, 'Ground Pass')
+      end
+    end
+  end)
+end
+
+-- 3) Season Weekly Pass (ActSeasonWeekCardData: free daily chest for all + owned pass daily ONLY if already active)
+if cSwp and dc and dc.ActSeasonWeekCardData then
+  pcall(function()
+    local asw = dc.ActSeasonWeekCardData
+    local lst = type(asw.list) == 'table' and asw.list or {{}}
+    for k, info in pairs(lst) do
+      local aid = _num((type(info) == 'table' and (info.activityId or k)) or k, 0)
+      if aid > 0 then
+        local freeOk = false
+        local ownedOk = false
+        if type(info) == 'table' then
+          if info.lastReceiveFreeTime ~= nil then
+            freeOk = not _is_same_server_day(info.lastReceiveFreeTime, curTime)
+          end
+          local endT = _num(info.endTime, 0)
+          if endT > 100000000000 then endT = math.floor(endT / 1000) end
+          if endT > curTime and not _is_same_server_day(info.lastReceiveTime or 0, curTime) then
+            ownedOk = true
+          end
+        end
+        if not freeOk and not ownedOk and asw.GetActRed then
+          if _num(_safe_call(function() return asw:GetActRed(aid) end, 0), 0) > 0 then
+            freeOk = true
+          end
+        end
+        if freeOk then
+          if not dryRun and SFSNetwork and MsgDefines and MsgDefines.ReceiveSeasonWeekCardReward then
+            local okF, errF = pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveSeasonWeekCardReward, aid, 1, true) end)
+            if not okF then table.insert(out.errors, 'SeasonWeekCardFree(' .. tostring(aid) .. '): ' .. tostring(errF)) end
+          end
+          _record_claim('season_weekly_pass', 'Season Weekly Pass Free Daily Chest', 'ReceiveSeasonWeekCardReward(free)', aid, 1)
+        end
+        if ownedOk then
+          if not dryRun and SFSNetwork and MsgDefines and MsgDefines.ReceiveSeasonWeekCardReward then
+            local okO, errO = pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveSeasonWeekCardReward, aid, 1, false) end)
+            if not okO then table.insert(out.errors, 'SeasonWeekCardOwned(' .. tostring(aid) .. '): ' .. tostring(errO)) end
+          end
+          _record_claim('season_weekly_pass', 'Active Season Weekly Pass Daily Reward', 'ReceiveSeasonWeekCardReward(active)', aid, 1)
+        end
+      end
+    end
+  end)
+end
+
+-- 4) Season Weekly Buff Milestone Chest (SeasonWeekManager)
+if cSwb and dc and dc.SeasonWeekManager then
+  pcall(function()
+    local swm = dc.SeasonWeekManager
+    local swData = swm.GetData and _safe_call(function() return swm:GetData() end, nil) or nil
+    local canRecv = (type(swData) == 'table' and swData.CanReceive and _safe_call(function() return swData:CanReceive() end, false)) and true or false
+    if canRecv then
+      if not dryRun then
+        if swm.SendReceiveReward then
+          local okW, errW = pcall(function() swm:SendReceiveReward() end)
+          if not okW then table.insert(out.errors, 'SeasonWeekManager: ' .. tostring(errW)) end
+        elseif SFSNetwork and MsgDefines and MsgDefines.SeasonWeekBuffReceiveReward then
+          local okW, errW = pcall(function() SFSNetwork.SendMessage(MsgDefines.SeasonWeekBuffReceiveReward) end)
+          if not okW then table.insert(out.errors, 'SeasonWeekBuffReceiveReward: ' .. tostring(errW)) end
+        end
+      end
+      _record_claim('season_week_buff', 'Season Weekly Buff Milestone Chest', 'SeasonWeekBuffReceiveReward', 0, 1)
+    end
+  end)
+end
+
+-- 5) Season Influence / Force Stage & Daily Rewards (DesertDataManager, shared S1-S5)
+if cInf and dc and dc.DesertDataManager then
+  pcall(function()
+    local ddm = dc.DesertDataManager
+    local stageCnt = 0
+    if ddm.GetSeasonRewardList then
+      local rList = _safe_call(function() return ddm:GetSeasonRewardList() end, nil)
+      if type(rList) == 'table' then
+        for _, rw in pairs(rList) do
+          if type(rw) == 'table' and (_num(rw.state or rw.status, 0) == 1 or rw.canReceive == true or rw.canGet == true) then
+            stageCnt = stageCnt + 1
+          end
+        end
+      end
+    end
+    if stageCnt > 0 then
+      if not dryRun and SFSNetwork and MsgDefines and MsgDefines.ReceiveAllSeasonForceStageReward then
+        local okF, errF = pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveAllSeasonForceStageReward) end)
+        if not okF then table.insert(out.errors, 'ReceiveAllSeasonForceStageReward: ' .. tostring(errF)) end
+      end
+      _record_claim('season_influence', 'Season Influence Stage Milestones', 'ReceiveAllSeasonForceStageReward', 0, stageCnt)
+    end
+    local dailyCnt = 0
+    if type(ddm.force_rewards) == 'table' then
+      for _, v in pairs(ddm.force_rewards) do
+        if type(v) == 'table' then
+          if _num(v.state or v.status, 0) == 1 or v.canReceive == true or _num(v.num or v.count, 0) > 0 then dailyCnt = dailyCnt + 1 end
+        elseif _num(v, 0) > 0 then
+          dailyCnt = dailyCnt + 1
+        end
+      end
+    elseif ddm.hasOldCrystal or ddm.hasOldMoney then
+      dailyCnt = 1
+    end
+    if dailyCnt > 0 then
+      if not dryRun and SFSNetwork and MsgDefines and MsgDefines.SeasonForceGetAllReward then
+        local okD, errD = pcall(function() SFSNetwork.SendMessage(MsgDefines.SeasonForceGetAllReward) end)
+        if not okD then table.insert(out.errors, 'SeasonForceGetAllReward: ' .. tostring(errD)) end
+      end
+      _record_claim('season_influence', 'Season Influence Daily Boxes', 'SeasonForceGetAllReward', 0, dailyCnt)
+    end
+  end)
+end
+
+-- 6) Season Trial Score Milestones (SeasonTrialManager)
+if cTri and dc and dc.SeasonTrialManager then
+  pcall(function()
+    local stm = dc.SeasonTrialManager
+    local aid = (stm.GetActId and _num(_safe_call(function() return stm:GetActId() end, 0), 0)) or 0
+    local red = (stm.GetActRed and _num(_safe_call(function() return stm:GetActRed() end, 0), 0)) or 0
+    if aid > 0 and red > 0 and stm.IsScoreRewardCanReceive then
+      local claimedIdx = 0
+      for idx = 1, 20 do
+        if _safe_call(function() return stm:IsScoreRewardCanReceive(idx) end, false) then
+          if not dryRun then
+            if stm.ReceiveScoreReward then
+              local okT, errT = pcall(function() stm:ReceiveScoreReward(idx) end)
+              if not okT then table.insert(out.errors, 'SeasonTrial(' .. tostring(idx) .. '): ' .. tostring(errT)) end
+            elseif SFSNetwork and MsgDefines and MsgDefines.SeasonTrialReceiveReward then
+              local okT, errT = pcall(function() SFSNetwork.SendMessage(MsgDefines.SeasonTrialReceiveReward, {{ activityId = aid, index = idx }}) end)
+              if not okT then table.insert(out.errors, 'SeasonTrialReceiveReward(' .. tostring(idx) .. '): ' .. tostring(errT)) end
+            end
+          end
+          claimedIdx = claimedIdx + 1
+        end
+      end
+      if claimedIdx > 0 then
+        _record_claim('season_trial', 'Season Trial Score Milestones', 'SeasonTrialReceiveReward', aid, claimedIdx)
+      end
+    end
+  end)
+end
+
+-- 7) Season-Specific Free Events (Everfrost Snowman Mania / Dinosaur Fossil Album / Moonlit Favor Chests)
+if cEvt and dc then
+  -- 7a) Everfrost Snowman Mania & Hatch of Legends (SnowManManager, live snowManInfo + snowManDataDic)
+  pcall(function()
+    local smm = dc.SnowManManager
+    if not smm then return end
+    local seen = {{}}
+    local cands = {{}}
+    for _, tblName in ipairs({{'snowManInfo', 'snowManDataDic'}}) do
+      local t = smm[tblName]
+      if type(t) == 'table' then
+        for k, v in pairs(t) do
+          local aid = _num((type(v) == 'table' and (v.activityId or v.actId or k)) or k, 0)
+          if aid > 0 and not seen[aid] then
+            seen[aid] = true
+            table.insert(cands, {{ aid = aid, info = (type(v) == 'table' and v) or nil }})
+          end
+        end
+      end
+    end
+    local directAid = _num(smm.actId or smm.activityId or (smm.GetActId and _safe_call(function() return smm:GetActId() end, 0)), 0)
+    if directAid > 0 and not seen[directAid] then
+      seen[directAid] = true
+      table.insert(cands, {{ aid = directAid, info = smm.snowManData }})
+    end
+    for _, c in ipairs(cands) do
+      local aid = c.aid
+      local inProg = false
+      if smm.IsActInProgress then
+        inProg = (_safe_call(function() return smm:IsActInProgress(aid) end, false)) and true or false
+        if not inProg then
+          inProg = (_safe_call(function() return smm:IsActInProgress() end, false)) and true or false
+        end
+      else
+        inProg = true
+      end
+      if inProg and aid > 0 then
+        local taskRed = (smm.GetTaskRedCount and _num(_safe_call(function() return smm:GetTaskRedCount(aid) end, 0), 0)) or 0
+        local lvRed = (smm.GetLvRewardCount and _num(_safe_call(function() return smm:GetLvRewardCount(aid) end, 0), 0)) or 0
+        local logRed = 0
+        if smm.GetLogRedCount then
+          logRed = _num(_safe_call(function() return smm:GetLogRedCount(aid) end, 0), 0)
+        elseif smm.GetLogRewardCount then
+          logRed = _num(_safe_call(function() return smm:GetLogRewardCount(aid) end, 0), 0)
+        end
+        local totRed = (smm.GetRedCount and _num(_safe_call(function() return smm:GetRedCount(aid) end, 0), 0)) or 0
+        if taskRed == 0 and lvRed == 0 and logRed == 0 and totRed > 0 then
+          taskRed = totRed
+        end
+        if taskRed > 0 then
+          if not dryRun then
+            if smm.SendGetAllBubbleTaskRewardMessage then
+              local okM, errM = pcall(function() smm:SendGetAllBubbleTaskRewardMessage(aid) end)
+              if not okM then table.insert(out.errors, 'SnowManTask(' .. tostring(aid) .. '): ' .. tostring(errM)) end
+            elseif SFSNetwork and MsgDefines and MsgDefines.SnowManReceiveAllTaskReward then
+              local okM, errM = pcall(function() SFSNetwork.SendMessage(MsgDefines.SnowManReceiveAllTaskReward, {{ activityId = aid }}) end)
+              if not okM then table.insert(out.errors, 'SnowManReceiveAllTaskReward: ' .. tostring(errM)) end
+            end
+          end
+          _record_claim('snowman_mania', 'Snowman Mania Daily Tasks', 'SnowManReceiveAllTaskReward', aid, taskRed)
+        end
+        if lvRed > 0 then
+          local sData = c.info
+            or (smm.GetSnowManData and _safe_call(function() return smm:GetSnowManData(aid) end, nil))
+            or smm.snowManData
+          local curLv = (type(sData) == 'table' and _num(sData.level or sData.lv, 0)) or 0
+          local recvMap = {{}}
+          if type(sData) == 'table' then
+            for _, rv in pairs(sData.receiveLevels or sData.receivedLevels or sData.rewardLevels or {{}}) do
+              recvMap[_num(rv, 0)] = true
+            end
+          end
+          local claimedLvs = 0
+          for lv = 1, math.min(math.max(curLv, 1), 50) do
+            if not recvMap[lv] and claimedLvs < lvRed then
+              if not dryRun then
+                if smm.SendReceiveLevelRewardMessage then
+                  local okL, errL = pcall(function() smm:SendReceiveLevelRewardMessage(aid, lv) end)
+                  if not okL then table.insert(out.errors, 'SnowManLv(' .. tostring(lv) .. '): ' .. tostring(errL)) end
+                elseif SFSNetwork and MsgDefines and MsgDefines.SnowManReceiveLevelReward then
+                  local okL, errL = pcall(function() SFSNetwork.SendMessage(MsgDefines.SnowManReceiveLevelReward, {{ activityId = aid, level = lv }}) end)
+                  if not okL then table.insert(out.errors, 'SnowManReceiveLevelReward(' .. tostring(lv) .. '): ' .. tostring(errL)) end
+                end
+              end
+              claimedLvs = claimedLvs + 1
+            end
+          end
+          if claimedLvs > 0 then
+            _record_claim('snowman_mania', 'Snowman Mania Level Milestones', 'SnowManReceiveLevelReward', aid, claimedLvs)
+          end
+        end
+        if logRed > 0 then
+          if not dryRun then
+            if smm.SendReceiveRecordRewardMessage then
+              local okR, errR = pcall(function() smm:SendReceiveRecordRewardMessage(aid) end)
+              if not okR then table.insert(out.errors, 'SnowManRecord(' .. tostring(aid) .. '): ' .. tostring(errR)) end
+            elseif SFSNetwork and MsgDefines and MsgDefines.SnowManReceiveRecordReward then
+              local okR, errR = pcall(function() SFSNetwork.SendMessage(MsgDefines.SnowManReceiveRecordReward, {{ activityId = aid }}) end)
+              if not okR then table.insert(out.errors, 'SnowManReceiveRecordReward: ' .. tostring(errR)) end
+            end
+          end
+          _record_claim('snowman_mania', 'Snowman Mania Record Chests', 'SnowManReceiveRecordReward', aid, logRed)
+        end
+      end
+    end
+  end)
+
+  -- 7b) Dinosaur Origin Fossil Album (Season4FossilCollectionManager)
+  pcall(function()
+    local fcm = dc.Season4FossilCollectionManager
+    if not fcm then return end
+    local isOpen = (fcm.IsActOpen and _safe_call(function() return fcm:IsActOpen() end, false)) and true or false
+    local red = (fcm.GetRedCount and _num(_safe_call(function() return fcm:GetRedCount() end, 0), 0)) or 0
+    local aid = _num(fcm.activityId or fcm.actId or (fcm.GetActivityId and _safe_call(function() return fcm:GetActivityId() end, 0)), 0)
+    if aid <= 0 or not isOpen or red <= 0 then return end
+    local bookCnt = 0
+    if fcm.GetFossilCollectionList then
+      local books = _safe_call(function() return fcm:GetFossilCollectionList() end, nil)
+      if type(books) == 'table' then
+        for k, b in pairs(books) do
+          if type(b) == 'table' and (b.needRed == true or b.canGet == true or _num(b.state, 0) == 1) then
+            local bid = _num(b.bookId or b.id or k, 0)
+            if bid > 0 then
+              if not dryRun and SFSNetwork and MsgDefines and MsgDefines.Season4FossilBookReward then
+                local okB, errB = pcall(function() SFSNetwork.SendMessage(MsgDefines.Season4FossilBookReward, {{ activityId = aid, bookId = bid }}) end)
+                if not okB then table.insert(out.errors, 'Season4FossilBookReward(' .. tostring(bid) .. '): ' .. tostring(errB)) end
+              end
+              bookCnt = bookCnt + 1
+            end
+          end
+        end
+      end
+    end
+    if bookCnt > 0 then
+      _record_claim('fossil_album', 'Fossil Album Entries', 'Season4FossilBookReward', aid, bookCnt)
+    end
+    local stgCnt = 0
+    if fcm.GetFossilCollectionMainInfo then
+      local mi = _safe_call(function() return fcm:GetFossilCollectionMainInfo() end, nil)
+      if type(mi) == 'table' and type(mi.stageList) == 'table' then
+        for k, s in pairs(mi.stageList) do
+          if type(s) == 'table' and (s.canGet == true or s.needRed == true or _num(s.state, 0) == 1) then
+            local stg = _num(s.stage or s.id or k, 0)
+            if stg > 0 then
+              if not dryRun and SFSNetwork and MsgDefines and MsgDefines.ReceiveSeason4FossilBookStageRewardMessage then
+                local okS, errS = pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveSeason4FossilBookStageRewardMessage, {{ activityId = aid, stage = stg }}) end)
+                if not okS then table.insert(out.errors, 'FossilStageReward(' .. tostring(stg) .. '): ' .. tostring(errS)) end
+              end
+              stgCnt = stgCnt + 1
+            end
+          end
+        end
+      end
+    end
+    if stgCnt > 0 then
+      _record_claim('fossil_album', 'Fossil Album Stage Milestones', 'ReceiveSeason4FossilBookStageRewardMessage', aid, stgCnt)
+    end
+  end)
+
+  -- 7c) Moonlit Elegy Favor Level Chests (MoonlightCollectionDataManager)
+  pcall(function()
+    local mcd = dc.MoonlightCollectionDataManager
+    if not mcd then return end
+    local aid = (mcd.GetActivityId and _num(_safe_call(function() return mcd:GetActivityId() end, 0), 0)) or _num(mcd.activityId, 0)
+    local hasRed = (mcd.CheckRewardRedPoint and _safe_call(function() return mcd:CheckRewardRedPoint() end, false)) and true or false
+    if aid <= 0 or not hasRed or not mcd.GetChestStatus then return end
+    local mCnt = 0
+    for lv = 1, 30 do
+      if _num(_safe_call(function() return mcd:GetChestStatus(lv) end, 0), 0) == 1 then
+        if not dryRun and SFSNetwork and MsgDefines and MsgDefines.MoonlightCollectionReward then
+          local okM, errM = pcall(function() SFSNetwork.SendMessage(MsgDefines.MoonlightCollectionReward, {{ activityId = aid, level = lv }}) end)
+          if not okM then table.insert(out.errors, 'MoonlightCollectionReward(' .. tostring(lv) .. '): ' .. tostring(errM)) end
+        end
+        mCnt = mCnt + 1
+      end
+    end
+    if mCnt > 0 then
+      _record_claim('moonlit_chests', 'Moonlit Favor Level Chests', 'MoonlightCollectionReward', aid, mCnt)
+    end
+  end)
+end
+
+-- 8) Present Center & Lucky Roll Free Daily Chests (zero rose sending, zero lottery spend)
+if cPre and dc then
+  pcall(function()
+    local pm = dc.PresentManager
+    if pm and pm.IsOpen and _safe_call(function() return pm:IsOpen() end, false) then
+      if type(pm.info) == 'table' and pm.info.HasRed and _safe_call(function() return pm.info:HasRed() end, false) then
+        if not dryRun then
+          if pm.SendGetTodayReward then
+            local okP, errP = pcall(function() pm:SendGetTodayReward() end)
+            if not okP then table.insert(out.errors, 'PresentDaily: ' .. tostring(errP)) end
+          elseif SFSNetwork and MsgDefines and MsgDefines.ReceiveGiftDailyReward then
+            local okP, errP = pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveGiftDailyReward) end)
+            if not okP then table.insert(out.errors, 'ReceiveGiftDailyReward: ' .. tostring(errP)) end
+          end
+        end
+        _record_claim('present_and_lucky', 'Present Center Daily Freebie', 'ReceiveGiftDailyReward', 0, 1)
+      end
+      if pm.HasPresentLevelRed and _safe_call(function() return pm:HasPresentLevelRed() end, false) then
+        local lvCnt = 0
+        for lv = 1, 30 do
+          local canLv = false
+          if pm.CanGetLevelReward then
+            canLv = _safe_call(function() return pm:CanGetLevelReward(lv) end, false) and true or false
+          elseif pm.GetLevelRewardState then
+            canLv = (_num(_safe_call(function() return pm:GetLevelRewardState(lv) end, 0), 0) == 1)
+          end
+          if canLv then
+            if not dryRun then
+              if pm.SendGetLevelReward then
+                local okL, errL = pcall(function() pm:SendGetLevelReward(lv) end)
+                if not okL then table.insert(out.errors, 'PresentLevel(' .. tostring(lv) .. '): ' .. tostring(errL)) end
+              elseif SFSNetwork and MsgDefines and MsgDefines.ReceiveGiftLevReward then
+                local okL, errL = pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveGiftLevReward, {{ level = lv }}) end)
+                if not okL then table.insert(out.errors, 'ReceiveGiftLevReward(' .. tostring(lv) .. '): ' .. tostring(errL)) end
+              end
+            end
+            lvCnt = lvCnt + 1
+          end
+        end
+        if lvCnt > 0 then
+          _record_claim('present_and_lucky', 'Present Level Milestone Chests', 'ReceiveGiftLevReward', 0, lvCnt)
+        end
+      end
+    end
+  end)
+
+  pcall(function()
+    local lri = dc.ActLuckyRollInfo
+    if lri and type(lri.list) == 'table' then
+      for k, rInfo in pairs(lri.list) do
+        local aid = _num((type(rInfo) == 'table' and (rInfo.activityId or rInfo.actId or k)) or k, 0)
+        if aid > 0 and type(rInfo) == 'table' then
+          local canDaily = (rInfo.canGetDailyReward == true)
+            or (_num(rInfo.dailyRewardState, 0) == 1)
+            or (rInfo.GetDailyRewardRed and _safe_call(function() return rInfo:GetDailyRewardRed() end, false))
+          if canDaily then
+            if not dryRun and SFSNetwork and MsgDefines and MsgDefines.ReceiveLuckyRollDailyReward then
+              local okL, errL = pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveLuckyRollDailyReward, {{ activityId = aid }}) end)
+              if not okL then table.insert(out.errors, 'ReceiveLuckyRollDailyReward(' .. tostring(aid) .. '): ' .. tostring(errL)) end
+            end
+            _record_claim('present_and_lucky', 'Lucky Event Daily Free Chest', 'ReceiveLuckyRollDailyReward', aid, 1)
+          end
+        end
+      end
+    end
+  end)
+end
+
+if out.total_claimed > 0 then
+  out.action = dryRun and 'would_claim' or 'claimed'
+  if not dryRun then
+    pcall(function()
+      local d2 = _dismiss_modal_dialogs() or {{}}
+      for _, w in ipairs(d2) do table.insert(out.popped_modals, w) end
+    end)
+  end
+else
+  table.insert(out.detail_lines, 'No pending free seasonal dailies, supplies, passes, or milestone chests')
+end
+
+return _enc(out)
+"""
+    res = _eval_json(cd, pid, lua, timeout=14.0)
+    if not isinstance(res, dict):
+        return {"ok": False, "task": "seasonal_dailies", "dry_run": bool(dry_run), "error": "invalid_seasonal_claim_payload"}
+    if not res.get("ok"):
+        res.setdefault("task", "seasonal_dailies")
+        res.setdefault("dry_run", bool(dry_run))
+        return res
+
+    profile = resolve_season_profile(
+        season_int=res.get("season_int"),
+        config_season=res.get("config_season"),
+        world_season_id=res.get("world_season"),
+        season_show_name=str(res.get("season_show_name") or ""),
+        is_season_open=res.get("is_season_open"),
+        cur_ser_season=res.get("cur_ser_season"),
+        activity_season=res.get("activity_season"),
+        build_season=res.get("build_season"),
+        quest_season=res.get("quest_season"),
+        play_type=res.get("play_type"),
+        show_icon=str(res.get("show_icon") or ""),
+        season_show_title=str(res.get("season_show_title") or ""),
+    )
+    res["season_int"] = profile["season_int"]
+    res["season_label"] = profile["badge_text"]
+    res["theme_id"] = profile["theme_id"]
+    res["theme_key"] = profile["theme_key"]
+    res["theme_name"] = profile["theme_name"]
+    res["official_label"] = profile["official_label"]
+    res["season_profile"] = profile
+    if dry_run:
+        # Preserve claimable count while keeping total_claimed clear in dry_run reporting
+        res.setdefault("total_claimable", int(res.get("total_claimed") or 0))
+    return res
+
+
 def action_mine_melee_refresh(
     cd: Any,
     pid: int,
@@ -19331,6 +22455,7 @@ action_war_safety = run_war_safety
 action_alliance_daily = run_alliance_daily
 action_daily_tasks_complete = run_daily_tasks_complete
 action_daily_claims = run_daily_claims
+action_seasonal_dailies = run_seasonal_dailies
 action_free_recruits = run_free_recruits
 action_research_queue = run_research_queue
 action_vip_store_rewards = run_vip_store_rewards
@@ -19365,6 +22490,7 @@ TASK_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "alliance_daily": run_alliance_daily,
     "daily_tasks_complete": run_daily_tasks_complete,
     "daily_claims": run_daily_claims,
+    "seasonal_dailies": run_seasonal_dailies,
     "free_recruits": run_free_recruits,
     "research_queue": run_research_queue,
     "vip_store_rewards": run_vip_store_rewards,

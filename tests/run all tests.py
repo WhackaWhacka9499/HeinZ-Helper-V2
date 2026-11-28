@@ -73,6 +73,13 @@ from tests.testLiveTranslator import (
     TestLuaHookGeneratorAndBehavior,
     TestDaemonWiringAndGuardrails,
 )
+from tests.testSeasonalAndEvents import (
+    TestSeasonCatalogAndIndexing,
+    TestWorldEventsAndLuckyNumberEngine,
+    TestSeasonalLuaContractsAndZeroSpendSafety,
+    TestHubSeasonalBackendAndLogCleanups,
+    TestLiveGameRegressions,
+)
 
 
 TIER_MAPPING = {
@@ -98,6 +105,11 @@ TIER_MAPPING = {
         (TestR3MegamindPreloadContracts, "R3 Read-Only Preload Manifest & Readiness Gate Contracts"),
         (TestRssAndMapKillsMegamindContracts, "RSS & Map Kills Megamind Protocol & Resource Parity"),
         (TestRssAndMapKillsLuaBehavior, "RSS & Map Kills Lupa-Backed Lua Behavioral Contracts"),
+        (TestSeasonCatalogAndIndexing, "Universal Season 0-5+ Catalog & Indexing Contracts"),
+        (TestWorldEventsAndLuckyNumberEngine, "World Events UTC-2 Schedule & Lucky Number Engine"),
+        (TestSeasonalLuaContractsAndZeroSpendSafety, "Seasonal Dailies Lua 5.4 Contracts & Zero-Spend Safety"),
+        (TestHubSeasonalBackendAndLogCleanups, "Seasonal Hub Backend APIs, Cache & Log Deduplication"),
+        (TestLiveGameRegressions, "Season 2 Live Game Regressions, Formation Guard & Dead-PID Abort"),
     ],
     "Tier 2 (Boundary & Corner Cases)": [
         (TestBoundaryCornerCases, "Empty Queues, Zero Troops, High Volume Stress"),

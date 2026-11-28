@@ -44,7 +44,7 @@ PROVIDER_TIMEOUT = 4.0
 MAX_SQLITE_ROWS = 25000
 MAX_MEMORY_ENTRIES = 2000
 RECENT_HISTORY_LIMIT = 15
-TRANSLATOR_HOOK_VERSION = 5
+TRANSLATOR_HOOK_VERSION = 6
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 LASTZ_UPSTREAM_URL = "https://translate-lm.omnilojoapps.com/client.php"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HeinZTranslator/1.0"
@@ -1501,17 +1501,18 @@ local function _hzResolveBaseClassVtbl(clsOrMod, allowRequire)
     if type(cls) ~= "table" then
         return nil
     end
-    if type(debug) == "table" and type(debug.getupvalue) == "function" then
-        local mt = getmetatable(cls)
-        if type(mt) == "table" then
-            for _, mv in pairs(mt) do
-                if type(mv) == "function" then
-                    for u = 1, 8 do
-                        local un, uv = debug.getupvalue(mv, u)
-                        if not un then break end
-                        if type(uv) == "table" and type(uv[cls]) == "table" then
-                            return uv[cls]
-                        end
+    local mt = getmetatable(cls)
+    if type(mt) == "table" and type(mt.__index) == "table" then
+        return mt.__index
+    end
+    if type(debug) == "table" and type(debug.getupvalue) == "function" and type(mt) == "table" then
+        for _, mv in pairs(mt) do
+            if type(mv) == "function" then
+                for u = 1, 8 do
+                    local un, uv = debug.getupvalue(mv, u)
+                    if not un then break end
+                    if type(uv) == "table" and type(uv[cls]) == "table" then
+                        return uv[cls]
                     end
                 end
             end
@@ -1638,15 +1639,52 @@ local function _hzRestoreReplacedMessages()
     end)
 end
 
+local function _hzSetActive(obj, active)
+    if obj == nil then return end
+    pcall(function()
+        if type(obj) == "table" then
+            if type(obj.SetActive) == "function" then
+                obj:SetActive(active)
+                return
+            end
+            if obj.gameObject ~= nil then
+                obj.gameObject:SetActive(active)
+            end
+        else
+            local go = obj.gameObject
+            if go ~= nil then
+                go:SetActive(active)
+            elseif type(obj.SetActive) == "function" then
+                obj:SetActive(active)
+            end
+        end
+    end)
+end
+
+local function _hzHideChatItemTranslateUi(item)
+    if type(item) ~= "table" then return end
+    _hzSetActive(item._translateBtnObj, false)
+    _hzSetActive(item._translateExBtnObj, false)
+    _hzSetActive(item._translateGoogleBtnObj, false)
+    _hzSetActive(item._translateGoogleTips, false)
+    _hzSetActive(item._translateExTips, false)
+    _hzSetActive(item._translation, false)
+end
+
 local function _hzRefreshAllVisibleChatUI()
     pcall(function()
         local uiMgr = _G.UIManager and ((_G.UIManager.GetInstance and _G.UIManager:GetInstance()) or _G.UIManager)
         if type(uiMgr) == "table" and type(uiMgr.GetWindow) == "function" then
             local win = uiMgr:GetWindow("UIChatNew")
             local view = win and (win.view or win.View)
-            local mainView = view and (view._chatMainView or view.chatMainView or view.m_chatMainView)
-            if type(mainView) == "table" and type(mainView.RefreshScrollView) == "function" then
-                mainView:RefreshScrollView()
+            local mainView = view and (view._chatMainView or view._mainView or view.chatMainView or view.m_chatMainView)
+            if type(mainView) == "table" then
+                if type(mainView.RefreshAutoTraBtn) == "function" then
+                    mainView:RefreshAutoTraBtn()
+                end
+                if type(mainView.RefreshScrollView) == "function" then
+                    mainView:RefreshScrollView()
+                end
             end
         end
     end)
@@ -1698,6 +1736,11 @@ local _HZ_AUTO_SLOTS = {{
     "vtblChatItemUpdate",
     "vtblChatItemShowBtn",
     "vtblChatItemRefreshTr",
+    "vtblMainViewUpdateMsgList",
+    "vtblMainViewReloadData",
+    "vtblMainViewCanShowAuto",
+    "vtblTopBroadcastShowCard",
+    "vtblTopBroadcastRefreshIcon",
 }}
 
 local function _hzRestoreAutoSlots()
@@ -1826,9 +1869,12 @@ local function _hzTextHasTranslatableContent(text)
     end
     local stripped = text
         :gsub("<e:%d+/>", " ")
+        :gsub("<link=[^>]*>.-</link>", " ")
         :gsub("</?color[^>]*>", " ")
         :gsub("<#[0-9A-Fa-f]+>", " ")
         :gsub("</?[A-Za-z][^>]*>", " ")
+        :gsub("%[base64:[%w+/=]+%]", " ")
+        :gsub("%[[A-Za-z0-9_%-]+%]", " ")
         :gsub("%(%s*%d+%s*[,:]%s*%d+%s*%)", " ")
     if stripped:find("[%a]") then
         return true
@@ -1936,7 +1982,9 @@ local function _hzTryAutoTranslateMsg(tm, msg)
     if type(trMsg) == "string" and trMsg ~= "" then
         if _hasEngineProtos then
             if _hzNormStr(trMsg) ~= _hzNormStr(text) then
-                _hzApplyInPlaceText(msg, trMsg)
+                if _hzApplyInPlaceText(msg, trMsg) then
+                    _hzBroadcastMsgUpdated(msg)
+                end
             else
                 msg.translateMsg = ""
                 msg.translateMsgState = 0
@@ -1960,15 +2008,19 @@ local function _hzTryAutoTranslateMsg(tm, msg)
     end
 
     local seqKey = msg.seqId
-    if seqKey == nil and type(msg.getSeqId) == "function" then
+    if (seqKey == nil or seqKey == "" or seqKey == 0) and type(msg.getSeqId) == "function" then
         local okS, resS = pcall(msg.getSeqId, msg)
-        if okS then seqKey = resS end
+        if okS and resS ~= nil and resS ~= "" and resS ~= 0 then seqKey = resS end
     end
-    if seqKey ~= nil and _hasEngineProtos and msg.roomId ~= nil then
-        seqKey = tostring(msg.roomId) .. ":" .. tostring(seqKey)
+    if (seqKey == nil or seqKey == "" or seqKey == 0) and msg._id ~= nil and msg._id ~= "" then
+        seqKey = msg._id
     end
-    if seqKey == nil then
-        seqKey = text
+    if seqKey ~= nil and seqKey ~= "" and seqKey ~= 0 then
+        if _hasEngineProtos and msg.roomId ~= nil then
+            seqKey = tostring(msg.roomId) .. ":" .. tostring(seqKey)
+        end
+    else
+        seqKey = tostring(msg.roomId or "") .. ":" .. text
     end
     local seen = _G.__HEINZ_AUTO_TR_SEEN__
     if seen[seqKey] then
@@ -2390,18 +2442,23 @@ if _hzAuto then
     -- Viewport live-overlay hook on ChatItem vtbl: any visible bubble scrolled into view translates in-place
     local _chatItemVtbl = _hzResolveBaseClassVtbl("Slg.UI.UIChatNew.Component.ChatItem.ChatItem", true)
     if type(_chatItemVtbl) == "table" then
-        _hzWrapSlot(_chatItemVtbl, "UpdateItem", "vtblChatItemUpdate", function(origFn)
+        if _hzWrapSlot(_chatItemVtbl, "UpdateItem", "vtblChatItemUpdate", function(origFn)
             return function(self, chatData, index, ...)
                 local _res = _hzPack(origFn(self, chatData, index, ...))
                 pcall(function()
                     local cfg = _G.__HEINZ_TRANSLATOR_CFG__
-                    if cfg and cfg.enabled and cfg.auto and type(chatData) == "table" then
-                        _hzTryAutoTranslateMsg(nil, chatData)
+                    if cfg and cfg.enabled and cfg.auto then
+                        _hzHideChatItemTranslateUi(self)
+                        if type(chatData) == "table" then
+                            _hzTryAutoTranslateMsg(nil, chatData)
+                        end
                     end
                 end)
                 return _hzUnpack(_res, 1, _res.n)
             end
-        end, false)
+        end, false) then
+            _hzHookedProtos = true
+        end
         _hzWrapSlot(_chatItemVtbl, "IsShowTranslationButton", "vtblChatItemShowBtn", function(origFn)
             return function(self, ...)
                 local cfg = _G.__HEINZ_TRANSLATOR_CFG__
@@ -2415,23 +2472,113 @@ if _hzAuto then
             return function(self, ...)
                 local cfg = _G.__HEINZ_TRANSLATOR_CFG__
                 if cfg and cfg.enabled and cfg.auto then
-                    pcall(function()
-                        if self._translateBtnObj and self._translateBtnObj.gameObject then
-                            self._translateBtnObj.gameObject:SetActive(false)
-                        end
-                        if self._translateExBtnObj and self._translateExBtnObj.gameObject then
-                            self._translateExBtnObj.gameObject:SetActive(false)
-                        end
-                        if self._translateGoogleBtnObj and self._translateGoogleBtnObj.gameObject then
-                            self._translateGoogleBtnObj.gameObject:SetActive(false)
-                        end
-                        if self._translation and self._translation.gameObject then
-                            self._translation.gameObject:SetActive(false)
-                        end
-                    end)
+                    _hzHideChatItemTranslateUi(self)
                     return
                 end
                 return origFn(self, ...)
+            end
+        end, false)
+    end
+
+    -- UIChatMainView vtbl hook: auto-translate last 12 messages & hide AutoTraBtn on open/tab switch
+    local function _hzMainViewPostSync(view)
+        if type(view) ~= "table" then return end
+        local cfg = _G.__HEINZ_TRANSLATOR_CFG__
+        if not cfg or not cfg.enabled or not cfg.auto then return end
+        _hzSetActive(view._autoTraBtn, false)
+        local datas = view._chatDatas
+        if type(datas) == "table" then
+            local n = #datas
+            local startIdx = n > 12 and (n - 11) or 1
+            for _i = startIdx, n do
+                _hzTryAutoTranslateMsg(nil, datas[_i])
+            end
+        end
+    end
+
+    local _mainViewVtbl = _hzResolveBaseClassVtbl("Slg.UI.UIChatNew.Component.UIChatMainView", true)
+    if type(_mainViewVtbl) == "table" then
+        if _hzWrapSlot(_mainViewVtbl, "UpdateMsgList", "vtblMainViewUpdateMsgList", function(origFn)
+            return function(self, ...)
+                local _res = _hzPack(origFn(self, ...))
+                pcall(_hzMainViewPostSync, self)
+                return _hzUnpack(_res, 1, _res.n)
+            end
+        end, false) then
+            _hzHookedProtos = true
+        end
+        _hzWrapSlot(_mainViewVtbl, "ReloadData", "vtblMainViewReloadData", function(origFn)
+            return function(self, ...)
+                local _res = _hzPack(origFn(self, ...))
+                pcall(_hzMainViewPostSync, self)
+                return _hzUnpack(_res, 1, _res.n)
+            end
+        end, false)
+        _hzWrapSlot(_mainViewVtbl, "CanShowAutoTraBtn", "vtblMainViewCanShowAuto", function(origFn)
+            return function(self, ...)
+                local cfg = _G.__HEINZ_TRANSLATOR_CFG__
+                if cfg and cfg.enabled and cfg.auto then
+                    return false
+                end
+                return origFn(self, ...)
+            end
+        end, false)
+    end
+
+    -- TopBroadcastBarComponent vtbl hook: auto-translate megaphone shout banners & hide fanyiIcon cleanly
+    local _topBroadcastVtbl = (
+        _hzResolveBaseClassVtbl("Slg/UI/UIChatNew/Component/WorldShout/TopBroadcastBarComponent", false)
+        or _hzResolveBaseClassVtbl("Slg.UI.UIChatNew.Component.WorldShout.TopBroadcastBarComponent", false)
+    )
+    if type(_topBroadcastVtbl) == "table" then
+        _hzWrapSlot(_topBroadcastVtbl, "ShowCard", "vtblTopBroadcastShowCard", function(origFn)
+            return function(self, data, ...)
+                local _res = _hzPack(origFn(self, data, ...))
+                pcall(function()
+                    local cfg = _G.__HEINZ_TRANSLATOR_CFG__
+                    if cfg and cfg.enabled and cfg.auto and type(self) == "table" then
+                        _hzSetActive(self.fanyiBtn, false)
+                        _hzSetActive(self.fanyiIcon, false)
+                        if type(data) == "table" and not self.translateState then
+                            local sameInFlight = (self._hzTopTrInFlight == true and self._hzLastTopData == data)
+                            if not sameInFlight then
+                                local rawContent = data.content
+                                if type(rawContent) ~= "string" or rawContent == "" then
+                                    rawContent = data.originalMsg
+                                end
+                                if type(rawContent) == "string" and rawContent ~= "" and _hzTextHasTranslatableContent(rawContent) then
+                                    self._hzLastTopData = data
+                                    self._hzTopTrInFlight = true
+                                    if type(self.TranslateMsg) == "function" then
+                                        pcall(self.TranslateMsg, self)
+                                        if self.translateState then
+                                            self._hzTopTrInFlight = false
+                                        end
+                                    else
+                                        self._hzTopTrInFlight = false
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end)
+                return _hzUnpack(_res, 1, _res.n)
+            end
+        end, false)
+        _hzWrapSlot(_topBroadcastVtbl, "RefreshTranslateIcon", "vtblTopBroadcastRefreshIcon", function(origFn)
+            return function(self, ...)
+                local _res = _hzPack(origFn(self, ...))
+                pcall(function()
+                    if type(self) == "table" then
+                        self._hzTopTrInFlight = false
+                        local cfg = _G.__HEINZ_TRANSLATOR_CFG__
+                        if cfg and cfg.enabled and cfg.auto then
+                            _hzSetActive(self.fanyiBtn, false)
+                            _hzSetActive(self.fanyiIcon, false)
+                        end
+                    end
+                end)
+                return _hzUnpack(_res, 1, _res.n)
             end
         end, false)
     end
@@ -2443,9 +2590,20 @@ if _hzAuto then
                 _G.CS.UnityEngine.Application.runInBackground = true
             end
         end)
-    end
-    if _hasEngineProtos and type(rm) == "table" then
-        pcall(_hzScanActiveRoomsOnly, tm, rm, 8)
+        pcall(function()
+            local uiMgr = _G.UIManager and ((_G.UIManager.GetInstance and _G.UIManager:GetInstance()) or _G.UIManager)
+            if type(uiMgr) == "table" and type(uiMgr.GetWindow) == "function" then
+                local win = uiMgr:GetWindow("UIChatNew")
+                local view = win and (win.view or win.View)
+                local mainView = view and (view._chatMainView or view._mainView or view.chatMainView or view.m_chatMainView)
+                if type(mainView) == "table" then
+                    _hzMainViewPostSync(mainView)
+                end
+            end
+        end)
+        if type(rm) == "table" then
+            pcall(_hzScanActiveRoomsOnly, tm, rm, 8)
+        end
         _hzRefreshAllVisibleChatUI()
     end
 end
@@ -2523,6 +2681,35 @@ local function _hzGetInstVtblDiag(inst)
     return nil
 end
 
+local function _hzResolveVtblDiag(clsOrMod)
+    local cls = clsOrMod
+    if type(clsOrMod) == "string" then
+        cls = _hzGetLoadedDiag(clsOrMod) or _G[clsOrMod]
+    end
+    if type(cls) ~= "table" then return nil end
+    local mt = getmetatable(cls)
+    if type(mt) == "table" and type(mt.__index) == "table" then
+        return mt.__index
+    end
+    if type(debug) == "table" and type(debug.getupvalue) == "function" and type(mt) == "table" then
+        for _, mv in pairs(mt) do
+            if type(mv) == "function" then
+                for u = 1, 8 do
+                    local un, uv = debug.getupvalue(mv, u)
+                    if not un then break end
+                    if type(uv) == "table" and type(uv[cls]) == "table" then
+                        return uv[cls]
+                    end
+                end
+            end
+        end
+    end
+    if rawget(cls, "__index") == cls then
+        return cls
+    end
+    return nil
+end
+
 local cm = _hzResolveCmDiag()
 local tm = _hzResolveTmDiag(cm)
 local rm = (type(cm) == "table") and (cm.Room or cm.RoomManager) or nil
@@ -2586,6 +2773,18 @@ if type(cfg) == "table" and cfg.enabled and type(origs) == "table" then
             allSlotsOk = false
         end
 
+        local chatItemVtbl = _hzResolveVtblDiag("Slg.UI.UIChatNew.Component.ChatItem.ChatItem")
+        if chatItemVtbl ~= nil then
+            local okCI, mCI = _hzCheckSlot(chatItemVtbl, "UpdateItem", "vtblChatItemUpdate", false)
+            if not okCI then allSlotsOk = false elseif mCI then matchedAny = true end
+        end
+
+        local mainViewVtbl = _hzResolveVtblDiag("Slg.UI.UIChatNew.Component.UIChatMainView")
+        if mainViewVtbl ~= nil then
+            local okMV, mMV = _hzCheckSlot(mainViewVtbl, "UpdateMsgList", "vtblMainViewUpdateMsgList", false)
+            if not okMV then allSlotsOk = false elseif mMV then matchedAny = true end
+        end
+
         local dcCfg = (type(_G.LuaEntry) == "table") and _G.LuaEntry.DataConfig or nil
         if type(dcCfg) == "table" and type(dcCfg.CheckSwitch) == "function" then
             local okD, _ = _hzCheckSlot(dcCfg, "CheckSwitch", "dataConfigCheckSwitch", false)
@@ -2624,14 +2823,30 @@ if type(_G.TranslateUrlList) == "table" and type(_G.TranslateUrlList[1]) == "str
     translateUrl = _G.TranslateUrlList[1]
 end
 
+local origKeys = {}
+if type(origs) == "table" then
+    for k, v in pairs(origs) do
+        if type(v) == "table" then
+            origKeys[#origKeys + 1] = tostring(k)
+        end
+    end
+    table.sort(origKeys)
+end
+local origParts = {}
+for i = 1, #origKeys do
+    origParts[i] = '"' .. _hzJsonEsc(origKeys[i]) .. '"'
+end
+local origKeysJson = "[" .. table.concat(origParts, ",") .. "]"
+
 return string.format(
-    '{"hooked":%s,"hasCm":%s,"hasTm":%s,"screenTranslation":%s,"autoTraActive":%s,"translateUrl":"%s"}',
+    '{"hooked":%s,"hasCm":%s,"hasTm":%s,"screenTranslation":%s,"autoTraActive":%s,"translateUrl":"%s","origKeys":%s}',
     tostring(hooked),
     tostring(hasCm),
     tostring(hasTm),
     tostring(screenTranslation),
     tostring(autoTraActive),
-    _hzJsonEsc(translateUrl)
+    _hzJsonEsc(translateUrl),
+    origKeysJson
 )
 """.strip()
 

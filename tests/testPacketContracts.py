@@ -471,9 +471,9 @@ class TestPacketContracts(unittest.TestCase):
         self.assertIn("tech_only_mode = bool(tech_only", src_ad)
 
     def test_phase_c_all_32_tasks_telemetry_and_truthy_zero_safety(self) -> None:
-        """Verify all 32 TASK_REGISTRY tasks emit non-empty detail_lines and message, and bot_mine_melee / daemon / multi_client_bot use atomic writes and truthy-0 safe helpers."""
-        self.assertEqual(len(ba.TASK_REGISTRY), 32)
-        self.assertEqual(len(ba.TASK_ORDER), 31)
+        """Verify all TASK_REGISTRY tasks emit non-empty detail_lines and message, and bot_mine_melee / daemon / multi_client_bot use atomic writes and truthy-0 safe helpers."""
+        self.assertEqual(len(ba.TASK_REGISTRY), 33)
+        self.assertEqual(len(ba.TASK_ORDER), 32)
         self.assertEqual(set(ba.TASK_REGISTRY) - set(ba.TASK_ORDER), {"dismiss_popups"})
         self.assertEqual(set(ba.TASK_ORDER) - set(ba.TASK_REGISTRY), set())
         for t_name in ba.TASK_REGISTRY:
@@ -709,16 +709,18 @@ class TestPacketContracts(unittest.TestCase):
         mcb = _load("test_mcb_hp_parity", "tools/multi client bot.py")
         hub = _load("test_hub_hp_parity", "launcher/heinzhubweb.py")
 
-        self.assertEqual(len(ba.TASK_ORDER), 31)
-        self.assertEqual(len(ba.TASK_REGISTRY), 32)
+        self.assertEqual(len(ba.TASK_ORDER), 32)
+        self.assertEqual(len(ba.TASK_REGISTRY), 33)
         self.assertEqual(set(ba.TASK_REGISTRY) - set(ba.TASK_ORDER), {"dismiss_popups"})
         self.assertIn("hero_progression", ba.TASK_ORDER)
         self.assertIn("hero_progression", ba.TASK_REGISTRY)
+        self.assertIn("seasonal_dailies", ba.TASK_ORDER)
+        self.assertIn("seasonal_dailies", ba.TASK_REGISTRY)
 
         stage4 = mcb.STAGE_DEFINITIONS[3]
         self.assertEqual(stage4["key"], "stage_4_base_production")
         self.assertIn("hero_progression", stage4["tasks"])
-        self.assertEqual(len(mcb.STAGE_TASK_ORDER), 29)
+        self.assertEqual(len(mcb.STAGE_TASK_ORDER), 30)
         self.assertIn("hero_progression", mcb.STAGE_TASK_ORDER)
 
         self.assertIn("hero_progression", hub.HubBackend._RULE_KEYS)
@@ -830,6 +832,212 @@ class TestPacketContracts(unittest.TestCase):
         self.assertEqual(len(res.get("threats", [])), 2)
         self.assertEqual(len(res.get("reinforcements", [])), 1)
         self.assertEqual(res["reinforcements"][0]["targetPoint"], 505505)
+
+    def test_phase1_live_log_4_bug_fixes_verified(self) -> None:
+        """Verify all 4 Phase 1 bug fixes from the live [17:32:13..17:33:10] user log."""
+        import importlib.util
+        from unittest.mock import patch
+        from lupa import LuaRuntime
+
+        root_dir = Path(__file__).resolve().parent.parent
+
+        def _load(name: str, rel: str):
+            spec = importlib.util.spec_from_file_location(name, str(root_dir / rel))
+            mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(mod)
+            return mod
+
+        cd_mod = _load("test_cd_phase1", "tools/client discovery.py")
+        mcb_mod = _load("test_mcb_phase1", "tools/multi client bot.py")
+
+        # 1. building_upgrades boolean started preservation & upgrade_started verification
+        norm_bool_true = ba._normalize_eval_payload({"ok": True, "started": True, "state": 1})
+        self.assertIs(norm_bool_true["started"], True)
+        norm_bool_false = ba._normalize_eval_payload({"ok": True, "started": False, "state": 0})
+        self.assertIs(norm_bool_false["started"], False)
+        norm_empty_dict = ba._normalize_eval_payload({"ok": True, "started": {}})
+        self.assertEqual(norm_empty_dict["started"], [])
+
+        bldg_calls: list[dict] = [
+            {
+                "ok": True,
+                "action": "upgraded",
+                "upgraded": {"uuid": "400000_1", "itemId": 400000, "level": 27, "targetLevel": 28, "upgradeTimeSec": 3600},
+            },
+            {
+                "ok": True,
+                "upgrade_started": True,
+                "started": True,
+                "state": 1,
+                "level": 27,
+                "in_game_tips": ["Daily Task - Skillful Craftsman - Complete"],
+            },
+        ]
+        with patch.object(ba, "_eval_json", side_effect=lambda *a, **kw: dict(bldg_calls.pop(0))), patch("time.sleep"):
+            b_res = ba.run_building_upgrades(object(), 1111, {}, {}, dry_run=False)
+        self.assertTrue(b_res["ok"])
+        self.assertEqual(b_res["action"], "upgraded")
+        self.assertNotEqual(b_res.get("reason"), "server_rejected_upgrade")
+
+        # Even if legacy started=[] with state=1 is returned, state!=0 confirms the upgrade
+        bldg_calls_legacy = [
+            {
+                "ok": True,
+                "action": "upgraded",
+                "upgraded": {"uuid": "400000_1", "itemId": 400000, "level": 27, "targetLevel": 28, "upgradeTimeSec": 3600},
+            },
+            {"ok": True, "started": [], "state": 1, "level": 27},
+        ]
+        with patch.object(ba, "_eval_json", side_effect=lambda *a, **kw: dict(bldg_calls_legacy.pop(0))), patch("time.sleep"):
+            b_res_leg = ba.run_building_upgrades(object(), 1111, {}, {}, dry_run=False)
+        self.assertTrue(b_res_leg["ok"])
+        self.assertEqual(b_res_leg["action"], "upgraded")
+
+        # 2. hero_battlefield quick-fight poll wait & cur_ch > prev_ch advancement (ch=50->51)
+        src_hb = inspect.getsource(ba.run_hero_battlefield)
+        self.assertIn("cur_ch > prev_ch", src_hb)
+        self.assertIn("new_ch > prev_ch", src_hb)
+        self.assertIn("(now_poll - poll_start) >= 1.8", src_hb)
+
+        hb_evals = [
+            # inspect_lua precheck
+            {
+                "ok": True,
+                "event_open": True,
+                "camps": {
+                    "1": {
+                        "camp": 1,
+                        "unlocked": True,
+                        "can_fight": True,
+                        "failed_this_period": False,
+                        "target_chapter": 50,
+                        "unlock_chapter": 50,
+                        "cur_level": 0,
+                        "top_heroes": [{"id": 101, "uuid": "h1", "camp": 1, "power": 28000000}],
+                        "marching_hero_count": 0,
+                        "troop_cap": 10000,
+                    },
+                    "2": {"camp": 2, "unlocked": False},
+                    "3": {"camp": 3, "unlocked": False},
+                },
+            },
+            # step_lua send (quick-fight Ch50 Lvl1)
+            {
+                "ok": True,
+                "sent": True,
+                "is_quick_fight": True,
+                "prev_ch": 50,
+                "prev_camp_ch": 50,
+                "prev_lvl": 0,
+                "prev_camp_lvl": 0,
+                "prev_unlock_lev": 500,
+                "target_ch": 50,
+                "target_lvl_idx": 1,
+                "trig_lvl_id": 5001,
+                "our_power": 143900831,
+                "enemy_power": 13400000,
+                "win_rate_est": 1.0,
+            },
+            # poll #1 at 0.45s: in_bl=False, SFS hasn't updated cur_ch yet -> must NOT break early!
+            {
+                "ok": True,
+                "cur_ch": 50,
+                "cur_camp_ch": 50,
+                "cur_lvl": 0,
+                "cur_unlock_lev": 500,
+                "failed_this_period": False,
+                "can_fight": True,
+                "in_bl": False,
+            },
+            # poll #2 at 0.90s: SFS updated cur_ch 50 -> 51 (cur_lvl still 0) -> must detect win!
+            {
+                "ok": True,
+                "cur_ch": 51,
+                "cur_camp_ch": 50,
+                "cur_lvl": 0,
+                "cur_unlock_lev": 500,
+                "failed_this_period": False,
+                "can_fight": True,
+                "in_bl": False,
+            },
+        ]
+        with (
+            patch.object(ba, "_eval_json", side_effect=lambda *a, **kw: dict(hb_evals.pop(0))),
+            patch.object(ba, "snapshot_formations_and_gear", return_value={"ok": True}),
+            patch.object(ba, "restore_formations_and_gear", return_value={"ok": True}),
+            patch("time.sleep"),
+        ):
+            hb_res = ba.run_hero_battlefield(
+                object(),
+                1111,
+                {},
+                {"hero_battlefield": {"max_battles_per_faction": 1, "use_quick_deploy": True, "auto_skip_battle": True}},
+                dry_run=False,
+            )
+        self.assertTrue(hb_res["ok"])
+        self.assertEqual(hb_res["total_wins"], 1)
+        self.assertEqual(hb_res["total_failures"], 0)
+        f1_rep = hb_res["factions"]["1"]
+        self.assertEqual(f1_rep["wins"], 1)
+        self.assertEqual(f1_rep["end_chapter"], 51)
+        self.assertTrue(f1_rep["battles"][0]["won"])
+        self.assertFalse(f1_rep["battles"][0]["failed"])
+
+        # 3. Application.runInBackground = true & _eval_json Lua tick timeout retry
+        self.assertIn("Application.runInBackground = true", ba._LUA_COMMON_BOOTSTRAP)
+        self.assertIn("Application.runInBackground = true", ba._LUA_COMMON_SHIM)
+        self.assertIn("app.runInBackground = true", cd_mod.LUA_QUICK_STATUS)
+
+        class _TimeoutRetryCD:
+            def __init__(self) -> None:
+                self.calls: list[float] = []
+
+            def frida_eval_lua(self, pid: int, lua_code: str, timeout: float = 8.0):
+                self.calls.append(timeout)
+                if len(self.calls) == 1:
+                    return False, "Client busy or scene loading (Lua tick timeout)."
+                return True, '{"ok": true, "retried": true}'
+
+        retry_cd = _TimeoutRetryCD()
+        with patch("time.sleep") as mock_sleep:
+            eval_res = ba._eval_json(retry_cd, 98765, "return _enc({ok=true})", timeout=8.0)
+        self.assertTrue(eval_res["ok"])
+        self.assertTrue(eval_res.get("retried"))
+        self.assertEqual(len(retry_cd.calls), 2)
+        self.assertEqual(retry_cd.calls[0], 8.0)
+        self.assertEqual(retry_cd.calls[1], 10.0)
+        mock_sleep.assert_called_with(0.6)
+
+        # 4. (#E000000) filtering & stale >3s popup log pruning in Lua VM
+        dirty_tips = [
+            "E000000",
+            "Sorry, an unknown error occurred. Please try again or leave us feedback. (#E000000)",
+            "Valid Tip",
+        ]
+        self.assertEqual(ba._clean_in_game_tips(dirty_tips), ["Valid Tip"])
+        self.assertEqual(mcb_mod._clean_tips_list(dirty_tips), ["Valid Tip"])
+
+        lua_rt = LuaRuntime(unpack_returned_tuples=True)
+        lua_rt.execute(ba._LUA_COMMON_BOOTSTRAP)
+        self.assertFalse(
+            lua_rt.eval(
+                "_G.__hzBridge.is_valid_tip('Sorry, an unknown error occurred. Please try again or leave us feedback. (#E000000)')"
+            )
+        )
+        self.assertTrue(lua_rt.eval("_G.__hzBridge.is_valid_tip('Daily Task Complete')"))
+
+        # Stale tip (>3s old) vs fresh tip in _enc
+        lua_rt.execute(
+            """
+            local now = os.time()
+            _G.__hzPopupLog = { 'Stale Cross-Task Tip', 'Fresh Task Tip' }
+            _G.__hzPopupLogTs = { now - 10, now }
+            """
+        )
+        import json as _json
+        encoded_out = _json.loads(lua_rt.eval("_G.__hzBridge.enc({ ok = true })"))
+        self.assertEqual(encoded_out.get("in_game_tips"), ["Fresh Task Tip"])
 
 
 if __name__ == "__main__":

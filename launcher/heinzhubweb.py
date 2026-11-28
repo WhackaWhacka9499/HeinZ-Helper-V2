@@ -478,7 +478,7 @@ _JSON_MEM_CACHE_MAX = 64
 _JSON_MEM_CACHE: dict[str, tuple[tuple[int, int, int, int], Any]] = {}
 _CONSOLE_FILE_LOCK = threading.Lock()
 _LIVE_CONSOLE_MAX_BYTES = 5 * 1024 * 1024
-_HEX_TIP_FILTER_RE = re.compile(r"^#?[0-9A-Fa-f]{6,8}(?:\s*\(#?[0-9A-Fa-f]{6,8}\))?$")
+_HEX_TIP_FILTER_RE = re.compile(r"^(?:\(#?[0-9A-Fa-f]{6,8}\)|#?[0-9A-Fa-f]{6,8}(?:\s*\(#?[0-9A-Fa-f]{6,8}\))?)$")
 
 
 def _stat_sig_from_stat(st: os.stat_result) -> tuple[int, int, int, int]:
@@ -527,8 +527,16 @@ def _as_dict(val: Any) -> dict[str, Any]:
     return dict(val) if isinstance(val, dict) else {}
 
 
+def _is_passive_hospital_spam_tip(tip: Any) -> bool:
+    """Detect repetitive passive hospital toast (#390170 'You've helped all Allies.') that should not spam background logs."""
+    s = str(tip or "").strip().lower()
+    if not s:
+        return True
+    return "#390170" in s or "(390170)" in s or "you've helped all allies" in s
+
+
 def _filter_in_game_tips(tips: Any) -> list[str]:
-    """Filter out Unity RichText hex color strings (e.g. E000000) and deduplicate consecutive/repeated tips."""
+    """Filter out Unity RichText hex color strings (e.g. E000000 / (#E000000)) and deduplicate consecutive/repeated tips."""
     seq = _as_list(tips) if isinstance(tips, (list, tuple, dict)) else []
     if not seq:
         return []
@@ -538,7 +546,8 @@ def _filter_in_game_tips(tips: Any) -> list[str]:
         if isinstance(item, (dict, list, tuple)):
             continue
         s = str(item or "").strip()
-        if not s or _HEX_TIP_FILTER_RE.match(s) or s.upper() == "E000000":
+        su = s.upper()
+        if not s or _HEX_TIP_FILTER_RE.match(s) or su == "E000000" or "(#E000000)" in su or "(E000000)" in su:
             continue
         if s not in seen:
             seen.add(s)
@@ -2096,6 +2105,13 @@ TASK_CATALOG: list[dict[str, str]] = [
         "category": "Daily Care & Alliance",
         "tag": "Rewards + Passes",
         "desc": "Claims all completed Daily Tasks, Daily Activity Milestone Chests (1-6), Achievements, Chapter Tasks, and all active Battle Passes & Event Passes.",
+    },
+    {
+        "key": "seasonal_dailies",
+        "title": "Seasonal Dailies & Freebies",
+        "category": "Daily Care & Alliance",
+        "tag": "S1-S5+ Free Claims",
+        "desc": "Universal Season 1+ headless free-reward claimer: collects free Season Pass tiers/tasks, Season Weekly Pass free daily chests, Weekly Buff chests, Season Influence boxes, Season Trial milestones, Snowman Mania / Fossil Album / Moonlit Favor chests, and free daily gift chests with zero diamond or IAP spend.",
     },
     {
         "key": "vip_store_rewards",
@@ -3819,12 +3835,22 @@ class HubBackend:
                 tips = _filter_in_game_tips(res.get("in_game_tips") or res.get("tips") or [])
                 modals = [str(m).strip() for m in _as_list(res.get("popped_modals") or res.get("modals")) if str(m).strip()]
                 errs: list[str] = []
+                seen_err_norms: set[str] = set()
                 for ek in ("send_errors", "errors"):
                     ev = res.get(ek)
                     if isinstance(ev, (list, tuple, dict)):
-                        errs.extend(str(x).strip() for x in _as_list(ev) if str(x).strip())
+                        for x in _as_list(ev):
+                            xs = str(x).strip()
+                            xn = self._norm_log_dedup(xs)
+                            if xs and xn not in seen_err_norms:
+                                seen_err_norms.add(xn)
+                                errs.append(xs)
                 if not res.get("ok", True) and res.get("error"):
-                    errs.append(str(res.get("error")).strip())
+                    es = str(res.get("error")).strip()
+                    en = self._norm_log_dedup(es)
+                    if es and en not in seen_err_norms:
+                        seen_err_norms.add(en)
+                        errs.append(es)
 
                 client_did_work = helped_n > 0 or reqs_n > 0 or chests_n > 0
                 if client_did_work:
@@ -4048,12 +4074,22 @@ class HubBackend:
                 tips = _filter_in_game_tips(res.get("in_game_tips") or res.get("tips") or [])
                 modals = [str(m).strip() for m in _as_list(res.get("popped_modals") or res.get("modals")) if str(m).strip()]
                 errs: list[str] = []
+                seen_err_norms: set[str] = set()
                 for ek in ("send_errors", "errors"):
                     ev = res.get(ek)
                     if isinstance(ev, (list, tuple, dict)):
-                        errs.extend(str(x).strip() for x in _as_list(ev) if str(x).strip())
+                        for x in _as_list(ev):
+                            xs = str(x).strip()
+                            xn = self._norm_log_dedup(xs)
+                            if xs and xn not in seen_err_norms:
+                                seen_err_norms.add(xn)
+                                errs.append(xs)
                 if not res.get("ok", True) and res.get("error"):
-                    errs.append(str(res.get("error")).strip())
+                    es = str(res.get("error")).strip()
+                    en = self._norm_log_dedup(es)
+                    if es and en not in seen_err_norms:
+                        seen_err_norms.add(en)
+                        errs.append(es)
 
                 if donated_n > 0:
                     tick_had_action = True
@@ -4348,7 +4384,8 @@ class HubBackend:
                                                 "ok" if (queued > 0 or collected) else "info",
                                             )
                                             for tip in _filter_in_game_tips(r.get("in_game_tips") or r.get("tips") or []):
-                                                self.log(f"[Always-On Daemon] [Hospital] [{c_lbl}] In-game tip: {tip}", "info")
+                                                if not _is_passive_hospital_spam_tip(tip):
+                                                    self.log(f"[Always-On Daemon] [Hospital] [{c_lbl}] In-game tip: {tip}", "info")
                                             last_hosp_sig[c_pid] = sig
                                             last_hosp_ts[c_pid] = log_now
                                     next_hosp_ts = time.time() + (0.8 if any_fast_ready else 1.5)
@@ -4661,8 +4698,12 @@ class HubBackend:
                 _record(body)
             elif ln.startswith("[BOT_ERR]"):
                 body = ln[len("[BOT_ERR]"):].strip()
-                self.log(f"[ERR] {body}", "err", category="ERR")
-                _record(body)
+                bn = self._norm_log_dedup(body)
+                if bn and bn not in state["streamed_norm"]:
+                    self.log(f"[ERR] {body}", "err", category="ERR")
+                    _record(body)
+                    if ":" in body:
+                        _record(body.split(":", 1)[1].strip())
             elif ln.startswith("[CYCLE_SUMMARY]"):
                 body = ln[len("[CYCLE_SUMMARY]"):].strip()
                 self.log(f"[OK] {body}", "ok", category="OK")
@@ -4777,16 +4818,30 @@ class HubBackend:
                 )
                 streamed_norm.add(self._norm_log_dedup(ms))
 
-        # 5. RPC / send_errors / errors
+        # 5. RPC / send_errors / errors (deduplicated against send_errors == error and already-streamed [BOT_ERR])
         raw_errs: list[str] = []
+        seen_raw_errs: set[str] = set()
         for ek in ("send_errors", "errors"):
             ev = t_res.get(ek)
             if isinstance(ev, (list, tuple, dict)):
-                raw_errs.extend(str(x).strip() for x in _as_list(ev) if str(x).strip())
+                for x in _as_list(ev):
+                    xs = str(x).strip()
+                    xn = self._norm_log_dedup(xs)
+                    if xs and xn not in seen_raw_errs:
+                        seen_raw_errs.add(xn)
+                        raw_errs.append(xs)
             elif isinstance(ev, str) and ev.strip():
-                raw_errs.append(ev.strip())
+                xs = ev.strip()
+                xn = self._norm_log_dedup(xs)
+                if xn not in seen_raw_errs:
+                    seen_raw_errs.add(xn)
+                    raw_errs.append(xs)
         if not t_res.get("ok", True) and t_res.get("error"):
-            raw_errs.append(str(t_res.get("error")).strip())
+            xs = str(t_res.get("error")).strip()
+            xn = self._norm_log_dedup(xs)
+            if xs and xn not in seen_raw_errs:
+                seen_raw_errs.add(xn)
+                raw_errs.append(xs)
         for es in raw_errs:
             if es and not _was_seen(es):
                 self.log(f"[ERR] [{c_lbl}] ({t_name}) RPC/Send Error: {es}", "err", category="ERR")
@@ -5205,7 +5260,8 @@ class HubBackend:
         "trucks", "furylord", "bounties", "bounty_steal", "mining_event",
         "vip_store_rewards", "area_exploration", "hero_battlefield", "arena",
         "war_safety", "hospital_heal", "auto_help", "alliance_daily", "always_on_daemon",
-        "research_queue", "radar_events", "free_recruits", "garage_upgrades", "hero_progression", "daily_tasks_complete",
+        "research_queue", "radar_events", "free_recruits", "garage_upgrades", "hero_progression",
+        "daily_tasks_complete", "seasonal_dailies",
     )
 
     def _build_config_snapshot(
@@ -12658,6 +12714,732 @@ class HubBackend:
         finally:
             self._end_hero_progression_lock(hp_locks)
 
+    # ------------------------------------------------------------------
+    # Universal Season 1+ Hub, Weekly World Events & Lucky Number Engine
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _clean_seasonal_account_key(label: str, pid: int | None = None) -> str:
+        raw = str(label or "").strip()
+        raw = raw.replace("\u00b2", "2").replace("\u00b3", "3").replace("\u00b9", "1")
+        cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", raw.lower()).strip("_")
+        if cleaned and cleaned != "client":
+            return cleaned
+        return f"pid_{pid}" if pid else "default"
+
+    def _seasonal_hub_cache_path(self) -> str:
+        return os.path.join(HEINZ_DATA_DIR, "json cache", "seasonal_hub_cache.json")
+
+    def _seasonal_hub_read_paths(self) -> list[str]:
+        primary = self._seasonal_hub_cache_path()
+        paths = [primary]
+        if os.path.normcase(os.path.abspath(HEINZ_DATA_DIR)) == os.path.normcase(os.path.abspath(_INITIAL_HEINZ_DATA_DIR)):
+            local_root = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+            fallback = os.path.join(local_root, "HeinZ", "data", "json cache", "seasonal_hub_cache.json")
+            if os.path.normcase(os.path.abspath(fallback)) != os.path.normcase(os.path.abspath(primary)):
+                paths.append(fallback)
+        return paths
+
+    def _load_seasonal_hub_cache(self) -> tuple[dict[str, Any], str]:
+        for cand in self._seasonal_hub_read_paths():
+            if os.path.isfile(cand):
+                raw = _load_json_cached(cand, default=None)
+                if isinstance(raw, dict):
+                    return copy.deepcopy(raw), cand
+        return {
+            "version": 1,
+            "updated_at": 0.0,
+            "lucky_number_state": {},
+            "accounts": {},
+            "last_live_events": {},
+        }, self._seasonal_hub_cache_path()
+
+    def _save_seasonal_hub_cache(self, data: dict[str, Any]) -> str:
+        target = self._seasonal_hub_cache_path()
+        payload = dict(data)
+        payload["version"] = 1
+        payload["updated_at"] = round(time.time(), 3)
+        _atomic_write_json(target, payload)
+        return target
+
+    def _discover_cached_world_season_accounts(self) -> dict[str, dict[str, Any]]:
+        """Read cached *_world_season.json files so UI displays instant per-account Season data before live scan."""
+        found: dict[str, dict[str, Any]] = {}
+        scan_dirs = [os.path.join(HEINZ_DATA_DIR, "json cache")]
+        if os.path.normcase(os.path.abspath(HEINZ_DATA_DIR)) == os.path.normcase(os.path.abspath(_INITIAL_HEINZ_DATA_DIR)):
+            local_root = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+            appdata_dir = os.path.join(local_root, "HeinZ", "data", "json cache")
+            if os.path.normcase(os.path.abspath(appdata_dir)) != os.path.normcase(os.path.abspath(scan_dirs[0])):
+                scan_dirs.append(appdata_dir)
+
+        for dpath in scan_dirs:
+            if not os.path.isdir(dpath):
+                continue
+            try:
+                fnames = sorted(os.listdir(dpath))
+            except OSError:
+                continue
+            for fn in fnames:
+                fl = fn.lower()
+                if not fl.endswith("_world_season.json") and fl != "world_season_last.json":
+                    continue
+                fpath = os.path.join(dpath, fn)
+                obj = _load_json_cached(fpath, default=None)
+                if not isinstance(obj, dict):
+                    continue
+                acct_lbl = str(obj.get("account_label") or "").strip()
+                if not acct_lbl and fl.endswith("_world_season.json"):
+                    acct_lbl = fn[: -len("_world_season.json")].replace("_", " ").strip().title()
+                if not acct_lbl:
+                    acct_lbl = "Main"
+                akey = self._clean_seasonal_account_key(acct_lbl)
+                prev = found.get(akey)
+                prev_ts = float((prev or {}).get("timestamp") or 0.0)
+                cur_ts = float(obj.get("timestamp") or 0.0)
+                if prev is None or cur_ts >= prev_ts:
+                    found[akey] = {
+                        "account_key": akey,
+                        "label": acct_lbl,
+                        "server_id": _safe_int(obj.get("server_id"), 0),
+                        "timestamp": cur_ts,
+                        "season": _safe_int(obj.get("season"), None),
+                        "config_season": _safe_int(obj.get("config_season"), None),
+                        "world_season_id": _safe_int(obj.get("world_season_id"), None),
+                        "season_key": str(obj.get("season_key") or ""),
+                        "season_show_name": str(obj.get("season_show_name") or ""),
+                    }
+        return found
+
+    def _get_seasonal_auto_cycle_flags(self) -> dict[str, bool]:
+        main_en = True
+        farm_en = True
+        if multi_client_bot is not None:
+            try:
+                cfg = multi_client_bot.load_config()
+                defs = cfg.get("client_defaults") or {}
+                main_t = (defs.get("main") or {}).get("tasks") or {}
+                farm_t = (defs.get("farm") or {}).get("tasks") or {}
+                global_t = cfg.get("enabled_tasks") or {}
+                main_en = bool(main_t.get("seasonal_dailies", True))
+                farm_en = bool(farm_t.get("seasonal_dailies", True))
+                if "seasonal_dailies" in global_t and not bool(global_t["seasonal_dailies"]):
+                    main_en = False
+                    farm_en = False
+            except Exception:
+                pass
+        return {
+            "enabled": bool(main_en or farm_en),
+            "main_enabled": bool(main_en),
+            "farm_enabled": bool(farm_en),
+        }
+
+    def get_world_events_and_seasonal_hub(
+        self,
+        pid: int | None = None,
+        force_live: bool = False,
+        include_all_clients: bool = True,
+        now_utc_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Return deterministic + live-augmented Season 1+ Command Center, Weekly World Events, and Lucky Number payload."""
+        if bot_actions is None:
+            return {"ok": False, "error": "bot_actions module unavailable"}
+
+        now_ts = float(now_utc_ts if now_utc_ts is not None else time.time())
+        cache_data, cache_path = self._load_seasonal_hub_cache()
+        cached_accounts: dict[str, Any] = dict(cache_data.get("accounts") or {})
+        lucky_cache_state: dict[str, Any] = dict(cache_data.get("lucky_number_state") or {})
+        live_events_merged: dict[str, Any] = dict(cache_data.get("last_live_events") or {})
+        cache_dirty = False
+
+        # Discover running processes safely without blocking when none are active
+        running_procs: list[dict[str, Any]] = []
+        if client_discovery is not None:
+            try:
+                running_procs = list(client_discovery.find_running_processes() or [])
+            except Exception:
+                running_procs = []
+        if not running_procs:
+            with self._lock:
+                running_procs = list(self.running_clients)
+
+        requested_pid = _safe_int(pid, None) if pid is not None else None
+        if requested_pid is not None and requested_pid <= 0:
+            requested_pid = None
+
+        live_scanned_count = 0
+        live_lucky_probes: list[dict[str, Any]] = []
+        running_by_key: dict[str, dict[str, Any]] = {}
+
+        for proc in running_procs:
+            c_pid = _safe_int(proc.get("pid"), 0)
+            if c_pid <= 0:
+                continue
+            c_label = self._client_display_name(proc) or str(proc.get("label") or f"PID {c_pid}")
+            akey = self._clean_seasonal_account_key(c_label, c_pid)
+            running_by_key[akey] = {
+                "pid": c_pid,
+                "label": c_label,
+                "role": str(proc.get("role") or "farm").lower(),
+                "server_id": _safe_int(proc.get("serverId") or proc.get("selfServerId"), 0),
+                "proc": proc,
+            }
+
+            should_probe_live = False
+            if requested_pid is not None and not include_all_clients and c_pid != requested_pid:
+                should_probe_live = False
+            elif force_live:
+                should_probe_live = True
+            else:
+                prev_entry = cached_accounts.get(akey)
+                prev_ts = float((prev_entry or {}).get("updated_at") or 0.0) if isinstance(prev_entry, dict) else 0.0
+                if not isinstance(prev_entry, dict) or not prev_entry.get("has_live_telemetry") or (now_ts - prev_ts) > 120.0:
+                    should_probe_live = True
+
+            if should_probe_live and client_discovery is not None:
+                try:
+                    if client_discovery._xlua_loaded(c_pid):
+                        insp = bot_actions.inspect_seasonal_state(client_discovery, c_pid, timeout=10.0)
+                        if isinstance(insp, dict) and insp.get("ok"):
+                            live_scanned_count += 1
+                            prev_acct = dict(cached_accounts.get(akey) or {})
+                            s_prof = insp.get("season_profile") or bot_actions.resolve_season_profile()
+                            sc = insp.get("season_core") or {}
+                            srv_id = _safe_int(insp.get("server_id"), 0) or _safe_int(proc.get("serverId"), 0)
+                            disp_name = str(insp.get("player_name") or c_label).strip() or c_label
+                            cached_accounts[akey] = {
+                                "account_key": akey,
+                                "label": disp_name,
+                                "pid": c_pid,
+                                "role": str(proc.get("role") or "farm").lower(),
+                                "server_id": srv_id,
+                                "hq_level": _safe_int(insp.get("hq_level"), 0),
+                                "updated_at": round(now_ts, 3),
+                                "has_live_telemetry": True,
+                                "season": s_prof,
+                                "telemetry": {
+                                    "virus_resistance": _safe_int(insp.get("virus_resistance"), 0),
+                                    "monster_force": _safe_int(sc.get("monster_force"), 0),
+                                    "fight_win_lv": _safe_int(sc.get("fight_win_lv"), 0),
+                                    "mastery": dict(insp.get("mastery") or {}),
+                                    "buildings": list(insp.get("buildings") or []),
+                                    "resources": dict(insp.get("resources") or {}),
+                                },
+                                "claimables": {
+                                    **(insp.get("claimables_summary") or {}),
+                                    "categories": dict(insp.get("categories") or {}),
+                                },
+                                "lucky_probe": dict(insp.get("lucky_number_probe") or {}),
+                                "last_claim": prev_acct.get("last_claim"),
+                            }
+                            if isinstance(insp.get("live_events"), dict) and insp["live_events"]:
+                                live_events_merged.update(insp["live_events"])
+                            if isinstance(insp.get("lucky_number_probe"), dict):
+                                lp = dict(insp["lucky_number_probe"])
+                                lp["label"] = disp_name
+                                lp["pid"] = c_pid
+                                live_lucky_probes.append(lp)
+                            cache_dirty = True
+                except Exception as exc:
+                    try:
+                        self.log(f"[Seasonal] Live inspect skipped for {c_label}: {exc}", "warn")
+                    except Exception:
+                        pass
+
+        # Seed any cached *_world_season.json accounts that are not yet in seasonal_hub_cache.json
+        ws_cached = self._discover_cached_world_season_accounts()
+        for akey, winfo in ws_cached.items():
+            if akey not in cached_accounts:
+                s_prof = bot_actions.resolve_season_profile(
+                    season_int=winfo.get("season"),
+                    config_season=winfo.get("config_season"),
+                    world_season_id=winfo.get("world_season_id"),
+                    season_key=str(winfo.get("season_key") or ""),
+                    season_show_name=str(winfo.get("season_show_name") or ""),
+                )
+                cached_accounts[akey] = {
+                    "account_key": akey,
+                    "label": str(winfo.get("label") or akey),
+                    "pid": None,
+                    "role": "main" if "main" in akey or "heinzy" in akey else "farm",
+                    "server_id": _safe_int(winfo.get("server_id"), 0),
+                    "hq_level": 0,
+                    "updated_at": float(winfo.get("timestamp") or 0.0),
+                    "has_live_telemetry": False,
+                    "season": s_prof,
+                    "telemetry": {
+                        "virus_resistance": 0,
+                        "monster_force": 0,
+                        "fight_win_lv": 0,
+                        "mastery": {"available": False, "level": 0, "exp": 0, "need_exp": 0, "rest_point": 0, "max_level": 0, "red_num": 0},
+                        "buildings": [],
+                        "resources": {},
+                    },
+                    "claimables": {
+                        "total_claimable": 0,
+                        "daily_tasks": 0,
+                        "free_supplies": 0,
+                        "season_pass": 0,
+                        "milestones": 0,
+                        "categories": {},
+                    },
+                    "lucky_probe": {},
+                    "last_claim": None,
+                }
+
+        # Ensure every running client has an account card even if live Lua wasn't probed yet
+        for akey, rinfo in running_by_key.items():
+            if akey not in cached_accounts:
+                ws_det = self._detect_world_season(pid=rinfo["pid"], force_live=False, _allow_live_query=False)
+                s_prof = bot_actions.resolve_season_profile(
+                    season_int=_safe_int(ws_det.get("season"), None),
+                    config_season=_safe_int(ws_det.get("config_season"), None),
+                    world_season_id=_safe_int(ws_det.get("world_season_id"), None),
+                    season_key=str(ws_det.get("season_key") or ""),
+                    season_show_name=str(ws_det.get("season_show_name") or ""),
+                )
+                cached_accounts[akey] = {
+                    "account_key": akey,
+                    "label": rinfo["label"],
+                    "pid": rinfo["pid"],
+                    "role": rinfo["role"],
+                    "server_id": rinfo["server_id"],
+                    "hq_level": 0,
+                    "updated_at": 0.0,
+                    "has_live_telemetry": False,
+                    "season": s_prof,
+                    "telemetry": {
+                        "virus_resistance": 0,
+                        "monster_force": 0,
+                        "fight_win_lv": 0,
+                        "mastery": {"available": False, "level": 0, "exp": 0, "need_exp": 0, "rest_point": 0, "max_level": 0, "red_num": 0},
+                        "buildings": [],
+                        "resources": {},
+                    },
+                    "claimables": {
+                        "total_claimable": 0,
+                        "daily_tasks": 0,
+                        "free_supplies": 0,
+                        "season_pass": 0,
+                        "milestones": 0,
+                        "categories": {},
+                    },
+                    "lucky_probe": {},
+                    "last_claim": None,
+                }
+
+        # Build sorted accounts output list
+        accounts_list: list[dict[str, Any]] = []
+        for akey, aobj in cached_accounts.items():
+            if not isinstance(aobj, dict):
+                continue
+            rinfo = running_by_key.get(akey)
+            item = copy.deepcopy(aobj)
+            item["account_key"] = akey
+            item["running"] = bool(rinfo is not None)
+            item["pid"] = rinfo["pid"] if rinfo is not None else None
+            item["is_live"] = bool(rinfo is not None and item.get("has_live_telemetry"))
+            if rinfo is not None and not item.get("server_id"):
+                item["server_id"] = rinfo["server_id"]
+            if not isinstance(item.get("season"), dict) or not item["season"].get("theme_key"):
+                old_s = item.get("season") if isinstance(item.get("season"), dict) else {}
+                rebuilt = bot_actions.resolve_season_profile(
+                    season_int=old_s.get("season_int"),
+                    world_season_id=old_s.get("world_season_id"),
+                    season_show_name=str(old_s.get("season_show_name") or ""),
+                    is_season_open=old_s.get("is_season_open"),
+                    play_type=old_s.get("play_type"),
+                    show_icon=str(old_s.get("show_icon") or ""),
+                    active_event_categories=(item.get("claimables") or {}).get("categories"),
+                )
+                for extra_k in (
+                    "season_start_ts", "season_end_ts", "season_day", "season_week",
+                    "season_days_remaining", "current_day", "duration_day", "cur_stage",
+                    "cur_week_index", "all_weeks", "remaining_sec", "remaining_label",
+                ):
+                    if extra_k in old_s:
+                        rebuilt[extra_k] = old_s[extra_k]
+                item["season"] = rebuilt
+            if not live_lucky_probes and isinstance(item.get("lucky_probe"), dict) and item["lucky_probe"]:
+                lp = dict(item["lucky_probe"])
+                lp.setdefault("label", item.get("label") or akey)
+                lp.setdefault("pid", item.get("pid"))
+                live_lucky_probes.append(lp)
+            accounts_list.append(item)
+
+        accounts_list.sort(
+            key=lambda x: (
+                0 if x.get("running") else 1,
+                0 if str(x.get("role") or "") == "main" else 1,
+                str(x.get("label") or "").lower(),
+            )
+        )
+
+        # Pick selected account key
+        selected_key = ""
+        if requested_pid is not None:
+            hit = next((a for a in accounts_list if a.get("pid") == requested_pid), None)
+            if hit:
+                selected_key = str(hit["account_key"])
+        if not selected_key:
+            with self._lock:
+                sel_pid = self.selected_client_pid
+                sel_lbl = self.selected_client_label
+            if sel_pid:
+                hit = next((a for a in accounts_list if a.get("pid") == sel_pid), None)
+                if hit:
+                    selected_key = str(hit["account_key"])
+            if not selected_key and sel_lbl:
+                sk_lbl = self._clean_seasonal_account_key(sel_lbl)
+                hit = next((a for a in accounts_list if a["account_key"] == sk_lbl), None)
+                if hit:
+                    selected_key = str(hit["account_key"])
+        if not selected_key and accounts_list:
+            selected_key = str(accounts_list[0]["account_key"])
+
+        selected_acct = next((a for a in accounts_list if a["account_key"] == selected_key), None)
+        active_season_int = (
+            _safe_int((selected_acct.get("season") or {}).get("season_int"), None)
+            if isinstance(selected_acct, dict)
+            else None
+        )
+
+        lucky_payload = bot_actions.build_lucky_number_payload(
+            now_utc_ts=now_ts,
+            cache_state=lucky_cache_state,
+            live_probes=live_lucky_probes,
+        )
+
+        # Auto-persist live-detected Lucky Number into weekly cache
+        if lucky_payload.get("source") == "live_client" and lucky_payload.get("number"):
+            lucky_cache_state["week_key"] = lucky_payload["week_key"]
+            lucky_cache_state["confirmed_number"] = int(lucky_payload["number"])
+            lucky_cache_state["confirmed_source"] = "live_client"
+            lucky_cache_state["verified_by"] = lucky_payload.get("verified_by") or "Auto-detected live"
+            cache_dirty = True
+
+        schedule_payload = bot_actions.build_deterministic_world_events_schedule(
+            now_utc_ts=now_ts,
+            live_events=live_events_merged,
+            active_season_int=active_season_int,
+        )
+
+        if cache_dirty:
+            cache_data["accounts"] = cached_accounts
+            cache_data["lucky_number_state"] = lucky_cache_state
+            cache_data["last_live_events"] = live_events_merged
+            cache_path = self._save_seasonal_hub_cache(cache_data)
+
+        return {
+            "ok": True,
+            "generated_at": round(now_ts, 3),
+            "from_cache": live_scanned_count == 0,
+            "live_scanned_count": live_scanned_count,
+            "clock": schedule_payload["clock"],
+            "lucky_number": lucky_payload,
+            "selected_account_key": selected_key,
+            "accounts": accounts_list,
+            "auto_cycle": self._get_seasonal_auto_cycle_flags(),
+            "alliance_duel": schedule_payload["alliance_duel"],
+            "full_preparedness": schedule_payload["full_preparedness"],
+            "world_events": schedule_payload["world_events"],
+            "guides": schedule_payload["guides"],
+            "seasons_catalog": schedule_payload["seasons_catalog"],
+            "cache_info": {
+                "path": cache_path,
+                "updated_at": float(cache_data.get("updated_at") or 0.0),
+                "from_cache": live_scanned_count == 0,
+            },
+        }
+
+    def get_seasonal_hub(
+        self,
+        pid: int | None = None,
+        force_live: bool = False,
+        include_all_clients: bool = True,
+    ) -> dict[str, Any]:
+        """Convenience alias for get_world_events_and_seasonal_hub()."""
+        return self.get_world_events_and_seasonal_hub(
+            pid=pid,
+            force_live=force_live,
+            include_all_clients=include_all_clients,
+        )
+
+    def run_seasonal_claim(
+        self,
+        pid: int | None = None,
+        dry_run: bool = False,
+        target: str = "",
+    ) -> dict[str, Any]:
+        """Claim all available 100% free seasonal dailies/supplies/pass tiers/milestones (Dry-Run or Live)."""
+        if bot_actions is None or client_discovery is None:
+            return {"ok": False, "dry_run": bool(dry_run), "error": "Automation modules unavailable", "clients": []}
+
+        if not self._begin_action("seasonal_claim"):
+            return {"ok": False, "dry_run": bool(dry_run), "error": "Seasonal claim is already running.", "clients": []}
+
+        try:
+            clean_target = str(target or "").strip().lower()
+            target_procs: list[tuple[int, str, str]] = []
+
+            if clean_target == "all":
+                running = list(client_discovery.find_running_processes() or [])
+                for p in running:
+                    cp = _safe_int(p.get("pid"), 0)
+                    if cp > 0 and client_discovery._xlua_loaded(cp):
+                        lbl = self._client_display_name(p) or str(p.get("label") or f"PID {cp}")
+                        target_procs.append((cp, lbl, str(p.get("role") or "farm").lower()))
+            else:
+                explicit_pid = _safe_int(pid, None) if pid is not None else None
+                _, resolved_pid, proc, acct_lbl, _ = self._resolve_client_context(explicit_pid)
+                if explicit_pid is not None and (proc is None or _safe_int(resolved_pid, 0) != explicit_pid):
+                    return {
+                        "ok": False,
+                        "dry_run": bool(dry_run),
+                        "error": f"Requested client PID {pid} is not running or not XLua-ready.",
+                        "clients": [],
+                    }
+                if resolved_pid and proc is not None and client_discovery._xlua_loaded(int(resolved_pid)):
+                    lbl = acct_lbl or self._client_display_name(proc) or f"PID {resolved_pid}"
+                    target_procs.append((int(resolved_pid), lbl, str(proc.get("role") or "farm").lower()))
+
+            if not target_procs:
+                return {
+                    "ok": False,
+                    "dry_run": bool(dry_run),
+                    "error": "No connected game client with XLua ready.",
+                    "clients": [],
+                    "total_claimable": 0,
+                    "total_claimed": 0,
+                }
+
+            cfg_root: dict[str, Any] = {}
+            if multi_client_bot is not None:
+                try:
+                    cfg_root = multi_client_bot.load_config() or {}
+                except Exception:
+                    cfg_root = {}
+
+            cache_data, _ = self._load_seasonal_hub_cache()
+            cached_accounts = dict(cache_data.get("accounts") or {})
+
+            client_results: list[dict[str, Any]] = []
+            total_claimable = 0
+            total_claimed = 0
+            all_ok = True
+            mode_lbl = "Dry-Run" if dry_run else "Live"
+
+            for c_pid, c_lbl, c_role in target_procs:
+                if multi_client_bot is not None and hasattr(multi_client_bot, "resolve_client_config"):
+                    try:
+                        ccfg = multi_client_bot.resolve_client_config(cfg_root, c_lbl, c_role)
+                    except Exception:
+                        ccfg = dict(cfg_root)
+                else:
+                    ccfg = dict(cfg_root)
+
+                res = bot_actions.run_seasonal_dailies(
+                    client_discovery,
+                    c_pid,
+                    {},
+                    ccfg,
+                    dry_run=bool(dry_run),
+                    context={},
+                )
+                c_ok = bool(isinstance(res, dict) and res.get("ok", False))
+                if not c_ok:
+                    all_ok = False
+                c_claimable = _safe_int((res or {}).get("total_claimable"), 0) if isinstance(res, dict) else 0
+                c_claimed = _safe_int((res or {}).get("total_claimed"), 0) if isinstance(res, dict) else 0
+                total_claimable += c_claimable
+                total_claimed += c_claimed
+
+                if isinstance(res, dict):
+                    self._log_task_deep_details(c_lbl, "seasonal_dailies", res, set())
+                    s_lbl = str(res.get("season_label") or "Seasonal")
+                    self.log(
+                        f"[Seasonal] [{mode_lbl}] {c_lbl} ({s_lbl}): action={res.get('action', 'none')}, claimable={c_claimable}, claimed={c_claimed}",
+                        "ok" if c_ok else "err",
+                    )
+
+                akey = self._clean_seasonal_account_key(c_lbl, c_pid)
+                acct_entry = dict(cached_accounts.get(akey) or {"account_key": akey, "label": c_lbl, "role": c_role})
+                acct_entry["last_claim"] = {
+                    "timestamp": round(time.time(), 3),
+                    "dry_run": bool(dry_run),
+                    "ok": c_ok,
+                    "action": str((res or {}).get("action") or "none") if isinstance(res, dict) else "error",
+                    "total_claimable": c_claimable,
+                    "total_claimed": c_claimed,
+                    "categories_claimed": dict((res or {}).get("categories_claimed") or {}) if isinstance(res, dict) else {},
+                    "claims_detail": list((res or {}).get("claims_detail") or []) if isinstance(res, dict) else [],
+                }
+                if isinstance(res, dict) and isinstance(res.get("season_profile"), dict):
+                    acct_entry["season"] = res["season_profile"]
+                cached_accounts[akey] = acct_entry
+
+                client_results.append({
+                    "label": c_lbl,
+                    "pid": c_pid,
+                    "ok": c_ok,
+                    "result": res,
+                })
+
+            cache_data["accounts"] = cached_accounts
+            self._save_seasonal_hub_cache(cache_data)
+
+            verb = "would claim" if dry_run else "claimed"
+            summary = f"[{mode_lbl}] {verb} {total_claimed} free seasonal reward(s) across {len(client_results)} client(s)."
+            hub_snap = self.get_world_events_and_seasonal_hub(
+                pid=pid,
+                force_live=False,
+                include_all_clients=True,
+            )
+            return {
+                "ok": all_ok,
+                "dry_run": bool(dry_run),
+                "target": clean_target or (str(target_procs[0][1]) if target_procs else ""),
+                "total_claimable": total_claimable,
+                "total_claimed": total_claimed,
+                "clients": client_results,
+                "summary": summary,
+                "hub_snapshot": hub_snap,
+            }
+        except Exception as exc:
+            self.log(f"[Seasonal] Claim error: {exc}", "err")
+            return {"ok": False, "dry_run": bool(dry_run), "error": str(exc), "clients": []}
+        finally:
+            self._end_action("seasonal_claim")
+
+    def set_seasonal_auto_cycle(self, enabled: bool, role: str = "all") -> dict[str, Any]:
+        """Toggle seasonal_dailies auto-claim in bot config.json for main, farm, or all roles."""
+        if multi_client_bot is None:
+            return {"ok": False, "error": "multi_client_bot unavailable"}
+        try:
+            val = bool(enabled)
+            r_clean = str(role or "all").strip().lower()
+            with self._lock:
+                cfg = multi_client_bot.load_config()
+                defs = cfg.setdefault("client_defaults", {})
+                main_t = defs.setdefault("main", {}).setdefault("tasks", {})
+                farm_t = defs.setdefault("farm", {}).setdefault("tasks", {})
+                if r_clean == "main":
+                    main_t["seasonal_dailies"] = val
+                elif r_clean == "farm":
+                    farm_t["seasonal_dailies"] = val
+                else:
+                    main_t["seasonal_dailies"] = val
+                    farm_t["seasonal_dailies"] = val
+                    cfg.setdefault("enabled_tasks", {})["seasonal_dailies"] = val
+                if val and isinstance(cfg.get("enabled_tasks"), dict):
+                    cfg["enabled_tasks"]["seasonal_dailies"] = True
+                multi_client_bot.save_config(cfg)
+                self._config_snapshot_cache = None
+                flags = {
+                    "enabled": bool(main_t.get("seasonal_dailies", True) or farm_t.get("seasonal_dailies", True)),
+                    "main_enabled": bool(main_t.get("seasonal_dailies", True)),
+                    "farm_enabled": bool(farm_t.get("seasonal_dailies", True)),
+                }
+            state_txt = "ENABLED" if val else "DISABLED"
+            self.log(f"[Seasonal] Auto-claim Seasonal Dailies in Bot Cycle: {state_txt} (scope={r_clean}).", "ok")
+            return {"ok": True, **flags}
+        except Exception as exc:
+            self.log(f"[Seasonal] Toggle error: {exc}", "err")
+            return {"ok": False, "error": str(exc)}
+
+    def update_lucky_number_state(
+        self,
+        confirmed_number: int | None = None,
+        toggle_failed_number: int | None = None,
+        clear_failed: bool = False,
+        note: str = "",
+        now_utc_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Confirm this week's Lucky Yellow Rose number (1-10) or update personal elimination pad in seasonal_hub_cache.json."""
+        if bot_actions is None:
+            return {"ok": False, "error": "bot_actions module unavailable"}
+        try:
+            now_ts = float(now_utc_ts if now_utc_ts is not None else time.time())
+            clock = bot_actions.get_apocalypse_clock(now_ts)
+            week_key = clock["apocalypse_week_key"]
+            cache_data, _ = self._load_seasonal_hub_cache()
+            lstate = dict(cache_data.get("lucky_number_state") or {})
+            if str(lstate.get("week_key") or "") != week_key:
+                lstate["week_key"] = week_key
+                lstate["failed_numbers"] = []
+                lstate.pop("confirmed_number", None)
+                lstate.pop("confirmed_source", None)
+
+            if clear_failed:
+                lstate["failed_numbers"] = []
+
+            if toggle_failed_number is not None:
+                tnum = _safe_int(toggle_failed_number, 0)
+                if 1 <= tnum <= 10:
+                    cur_failed = {
+                        int(x) for x in (lstate.get("failed_numbers") or [])
+                        if isinstance(x, (int, float, str)) and str(x).isdigit() and 1 <= int(x) <= 10
+                    }
+                    if tnum in cur_failed:
+                        cur_failed.remove(tnum)
+                    else:
+                        cur_failed.add(tnum)
+                    lstate["failed_numbers"] = sorted(cur_failed)
+
+            if confirmed_number is not None:
+                cnum = _safe_int(confirmed_number, 0)
+                if 1 <= cnum <= 10:
+                    lstate["confirmed_number"] = cnum
+                    lstate["confirmed_source"] = "user_confirmed"
+                    lstate["verified_by"] = str(note or "Confirmed in HeinZ Hub").strip()
+                    hist = [h for h in (lstate.get("history") or []) if isinstance(h, dict) and str(h.get("week_start")) != week_key]
+                    hist.append({
+                        "week_start": week_key,
+                        "lucky_number": cnum,
+                        "verified_by": lstate["verified_by"],
+                    })
+                    lstate["history"] = hist[-20:]
+                elif cnum == 0:
+                    lstate.pop("confirmed_number", None)
+                    lstate.pop("confirmed_source", None)
+
+            cache_data["lucky_number_state"] = lstate
+            self._save_seasonal_hub_cache(cache_data)
+            lucky_payload = bot_actions.build_lucky_number_payload(now_utc_ts=now_ts, cache_state=lstate)
+            return {"ok": True, "lucky_number": lucky_payload}
+        except Exception as exc:
+            self.log(f"[Seasonal] Lucky number update error: {exc}", "err")
+            return {"ok": False, "error": str(exc)}
+
+    def dispatch_api_route(self, route: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Route-style dispatcher supporting /api/seasonal_hub, /api/seasonal_claim, /api/seasonal_toggle, /api/lucky_number."""
+        r = str(route or "").strip().lower().rstrip("/")
+        p = dict(payload) if isinstance(payload, dict) else {}
+        if r in ("/api/seasonal_hub", "seasonal_hub"):
+            return self.get_world_events_and_seasonal_hub(
+                pid=p.get("pid"),
+                force_live=bool(p.get("force_live", False)),
+                include_all_clients=bool(p.get("include_all_clients", True)),
+            )
+        if r in ("/api/seasonal_claim", "seasonal_claim"):
+            return self.run_seasonal_claim(
+                pid=p.get("pid"),
+                dry_run=bool(p.get("dry_run", False)),
+                target=str(p.get("target") or ""),
+            )
+        if r in ("/api/seasonal_toggle", "seasonal_toggle"):
+            return self.set_seasonal_auto_cycle(
+                enabled=bool(p.get("enabled", True)),
+                role=str(p.get("role") or "all"),
+            )
+        if r in ("/api/lucky_number", "lucky_number"):
+            return self.update_lucky_number_state(
+                confirmed_number=p.get("confirmed_number"),
+                toggle_failed_number=p.get("toggle_failed_number"),
+                clear_failed=bool(p.get("clear_failed", False)),
+                note=str(p.get("note") or ""),
+            )
+        return {"ok": False, "error": f"Unknown API route: {route}"}
+
     def get_alliance_deltas(self, state_id: int = 694, force_snapshot: bool = False) -> dict[str, Any]:
         """Compute power deltas, member shifts, and rank movements across state alliances."""
         st_num = int(state_id)
@@ -13685,6 +14467,14 @@ class HubBackend:
                                     claimed_ach = _as_list(t_res.get("claimed_achievements"))
                                     if claimed_ach:
                                         details.append(f"claimed {len(claimed_ach)} achievements")
+                                    if task_name == "seasonal_dailies":
+                                        sc_lbl = str(t_res.get("season_label") or "Seasonal")
+                                        sc_cnt = int(t_res.get("total_claimed") or 0)
+                                        if sc_cnt > 0:
+                                            verb = "would claim" if dry_run else "claimed"
+                                            details.append(f"{sc_lbl}: {verb} {sc_cnt} free seasonal reward(s)")
+                                        else:
+                                            details.append(f"{sc_lbl}: 0 free seasonal rewards pending")
                                     if "message" in t_res and task_name == "daily_tasks_complete" and t_res["message"]:
                                         details.append(str(t_res["message"]))
                                     if "action" in t_res and t_res["action"] and t_res["action"] != "none":

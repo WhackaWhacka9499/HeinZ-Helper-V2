@@ -359,6 +359,7 @@ pcall(function()
 end)
 
 local app = CS and CS.UnityEngine and CS.UnityEngine.Application
+pcall(function() if app then app.runInBackground = true end end)
 local productName = app and app.productName or ""
 local targetFps = app and app.targetFrameRate or 0
 local sc = SceneManager and SceneManager.CurrSceneID or 0

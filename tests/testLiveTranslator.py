@@ -1222,6 +1222,411 @@ class TestLuaHookGeneratorAndBehavior(unittest.TestCase):
         self.assertEqual(lua.eval("_G._msgRu.msg"), "Ребят всем спасибо бой был что надо")
         self.assertTrue(lua.eval("_G._msgRu:isShowTranslateBtn()"))
 
+    def test_baseclass_mt_index_vtbl_chatitem_and_mainview_alliance_private_chat(self) -> None:
+        self.assertEqual(TR_MOD.TRANSLATOR_HOOK_VERSION, 6)
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(
+            r"""
+            _G.TranslateUrlList = { "https://translate-lm.omnilojoapps.com/client.php" }
+            _G._doTranslateCalls = {}
+            _G._broadcastEvents = {}
+
+            package.loaded["rapidjson"] = {
+                decode = function(s)
+                    local code = tonumber(s:match('"code"%s*:%s*(%d+)'))
+                    local ol = s:match('"originalLang"%s*:%s*"([^"]*)"') or ""
+                    local tl = s:match('"targetLang"%s*:%s*"([^"]*)"') or ""
+                    local tm = s:match('"translateMsg"%s*:%s*"([^"]*)"') or ""
+                    return { code = code, originalLang = ol, targetLang = tl, translateMsg = tm }
+                end
+            }
+
+            -- Exact Last Z BaseClass semantics: mt.__newindex captures vtbl (NOT _class), mt.__index IS vtbl table!
+            local _class = {}
+            local _class_mt = {}
+            local function _BaseClass(classname, super)
+                local class_type = { __cname = classname, super = super }
+                class_type.New = function(...)
+                    local obj = {}
+                    setmetatable(obj, _class_mt[class_type])
+                    if obj.OnCreate then obj:OnCreate(...) end
+                    return obj
+                end
+                local vtbl = {}
+                _class[class_type] = vtbl
+                setmetatable(class_type, {
+                    __newindex = function(_, k, v) vtbl[k] = v end,
+                    __index = vtbl,
+                })
+                if super then
+                    setmetatable(vtbl, {
+                        __index = function(_, k)
+                            return _class[super][k]
+                        end
+                    })
+                end
+                _class_mt[class_type] = { __index = vtbl }
+                return class_type
+            end
+
+            _G.EventManager = {
+                GetInstance = function()
+                    return {
+                        Broadcast = function(self, ev, param)
+                            _G._broadcastEvents[#_G._broadcastEvents + 1] = { ev = ev, roomId = param and param.roomId, seqId = param and param.seqId }
+                        end
+                    }
+                end
+            }
+            _G.ChatInterface = {
+                getEventEnum = function() return { CHAT_UPDATE_ROOM_MSG = "CHAT_UPDATE_ROOM_MSG" } end,
+                refreshMainUILastChat = function() end,
+            }
+
+            local ChatMessageBase = {}
+            ChatMessageBase.__index = ChatMessageBase
+            function ChatMessageBase:getChatMessageType() return 0 end
+            function ChatMessageBase:isMyChat() return self._mine == true end
+            function ChatMessageBase:isShowTranslateBtn() return true end
+            function ChatMessageBase:CanShowTranslate() return true end
+            function ChatMessageBase:getTranslationMsg() return self.translateMsg or "" end
+            function ChatMessageBase:getTranslationMsgEx() return "" end
+            function ChatMessageBase:getTranslationMsgGoogle() return "" end
+            function ChatMessageBase:IsTranslating() return (self.isTranslating or 0) ~= 0 end
+            function ChatMessageBase:IsTranslatingEx() return false end
+            function ChatMessageBase:IsTranslatingGoogle() return false end
+            function ChatMessageBase:setIsTranslating(v) self.isTranslating = v end
+            function ChatMessageBase:SetTranslateMsgState(v) self.translateMsgState = v end
+            function _G._newMsg(fields)
+                return setmetatable(fields, ChatMessageBase)
+            end
+
+            local TranslateManagerBase = {}
+            TranslateManagerBase.__index = TranslateManagerBase
+            function TranslateManagerBase:GetLangString() return "en" end
+            function TranslateManagerBase:onTranslateCallback(chatData, ok, resp)
+                chatData.translateMsg = "SHOULD_NOT_USE_EXPANDED_BOX"
+            end
+            function TranslateManagerBase:DoTranslate(msg)
+                _G._doTranslateCalls[#_G._doTranslateCalls + 1] = tostring(msg.roomId) .. ":" .. tostring(msg.seqId) .. ":" .. tostring(msg.msg)
+                msg.isTranslating = 1
+                local tr = "EN(" .. tostring(msg.msg) .. ")"
+                local resp = '{"code":0,"originalLang":"tr","targetLang":"en","translateMsg":"' .. tr .. '"}'
+                self:onTranslateCallback(msg, true, resp)
+            end
+
+            local ChatRoomDataBase = {}
+            ChatRoomDataBase.__index = ChatRoomDataBase
+            function ChatRoomDataBase:__addChatData(d) self.msgs[#self.msgs + 1] = d end
+
+            local ChatRoomManagerBase = {}
+            ChatRoomManagerBase.__index = ChatRoomManagerBase
+            function ChatRoomManagerBase:AddChat(d) return true end
+
+            local ChatManager2Base = {}
+            ChatManager2Base.__index = ChatManager2Base
+            function ChatManager2Base:OnHandleMessage() return "OK" end
+
+            package.loaded["SlgEngine.Chat.Model.ChatMessageBase"] = ChatMessageBase
+            package.loaded["SlgEngine.Chat.Controller.TranslateManagerBase"] = TranslateManagerBase
+            package.loaded["SlgEngine.Chat.Model.ChatRoomDataBase"] = ChatRoomDataBase
+            package.loaded["SlgEngine.Chat.Controller.ChatRoomManagerBase"] = ChatRoomManagerBase
+            package.loaded["SlgEngine.Chat.ChatManager2Base"] = ChatManager2Base
+
+            local function _makeNode()
+                local node = { active = true }
+                function node:SetActive(v) self.active = (v == true) end
+                node.gameObject = node
+                return node
+            end
+
+            local ChatItem = _BaseClass("ChatItem")
+            function ChatItem:OnCreate()
+                self._translateBtnObj = _makeNode()
+                self._translateExBtnObj = _makeNode()
+                self._translateGoogleBtnObj = _makeNode()
+                self._translateGoogleTips = { active = true, SetActive = function(s, v) s.active = (v == true) end }
+                self._translateExTips = { active = true, SetActive = function(s, v) s.active = (v == true) end }
+                self._translation = _makeNode()
+            end
+            function ChatItem:IsShowTranslationButton()
+                return true
+            end
+            function ChatItem:RefreshTranslateState()
+                -- Mirrors Last Z: unconditionally shows translate buttons/tips without calling IsShowTranslationButton
+                self._translateBtnObj.gameObject:SetActive(true)
+                self._translateExBtnObj.gameObject:SetActive(true)
+                self._translateGoogleBtnObj.gameObject:SetActive(true)
+                self._translateGoogleTips:SetActive(true)
+                self._translateExTips:SetActive(true)
+                self._translation.gameObject:SetActive(true)
+            end
+            function ChatItem:UpdateItem(chatData, index)
+                self._chatData = chatData
+                self._chatIndex = index
+                self:RefreshTranslateState()
+            end
+
+            local ChatItemLeft_Normal = _BaseClass("ChatItemLeft_Normal", ChatItem)
+
+            local UIChatMainView = _BaseClass("UIChatMainView")
+            function UIChatMainView:OnCreate()
+                self._autoTraBtn = { active = true, SetActive = function(s, v) s.active = (v == true) end }
+                self._chatDatas = {}
+                self._visibleItems = {}
+            end
+            function UIChatMainView:CanShowAutoTraBtn()
+                return true
+            end
+            function UIChatMainView:RefreshAutoTraBtn()
+                self._autoTraBtn:SetActive(self:CanShowAutoTraBtn())
+            end
+            function UIChatMainView:UpdateMsgList(roomData)
+                self._chatDatas = roomData.msgs or {}
+                self._autoTraBtn:SetActive(true)
+                self._visibleItems = {}
+                for i = 1, #self._chatDatas do
+                    local it = ChatItemLeft_Normal.New()
+                    it:UpdateItem(self._chatDatas[i], i)
+                    self._visibleItems[i] = it
+                end
+            end
+            function UIChatMainView:ReloadData()
+                self._chatDatas = self._roomMsgs or {}
+                self._autoTraBtn:SetActive(true)
+            end
+            function UIChatMainView:RefreshScrollView()
+                for i = 1, #self._chatDatas do
+                    if self._visibleItems[i] then
+                        self._visibleItems[i]:UpdateItem(self._chatDatas[i], i)
+                    end
+                end
+            end
+
+            package.loaded["Slg.UI.UIChatNew.Component.ChatItem.ChatItem"] = ChatItem
+            package.loaded["Slg.UI.UIChatNew.Component.ChatItem.ChatItemLeft_Normal"] = ChatItemLeft_Normal
+            package.loaded["Slg.UI.UIChatNew.Component.UIChatMainView"] = UIChatMainView
+
+            local rmInst = setmetatable({ roomDatas = {} }, ChatRoomManagerBase)
+            local tmInst = setmetatable({}, TranslateManagerBase)
+            local cmInst = setmetatable({ Room = rmInst, Translate = tmInst }, ChatManager2Base)
+            _G.ChatManager2 = { Instance = cmInst, GetInstance = function() return cmInst end }
+
+            _G._mainView = UIChatMainView.New()
+            _G._scrollBubble = ChatItemLeft_Normal.New()
+            """
+        )
+
+        hook_lua = TR_MOD.build_translator_lua_hook(18765, enabled=True, target_lang="en", auto_translate_chat=True)
+        diag_lua = TR_MOD.build_translator_diag_lua()
+        self.assertEqual(lua.execute(hook_lua), "TRANSLATOR_HOOK_ENABLED:18765:en")
+        self.assertEqual(lua.eval("_G.__HEINZ_TRANSLATOR_HOOK_VER__"), 6)
+
+        diag = json.loads(lua.execute(diag_lua))
+        self.assertTrue(diag["hooked"])
+        for expected_key in (
+            "vtblChatItemUpdate",
+            "vtblChatItemShowBtn",
+            "vtblChatItemRefreshTr",
+            "vtblMainViewUpdateMsgList",
+            "vtblMainViewReloadData",
+            "vtblMainViewCanShowAuto",
+        ):
+            self.assertIn(expected_key, diag["origKeys"])
+
+        # 1. Simulate opening Alliance Chat with 14 Turkish messages (UpdateMsgList scans last 12, UpdateItem translates visible)
+        lua.execute(
+            r"""
+            local allianceMsgs = {}
+            for i = 1, 14 do
+                allianceMsgs[i] = _G._newMsg({
+                    roomId = "alliance_123", seqId = "al_" .. i, post = 0, type = 0,
+                    msg = "Merhaba ittifak " .. i, msgMask = "Merhaba ittifak " .. i, translateMsg = "",
+                    _mine = (i == 14)
+                })
+            end
+            _G._allianceMsgs = allianceMsgs
+            _G._mainView:UpdateMsgList({ roomId = "alliance_123", msgs = allianceMsgs })
+            """
+        )
+
+        self.assertFalse(lua.eval("_G._mainView._autoTraBtn.active"))
+        self.assertFalse(lua.eval("_G._mainView:CanShowAutoTraBtn()"))
+        self.assertFalse(lua.eval("_G._mainView._visibleItems[1]:IsShowTranslationButton()"))
+        # All 6 translate UI elements must be hidden on visible ChatItemLeft_Normal bubbles
+        for field in (
+            "_translateBtnObj",
+            "_translateExBtnObj",
+            "_translateGoogleBtnObj",
+            "_translateGoogleTips",
+            "_translateExTips",
+            "_translation",
+        ):
+            self.assertFalse(lua.eval(f"_G._mainView._visibleItems[3].{field}.active"), f"{field} stayed visible")
+        # Turkish messages translated in-place, own message (#14) untouched, zero expanded duplicate box
+        self.assertEqual(lua.eval("_G._allianceMsgs[3].msg"), "EN(Merhaba ittifak 3)")
+        self.assertEqual(lua.eval("_G._allianceMsgs[3].msgMask"), "EN(Merhaba ittifak 3)")
+        self.assertEqual(lua.eval("_G._allianceMsgs[3].translateMsg"), "")
+        self.assertEqual(lua.eval("_G._allianceMsgs[14].msg"), "Merhaba ittifak 14")
+
+        # 2. Simulate scrolling up to an older unloaded bubble via ChatItem:UpdateItem directly
+        lua.execute(
+            r"""
+            local oldMsg = _G._newMsg({
+                roomId = "alliance_123", seqId = "al_old_99", post = 0, type = 0,
+                msg = "Eski mesaj", msgMask = "Eski mesaj", translateMsg = ""
+            })
+            _G._oldAllianceMsg = oldMsg
+            _G._scrollBubble:UpdateItem(oldMsg, 1)
+            """
+        )
+        self.assertEqual(lua.eval("_G._oldAllianceMsg.msg"), "EN(Eski mesaj)")
+        self.assertEqual(lua.eval("_G._oldAllianceMsg.translateMsg"), "")
+        self.assertFalse(lua.eval("_G._scrollBubble._translateBtnObj.active"))
+        self.assertFalse(lua.eval("_G._scrollBubble._translateGoogleTips.active"))
+        self.assertFalse(lua.eval("_G._scrollBubble._translateExTips.active"))
+
+        # 3. Simulate switching to a Private Chat room (ReloadData + empty seqId safety)
+        lua.execute(
+            r"""
+            _G._priv1 = _G._newMsg({
+                roomId = "private_777_888", seqId = "", post = 0, type = 0,
+                msg = "Nasilsin arkadasim", msgMask = "Nasilsin arkadasim", translateMsg = ""
+            })
+            _G._priv2 = _G._newMsg({
+                roomId = "private_777_888", seqId = "", post = 0, type = 0,
+                msg = "Yarin savas var", msgMask = "Yarin savas var", translateMsg = ""
+            })
+            _G._mainView._roomMsgs = { _G._priv1, _G._priv2 }
+            _G._mainView:ReloadData()
+            """
+        )
+        self.assertFalse(lua.eval("_G._mainView._autoTraBtn.active"))
+        self.assertEqual(lua.eval("_G._priv1.msg"), "EN(Nasilsin arkadasim)")
+        self.assertEqual(lua.eval("_G._priv2.msg"), "EN(Yarin savas var)")
+        self.assertEqual(lua.eval("_G._priv2.translateMsg"), "")
+
+        # 4. Diag detects if ChatItem.UpdateItem becomes unhooked while ChatManager2 stays wrapped, and re-hook restores it
+        lua.execute('package.loaded["Slg.UI.UIChatNew.Component.ChatItem.ChatItem"].UpdateItem = function(self, d, i) end')
+        diag_unhooked = json.loads(lua.execute(diag_lua))
+        self.assertFalse(diag_unhooked["hooked"])
+        self.assertEqual(lua.execute(hook_lua), "TRANSLATOR_HOOK_ENABLED:18765:en")
+        self.assertTrue(json.loads(lua.execute(diag_lua))["hooked"])
+
+        # 5. Disable restores original methods cleanly
+        self.assertEqual(
+            lua.execute(TR_MOD.build_translator_lua_hook(18765, enabled=False, target_lang="en", auto_translate_chat=False)),
+            "TRANSLATOR_HOOK_DISABLED",
+        )
+        self.assertTrue(lua.eval("_G._mainView:CanShowAutoTraBtn()"))
+        self.assertTrue(lua.eval("_G._scrollBubble:IsShowTranslationButton()"))
+        self.assertFalse(json.loads(lua.execute(diag_lua))["hooked"])
+
+    def test_top_broadcast_bar_component_auto_translate_and_hide_icon(self) -> None:
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(
+            r"""
+            _G.TranslateUrlList = { "https://translate-lm.omnilojoapps.com/client.php" }
+            _G._asynCalls = 0
+
+            local _class = {}
+            local _class_mt = {}
+            local function _BaseClass(classname)
+                local cls = { __cname = classname }
+                cls.New = function(...)
+                    local obj = {}
+                    setmetatable(obj, _class_mt[cls])
+                    if obj.OnCreate then obj:OnCreate(...) end
+                    return obj
+                end
+                local vtbl = {}
+                _class[cls] = vtbl
+                setmetatable(cls, {
+                    __newindex = function(_, k, v) vtbl[k] = v end,
+                    __index = vtbl,
+                })
+                _class_mt[cls] = { __index = vtbl }
+                return cls
+            end
+
+            local TranslateManagerBase = {}
+            TranslateManagerBase.__index = TranslateManagerBase
+            function TranslateManagerBase:GetLangString() return "en" end
+            function TranslateManagerBase:AsynTranslate(rawContent, cb)
+                _G._asynCalls = _G._asynCalls + 1
+                cb("EN:" .. tostring(rawContent), true)
+            end
+            package.loaded["SlgEngine.Chat.Controller.TranslateManagerBase"] = TranslateManagerBase
+
+            local tmInst = setmetatable({}, TranslateManagerBase)
+            _G.ChatManager2 = { Instance = { Translate = tmInst }, GetInstance = function() return _G.ChatManager2.Instance end }
+
+            local TopBroadcastBarComponent = _BaseClass("TopBroadcastBarComponent")
+            function TopBroadcastBarComponent:OnCreate()
+                self.fanyiBtn = { active = true, SetActive = function(s, v) s.active = (v == true) end }
+                self.fanyiIcon = { active = true, SetActive = function(s, v) s.active = (v == true) end }
+                self.translateState = false
+                self._renderedText = ""
+            end
+            function TopBroadcastBarComponent:SetTextDes(txt)
+                self._renderedText = txt
+            end
+            function TopBroadcastBarComponent:RefreshTranslateIcon()
+                self._lastIcon = self.translateState and "on" or "off"
+            end
+            function TopBroadcastBarComponent:ShowCard(data)
+                if not data then return end
+                self._cardData = data
+                self.translateState = false
+                self:RefreshTranslateIcon()
+                self:SetTextDes(data.content or "")
+            end
+            function TopBroadcastBarComponent:TranslateMsg()
+                if not self._cardData or self.translateState then return end
+                local raw = self._cardData.content or ""
+                _G.ChatManager2.Instance.Translate:AsynTranslate(raw, function(backMsg, isOK)
+                    if isOK then
+                        self:SetTextDes(backMsg)
+                        self.translateState = true
+                        self:RefreshTranslateIcon()
+                    end
+                end)
+            end
+
+            package.loaded["Slg/UI/UIChatNew/Component/WorldShout/TopBroadcastBarComponent"] = TopBroadcastBarComponent
+            _G._topBar = TopBroadcastBarComponent.New()
+            """
+        )
+
+        self.assertEqual(
+            lua.execute(TR_MOD.build_translator_lua_hook(18765, enabled=True, target_lang="en", auto_translate_chat=True)),
+            "TRANSLATOR_HOOK_ENABLED:18765:en",
+        )
+        diag = json.loads(lua.execute(TR_MOD.build_translator_diag_lua()))
+        self.assertIn("vtblTopBroadcastShowCard", diag["origKeys"])
+        self.assertIn("vtblTopBroadcastRefreshIcon", diag["origKeys"])
+
+        lua.execute('_G._topBar:ShowCard({ content = "Merhaba dostlar", uuid = "wb_1" })')
+        self.assertEqual(lua.eval("_G._asynCalls"), 1)
+        self.assertEqual(lua.eval("_G._topBar._renderedText"), "EN:Merhaba dostlar")
+        self.assertTrue(lua.eval("_G._topBar.translateState"))
+        self.assertFalse(lua.eval("_G._topBar.fanyiBtn.active"))
+        self.assertFalse(lua.eval("_G._topBar.fanyiIcon.active"))
+
+        # Non-translatable megaphone banner does not trigger AsynTranslate, still hides fanyiIcon
+        lua.execute('_G._topBar:ShowCard({ content = "[WARG] (214, 554)", uuid = "wb_2" })')
+        self.assertEqual(lua.eval("_G._asynCalls"), 1)
+        self.assertFalse(lua.eval("_G._topBar.fanyiIcon.active"))
+
+        # Disable restores ShowCard
+        self.assertEqual(
+            lua.execute(TR_MOD.build_translator_lua_hook(18765, enabled=False, target_lang="en", auto_translate_chat=False)),
+            "TRANSLATOR_HOOK_DISABLED",
+        )
+        lua.execute('_G._topBar:ShowCard({ content = "Selam", uuid = "wb_3" })')
+        self.assertEqual(lua.eval("_G._asynCalls"), 1)
+        self.assertEqual(lua.eval("_G._topBar._renderedText"), "Selam")
+
     def test_same_language_english_skipped_from_recent_preview(self) -> None:
         td = tempfile.TemporaryDirectory()
         try:

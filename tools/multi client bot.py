@@ -106,6 +106,7 @@ STAGE_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "free_recruits",
             "daily_tasks_complete",
             "daily_claims",
+            "seasonal_dailies",
         ),
         "extended_tasks": (
             "dismiss_popups",
@@ -140,14 +141,17 @@ _HEX_COLOR_TIP_RE = re.compile(r"^#?[0-9A-Fa-f]{6,8}(?:\s*\(#?[0-9A-Fa-f]{6,8}\)
 
 
 def _clean_tips_list(tips: Any) -> list[str]:
-    """Filter out pure hex color strings (e.g. E000000) and deduplicate tips per task."""
+    """Filter out pure hex color strings (e.g. E000000 / (#E000000)) and deduplicate tips per task."""
     if not isinstance(tips, (list, tuple)):
         return []
     cleaned: list[str] = []
     seen: set[str] = set()
     for item in tips:
         s = str(item or "").strip()
-        if not s or _HEX_COLOR_TIP_RE.match(s) or s.upper() == "E000000":
+        if not s:
+            continue
+        su = s.upper()
+        if _HEX_COLOR_TIP_RE.match(s) or su == "E000000" or "(#E000000)" in su or "(E000000)" in su:
             continue
         if s not in seen:
             seen.add(s)
@@ -297,6 +301,16 @@ def _build_default_config() -> dict[str, Any]:
         "radar_events": {"trigger_scan": True, "claim_finished": True, "auto_dispatch": True, "auto_skip_battle": True, "max_dispatches_per_cycle": 20},
         "daily_tasks_complete": {"allow_pvp_hq_attack": False},
         "daily_claims": {"claim_daily_tasks": True, "claim_achievements": True, "claim_battle_pass": True, "claim_chapter_tasks": True},
+        "seasonal_dailies": {
+            "claim_season_pass": True,
+            "claim_battle_pass": True,
+            "claim_season_weekly_pass": True,
+            "claim_season_week_buff": True,
+            "claim_season_influence": True,
+            "claim_season_trial": True,
+            "claim_season_events": True,
+            "claim_present_and_lucky_free": True,
+        },
         "free_recruits": {"claim_hero_recruits": True, "claim_small_people": True, "open_safe_chests": True, "max_chests_per_cycle": 20},
         "garage_upgrades": {"only_monday": True, "upgrade_refit": True, "use_refit_free_only": True, "install_better_components": True, "merge_components": True, "max_refit_steps_per_cycle": 5},
         "hero_progression": {
@@ -334,7 +348,7 @@ def _build_default_config() -> dict[str, Any]:
         "sync_ruby_shop": True,
         "area_exploration": True, "hero_battlefield": True, "arena": True,
         "war_safety": True, "hospital_heal": True, "alliance_daily": True,
-        "research_queue": False, "radar_events": True, "daily_tasks_complete": True, "daily_claims": True,
+        "research_queue": False, "radar_events": True, "daily_tasks_complete": True, "daily_claims": True, "seasonal_dailies": True,
         "free_recruits": False, "garage_upgrades": False, "hero_progression": False,
     }
     farm_tasks = {k: True for k in main_tasks}
@@ -842,6 +856,18 @@ def _format_task_summary(tname: str, res: dict[str, Any]) -> str:
         if mn > 0:
             parts.append(f"{mn} main tasks")
         return "claimed " + ", ".join(parts) if parts else str(res.get("message") or "0 daily/pass rewards pending")
+    elif tname == "seasonal_dailies":
+        season_lbl = str(res.get("season_label") or "Seasonal")
+        claimed_cnt = int(res.get("total_claimed", 0) or 0)
+        claimable_cnt = int(res.get("total_claimable", 0) or 0)
+        cats = res.get("categories_claimed") or {}
+        parts = [f"{k}={v}" for k, v in cats.items() if v] if isinstance(cats, dict) else []
+        if claimed_cnt > 0:
+            verb = "would claim" if res.get("dry_run") else "claimed"
+            return f"{season_lbl}: {verb} {claimed_cnt} free reward(s)" + (f" ({', '.join(parts)})" if parts else "")
+        if claimable_cnt > 0:
+            return f"{season_lbl}: {claimable_cnt} free reward(s) available"
+        return f"{season_lbl}: 0 free seasonal rewards pending"
     elif tname == "full_preparedness":
         pa = res.get("personal_arms_claimed") or []
         vs = res.get("vs_claimed_stages") or []
@@ -1543,8 +1569,21 @@ def run_client_stage_machine(
     }
     task_idx = 0
     total_stages = len(STAGE_DEFINITIONS)
+    pid_alive_at_start = bool(psutil is not None and isinstance(pid, int) and pid > 0 and psutil.pid_exists(pid))
+    client_dead = False
+    dead_reason = ""
+    _DEAD_PID_TOKENS = (
+        "unable to find process",
+        "process not found",
+        "no such process",
+        "process terminated",
+        "process exited",
+        "not running",
+    )
 
     for s_idx, stage_def in enumerate(STAGE_DEFINITIONS):
+        if client_dead:
+            break
         stage_id = int(stage_def["stage_id"])
         stage_tag = str(stage_def["tag"])
         stage_name = str(stage_def["name"])
@@ -1668,23 +1707,81 @@ def run_client_stage_machine(
                     if m_str:
                         print(f"[BOT_MODAL] [{label}] ({tname}): {m_str}", flush=True)
 
+            seen_err_norms: set[str] = set()
             send_errs = res.get("send_errors") or res.get("errors") or []
             if isinstance(send_errs, (list, tuple)):
                 for s_err in send_errs:
                     es = str(s_err or "").strip()
-                    if es:
+                    es_norm = re.sub(r"\s+", " ", es).lower()
+                    if es and es_norm not in seen_err_norms:
+                        seen_err_norms.add(es_norm)
                         print(f"[BOT_ERR] [{label}] ({tname}): {es}", flush=True)
 
             if not res.get("ok"):
-                err_txt = str(res.get("error") or res.get("reason") or "unknown error")
-                print(f"[BOT_ERR] [{label}] ({tname}): {err_txt}", flush=True)
+                err_txt = str(res.get("error") or res.get("reason") or "unknown error").strip()
+                err_norm = re.sub(r"\s+", " ", err_txt).lower()
+                if err_txt and err_norm not in seen_err_norms:
+                    seen_err_norms.add(err_norm)
+                    print(f"[BOT_ERR] [{label}] ({tname}): {err_txt}", flush=True)
                 logger.warning("  %s [%s] %s failed: %s", stage_tag, label, tname, err_txt)
+                if any(tok in err_norm for tok in _DEAD_PID_TOKENS) or (
+                    pid_alive_at_start and psutil is not None and not psutil.pid_exists(pid)
+                ):
+                    client_dead = True
+                    dead_reason = err_txt or f"process {pid} exited"
+                    logger.warning(
+                        "  %s [%s] Client PID %s closed mid-cycle (%s); aborting remaining tasks and stages.",
+                        stage_tag,
+                        label,
+                        pid,
+                        dead_reason,
+                    )
+                    print(
+                        f"[BOT_ERR] [{label}] Client PID {pid} closed mid-cycle; aborting remaining tasks/stages.",
+                        flush=True,
+                    )
+                    break
+            elif pid_alive_at_start and psutil is not None and not psutil.pid_exists(pid):
+                client_dead = True
+                dead_reason = f"process {pid} exited"
+                logger.warning(
+                    "  %s [%s] Client PID %s exited after %s; aborting remaining tasks and stages.",
+                    stage_tag,
+                    label,
+                    pid,
+                    tname,
+                )
+                print(
+                    f"[BOT_ERR] [{label}] Client PID {pid} exited mid-cycle; aborting remaining tasks/stages.",
+                    flush=True,
+                )
+                break
             elif tname == "rf_hq_under_attack" and res.get("alerts"):
                 logger.warning("  %s [%s] ALERT: %s", stage_tag, label, "; ".join(res["alerts"]))
 
             # Inter-task pacing delay inside the stage to prevent unthrottled bursts
             if t_pos < len(scheduled_tasks) - 1 and inter_task_delay > 0:
                 time.sleep(inter_task_delay)
+
+        if client_dead:
+            stage_reports.append(
+                {
+                    "stage_id": stage_id,
+                    "tag": stage_tag,
+                    "key": stage_def["key"],
+                    "name": stage_name,
+                    "status": "aborted_client_closed",
+                    "preempted": False,
+                    "verified": False,
+                    "entry_guard": entry_guard,
+                    "exit_guard": None,
+                    "tasks_executed": list(stage_task_results.keys()),
+                    "task_results": stage_task_results,
+                    "duration_ms": int((time.time() - stage_start_ts) * 1000),
+                    "pacing_delay_sec": 0.0,
+                }
+            )
+            break
 
         # Stage 1 Emergency Preemption check immediately after Stage 1 completes
         if stage_id == 1:
@@ -1772,14 +1869,16 @@ def run_client_stage_machine(
         "pid": pid,
         "role": role,
         "snapshot": snap,
-        "ok": True,
+        "ok": not client_dead,
+        "aborted_client_closed": client_dead,
+        "aborted_reason": dead_reason,
         "state_machine": {
             "architecture": "5_stage_sequential_state_machine",
             "total_stages": total_stages,
             "completed_stages": completed_stages,
             "preempted_stages": preempted_stages,
             "emergency_state": emergency_state,
-            "final_state": "PREEMPTED_EMERGENCY" if emergency_state.get("preempt_lower_stages") else "CYCLE_COMPLETE",
+            "final_state": "ABORTED_CLIENT_CLOSED" if client_dead else ("PREEMPTED_EMERGENCY" if emergency_state.get("preempt_lower_stages") else "CYCLE_COMPLETE"),
         },
         "stages": stage_reports,
         "tasks": task_results,
