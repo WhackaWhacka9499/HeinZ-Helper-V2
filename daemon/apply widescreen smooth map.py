@@ -12,7 +12,7 @@ if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
         pass
 
 MASTER_LUA_CODE = r"""
--- Last Z master engine overhaul v8.3 (Zero-gap svLod=1 sweep, global HQs/Boomers/Resources, silent 5m refresh, viewport-first 50x50 grid)
+-- Last Z master engine overhaul v8.4 (Live AOI sector reconciliation, zero-ghost HQ/NPC/RSS sync, clean session cache)
 
 local function IsNull(o)
     if o == nil then return true end
@@ -54,15 +54,41 @@ end
 local function GetActiveWorldServerId(mgr)
     mgr = mgr or (DataCenter and DataCenter.WorldPointManager)
     if mgr then
+        if type(mgr.GetShowServerId) == "function" then
+            local okShow, showSid = pcall(mgr.GetShowServerId, mgr)
+            local numShow = okShow and tonumber(showSid) or nil
+            if numShow and numShow > 0 then
+                return numShow
+            end
+        end
         local aoiSid = tonumber(mgr.aoiServerId or 0) or 0
         if aoiSid > 0 then return aoiSid end
     end
     local p = LuaEntry and LuaEntry.Player
-    if p and p.GetSelfServerId then
-        local ok, sid = pcall(p.GetSelfServerId, p)
-        local numSid = ok and tonumber(sid) or nil
-        if numSid and numSid > 0 then
-            return numSid
+    if p then
+        if type(p.GetCurServerId) == "function" then
+            local okCur, curSid = pcall(p.GetCurServerId, p)
+            local numCur = okCur and tonumber(curSid) or nil
+            if numCur and numCur > 0 then
+                return numCur
+            end
+        end
+        if type(p.IsInSelfServer) == "function" and type(p.GetCrossServerId) == "function" then
+            local okSelf, inSelf = pcall(p.IsInSelfServer, p)
+            if okSelf and inSelf == false then
+                local okCross, crossSid = pcall(p.GetCrossServerId, p)
+                local numCross = okCross and tonumber(crossSid) or nil
+                if numCross and numCross > 0 then
+                    return numCross
+                end
+            end
+        end
+        if type(p.GetSelfServerId) == "function" then
+            local ok, sid = pcall(p.GetSelfServerId, p)
+            local numSid = ok and tonumber(sid) or nil
+            if numSid and numSid > 0 then
+                return numSid
+            end
         end
     end
     return 0
@@ -83,6 +109,16 @@ _G._MonsterIdSet = _G._MonsterIdSet or {}
 _G._DynamicBuildIdSet = _G._DynamicBuildIdSet or {}
 _G._WorldCacheDirtyCount = _G._WorldCacheDirtyCount or {}
 _G._WorldCacheLastSaveTs = _G._WorldCacheLastSaveTs or {}
+_G._MasterLiveSessionId = _G._MasterLiveSessionId or (tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999)))
+_G._MasterWorldCacheEpoch = _G._MasterWorldCacheEpoch or (os.time() * 1000 + math.random(100, 999))
+_G._MasterActiveWorldSid = _G._MasterActiveWorldSid or 0
+_G._MasterHqByOwnerUid = _G._MasterHqByOwnerUid or {}
+_G._MasterHqByMainIdx = _G._MasterHqByMainIdx or {}
+_G._MasterCacheGridByServer = _G._MasterCacheGridByServer or {}
+_G._MasterLiveRemovedSeq = _G._MasterLiveRemovedSeq or 0
+_G._MasterLiveRemovedRing = _G._MasterLiveRemovedRing or {}
+_G._MasterPendingAoiBoxes = _G._MasterPendingAoiBoxes or {}
+_G._MasterV84SanitizedByServer = _G._MasterV84SanitizedByServer or {}
 _G._FullMapLoadState = _G._FullMapLoadState or {
     active = false,
     done = 0,
@@ -166,9 +202,16 @@ function _G.SaveWorldCacheToDisk(serverId, forceSave)
         local rjson = GetRapidJson()
         if not rjson then return end
         local exportObj = {}
+        local ptCount = 0
         for k, v in pairs(cache) do
-            exportObj[tostring(k)] = v
+            -- Never persist ephemeral wandering monsters/NPCs (pointType == 4) to disk cache
+            local ptVal = (type(v) == "table" and tonumber(v.pointType or v.PointType or 0)) or 0
+            if ptVal ~= 4 then
+                exportObj[tostring(k)] = v
+                ptCount = ptCount + 1
+            end
         end
+        if ptCount <= 0 then return end
         local encoded = rjson.encode(exportObj)
         if type(encoded) ~= "string" or #encoded < 5 then return end
         local filePath = GetCacheFilePath(sid)
@@ -180,10 +223,9 @@ function _G.SaveWorldCacheToDisk(serverId, forceSave)
             existingSize = ef:seek("end") or 0
             ef:close()
         end
-        if existingSize > 0 and (not _G._WorldCacheLoadedOk[sid]) and #encoded < existingSize then
-            return
-        end
-        if existingSize >= 4096 and #encoded < math.floor(existingSize * 0.25) then
+        -- Only guard non-forced saves from clobbering a real file before initial live points arrive;
+        -- forced saves and populated live caches ALWAYS overwrite stale/bloated disk files cleanly.
+        if (not forceSave) and existingSize >= 4096 and ptCount < 5 then
             return
         end
         local randTag = tostring(now) .. "_" .. tostring(math.random(100000, 999999))
@@ -244,7 +286,8 @@ function _G.LoadWorldCacheFromDisk(serverId)
             local prevDirty = _G._WorldCacheDirtyCount[sid] or 0
             for kStr, v in pairs(decoded) do
                 local kNum = tonumber(kStr)
-                if kNum and cache[kNum] == nil then
+                local ptVal = (type(v) == "table" and tonumber(v.pointType or v.PointType or 0)) or 0
+                if kNum and ptVal ~= 4 and cache[kNum] == nil then
                     cache[kNum] = v
                 end
             end
@@ -259,10 +302,12 @@ function _G.LoadWorldCacheFromDisk(serverId)
     end)
 end
 
+-- Live gameplay NEVER auto-loads stale hours-old disk cache on boot into _PersistentWorldPointCacheByServer.
+-- In-memory server caches stay strictly live-session server data populated by AOI packets and StartBackgroundWorldPreloader.
 do
-    local initCache, _, initSid = GetServerCacheTables()
-    if next(initCache) == nil or not _G._WorldCacheLoadedOk[initSid] then
-        _G.LoadWorldCacheFromDisk(initSid)
+    local _, _, initSid = GetServerCacheTables()
+    if initSid and initSid > 0 then
+        _G._MasterActiveWorldSid = initSid
     end
 end
 
@@ -377,13 +422,487 @@ local function _syncMasterObjCount(targetMgr)
     return _G._MasterObjCount or 0
 end
 
+local function _extractPointMeta(pi)
+    if type(pi) ~= "table" then return 0, 0, "" end
+    local pt = tonumber(pi.pointType or pi.PointType or 0) or 0
+    local bi = pi.buildInfo
+    local bid = (type(bi) == "table" and (tonumber(bi.buildId or bi.itemId or 0) or 0)) or 0
+    local uid = ""
+    if type(bi) == "table" and bi.ownerUid ~= nil and tostring(bi.ownerUid) ~= "" then
+        uid = tostring(bi.ownerUid)
+    elseif pi.ownerUid ~= nil and tostring(pi.ownerUid) ~= "" then
+        uid = tostring(pi.ownerUid)
+    elseif type(pi.playerInfo) == "table" and pi.playerInfo.uid ~= nil and tostring(pi.playerInfo.uid) ~= "" then
+        uid = tostring(pi.playerInfo.uid)
+    end
+    return pt, bid, uid
+end
+
+local function _getHqMaps(sid)
+    _G._MasterHqByOwnerUid = _G._MasterHqByOwnerUid or {}
+    _G._MasterHqByMainIdx = _G._MasterHqByMainIdx or {}
+    local byUid = _G._MasterHqByOwnerUid[sid]
+    if type(byUid) ~= "table" then
+        byUid = {}
+        _G._MasterHqByOwnerUid[sid] = byUid
+    end
+    local byMain = _G._MasterHqByMainIdx[sid]
+    if type(byMain) ~= "table" then
+        byMain = {}
+        _G._MasterHqByMainIdx[sid] = byMain
+    end
+    return byUid, byMain
+end
+
+local function _indexCachePoint(sid, pointIndex)
+    local numIdx = tonumber(pointIndex)
+    if not numIdx or numIdx <= 0 then return end
+    _G._MasterCacheGridByServer = _G._MasterCacheGridByServer or {}
+    local srvGrid = _G._MasterCacheGridByServer[sid]
+    if type(srvGrid) ~= "table" then
+        srvGrid = {}
+        _G._MasterCacheGridByServer[sid] = srvGrid
+    end
+    local px, py = FastIndexToXY(numIdx)
+    local bKey = math.floor(py / BUCKET_SIZE) * 4096 + math.floor(px / BUCKET_SIZE)
+    local bucket = srvGrid[bKey]
+    if not bucket then
+        bucket = {}
+        srvGrid[bKey] = bucket
+    end
+    bucket[numIdx] = true
+end
+
+local function _unindexCachePoint(sid, pointIndex)
+    local numIdx = tonumber(pointIndex)
+    if not numIdx or numIdx <= 0 then return end
+    local srvGrid = _G._MasterCacheGridByServer and _G._MasterCacheGridByServer[sid]
+    if type(srvGrid) ~= "table" then return end
+    local px, py = FastIndexToXY(numIdx)
+    local bKey = math.floor(py / BUCKET_SIZE) * 4096 + math.floor(px / BUCKET_SIZE)
+    local bucket = srvGrid[bKey]
+    if bucket then
+        bucket[numIdx] = nil
+    end
+end
+
+local function _recordLiveRemoval(sid, pointIndex, pi, reason)
+    local numIdx = tonumber(pointIndex)
+    if not numIdx or numIdx <= 0 then return end
+    local pt, bid, uid = _extractPointMeta(pi)
+    local removedUid = ""
+    if reason ~= "moved" then
+        if pt == 6 and bid == 400000 and uid ~= "" then
+            removedUid = uid
+        elseif pt == 7 then
+            removedUid = "rss:" .. tostring(sid) .. ":" .. tostring(numIdx)
+        end
+    end
+    local px, py = FastIndexToXY(numIdx)
+    local seq = (_G._MasterLivePointSeq or 0) + 1
+    _G._MasterLivePointSeq = seq
+    _G._MasterLiveRemovedSeq = seq
+    local rRing = _G._MasterLiveRemovedRing
+    if type(rRing) ~= "table" then
+        rRing = {}
+        _G._MasterLiveRemovedRing = rRing
+    end
+    local slot = ((seq - 1) % 800) + 1
+    rRing[slot] = {
+        seq = seq,
+        sid = sid,
+        k = numIdx,
+        x = px,
+        y = py,
+        pt = pt,
+        bid = bid,
+        uid = removedUid,
+        reason = reason or "removed",
+    }
+end
+
+local function _purgeWorldPoint(mgr, pointIndex, sid, reason)
+    if not mgr or pointIndex == nil then return false end
+    local numIdx = tonumber(pointIndex)
+    local key = numIdx or pointIndex
+    local avp = mgr.allViewPoints
+    local prevEntry = (type(avp) == "table") and (avp[key] or avp[pointIndex]) or nil
+    local ptCache, desertCache, resSid = GetServerCacheTables(sid, mgr)
+    local prevPi = (type(prevEntry) == "table" and prevEntry.pointInfo) or (ptCache and (ptCache[key] or ptCache[pointIndex])) or nil
+    local pt, bid, uid = _extractPointMeta(prevPi)
+    local hqByUid, hqByMain = _getHqMaps(resSid)
+    if pt == 6 and bid == 400000 and uid ~= "" and hqByUid[uid] == key then
+        hqByUid[uid] = nil
+    end
+    local trackedUid = hqByMain[key]
+    if trackedUid ~= nil then
+        if hqByUid[trackedUid] == key then
+            hqByUid[trackedUid] = nil
+        end
+        hqByMain[key] = nil
+    end
+
+    local prevObj = (type(mgr.allObj) == "table") and (mgr.allObj[key] or mgr.allObj[pointIndex]) or nil
+    if prevObj and prevObj._ClearProxyVisual then
+        pcall(prevObj._ClearProxyVisual, prevObj)
+    end
+    if _G._MasterNear3DMonsters then _G._MasterNear3DMonsters[key] = nil end
+    if _G._MasterProxyMonsterLabels then _G._MasterProxyMonsterLabels[key] = nil end
+    if _G._MasterProxyMonsters then _G._MasterProxyMonsters[key] = nil end
+    if type(mgr.toBuildSet) == "table" then
+        mgr.toBuildSet[key] = nil
+        mgr.toBuildSet[pointIndex] = nil
+    end
+
+    local cntBefore = _G._MasterObjCount or 0
+    local origRemove = mgr._origRemovePointInfo
+    if type(origRemove) == "function" then
+        pcall(origRemove, mgr, key, true, false)
+    end
+    if type(mgr.allObj) == "table" and mgr.allObj[key] ~= nil then
+        if type(mgr.DestroyObject) == "function" then
+            pcall(mgr.DestroyObject, mgr, key)
+        end
+        if mgr.allObj[key] ~= nil then
+            mgr.allObj[key] = nil
+        end
+    end
+    if prevObj ~= nil and (type(mgr.allObj) ~= "table" or mgr.allObj[key] == nil) and (_G._MasterObjCount or 0) == cntBefore then
+        _G._MasterObjCount = math.max(0, cntBefore - 1)
+    end
+
+    if type(avp) == "table" then
+        avp[key] = nil
+        avp[pointIndex] = nil
+    end
+    UnindexViewPoint(key, prevEntry)
+    if ptCache then
+        ptCache[key] = nil
+        ptCache[pointIndex] = nil
+    end
+    if desertCache then
+        desertCache[key] = nil
+        desertCache[pointIndex] = nil
+    end
+    _unindexCachePoint(resSid, key)
+
+    -- Also clear multi-tile sub-cells belonging to this mainIndex so no orphaned footprint cells remain
+    local tileSz = (type(prevPi) == "table" and (tonumber(prevPi.cacheTileSize or (type(prevPi.buildInfo) == "table" and prevPi.buildInfo.tileSize) or 1) or 1)) or 1
+    if numIdx and numIdx > 0 and (bid == 400000 or tileSz > 1) then
+        local tw = TileCountX or 1000
+        local th = TileCountY or 1000
+        local px, py = FastIndexToXY(numIdx)
+        local rad = (tileSz >= 3) and 2 or 1
+        for dx = -rad, rad do
+            local nx = px + dx
+            if nx >= 0 and nx < tw then
+                for dy = -rad, rad do
+                    local ny = py + dy
+                    if ny >= 0 and ny < th then
+                        local subIdx = ny * tw + nx + 1
+                        if subIdx ~= numIdx then
+                            if ptCache and type(ptCache[subIdx]) == "table" then
+                                local subMain = tonumber(ptCache[subIdx].mainIndex or ptCache[subIdx].id or 0)
+                                if subMain == numIdx then
+                                    ptCache[subIdx] = nil
+                                    _unindexCachePoint(resSid, subIdx)
+                                end
+                            end
+                            if type(avp) == "table" and type(avp[subIdx]) == "table" then
+                                local se = avp[subIdx]
+                                local seMain = tonumber(se.mainIndex or (type(se.pointInfo) == "table" and (se.pointInfo.mainIndex or se.pointInfo.id)) or 0)
+                                if seMain == numIdx then
+                                    avp[subIdx] = nil
+                                    UnindexViewPoint(subIdx, se)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if type(mgr.aoiPointIdSet) == "table" then
+        mgr.aoiPointIdSet[key] = nil
+    end
+    _recordLiveRemoval(resSid, key, prevPi, reason)
+    MarkWorldCacheDirty(resSid, 1)
+    return true
+end
+
+local function _reconcileSectorPoints(mgr, cx, cy, svLod, newIdSet, serverId, allowEmpty)
+    if not mgr or type(newIdSet) ~= "table" then return 0 end
+    cx = tonumber(cx)
+    cy = tonumber(cy)
+    if not cx or not cy or cx < 0 or cy < 0 or (cx == 0 and cy == 0) then return 0 end
+    if (not allowEmpty) and next(newIdSet) == nil then return 0 end
+
+    local sid = ResolveCacheServerId(serverId, mgr)
+    local ptCache = GetServerCacheTables(sid, mgr)
+    local tw = TileCountX or 1000
+    local th = TileCountY or 1000
+    local effLod = tonumber(svLod) or 0
+    -- Safe 3-tile inner margin inside server AOI box (svLod=1: 35x50 -> 32x47, svLod=0: 23x18 -> 20x15)
+    local innerHalfX = (effLod >= 1) and 32 or 20
+    local innerHalfY = (effLod >= 1) and 47 or 15
+    local minX = math.max(0, math.floor(cx - innerHalfX))
+    local maxX = math.min(tw - 1, math.floor(cx + innerHalfX))
+    local minY = math.max(0, math.floor(cy - innerHalfY))
+    local maxY = math.min(th - 1, math.floor(cy + innerHalfY))
+    local minBx = math.floor(minX / BUCKET_SIZE)
+    local maxBx = math.floor(maxX / BUCKET_SIZE)
+    local minBy = math.floor(minY / BUCKET_SIZE)
+    local maxBy = math.floor(maxY / BUCKET_SIZE)
+
+    local nowSec = os.time()
+    local sessId = _G._MasterLiveSessionId
+    local avp = mgr.allViewPoints
+    local spatialGrid = _G._MasterSpatialGrid
+    local cacheGrid = _G._MasterCacheGridByServer and _G._MasterCacheGridByServer[sid]
+    local toPurge = {}
+    local seenPurge = {}
+
+    local function checkKey(k)
+        local numK = tonumber(k)
+        if not numK or numK <= 0 then return end
+        local entry = (type(avp) == "table") and avp[numK] or nil
+        local pi = (type(entry) == "table" and entry.pointInfo) or (ptCache and ptCache[numK]) or nil
+        if type(pi) ~= "table" then return end
+        local px, py = FastIndexToXY(numK)
+        if px < minX or px > maxX or py < minY or py > maxY then return end
+        local mainIdx = (type(entry) == "table" and tonumber(entry.mainIndex)) or tonumber(pi.mainIndex or pi.id) or numK
+        if mainIdx <= 0 then mainIdx = numK end
+        if newIdSet[numK] or newIdSet[mainIdx] then
+            pi._liveSeenAt = nowSec
+            pi._liveSessionId = sessId
+            if type(entry) == "table" then
+                entry._liveSeenAt = nowSec
+                entry._liveSessionId = sessId
+            end
+            return
+        end
+        if mainIdx ~= numK then
+            local mx, my = FastIndexToXY(mainIdx)
+            if mx < minX or mx > maxX or my < minY or my > maxY then
+                return
+            end
+        end
+        if seenPurge[mainIdx] then return end
+        local pt, bid = _extractPointMeta(pi)
+        -- Purge missing dynamic entities: NPCs/monsters (4), RSS (7), radar (22), player HQs (6/400000), and all buildings at svLod=0
+        local isDynamic = (pt == 4 or pt == 7 or pt == 22 or (pt == 6 and (bid == 400000 or effLod == 0)))
+        if isDynamic then
+            seenPurge[mainIdx] = true
+            toPurge[#toPurge + 1] = mainIdx
+        end
+    end
+
+    for bx = minBx, maxBx do
+        for by = minBy, maxBy do
+            local bKey = by * 4096 + bx
+            local sb = spatialGrid and spatialGrid[bKey]
+            if type(sb) == "table" then
+                for k in pairs(sb) do
+                    checkKey(k)
+                end
+            end
+            local cb = cacheGrid and cacheGrid[bKey]
+            if type(cb) == "table" then
+                for k in pairs(cb) do
+                    checkKey(k)
+                end
+            end
+        end
+    end
+
+    for i = 1, #toPurge do
+        _purgeWorldPoint(mgr, toPurge[i], sid, "aoi_reconcile")
+    end
+    return #toPurge
+end
+
+local function _reconcileSectorDeserts(mgr, cx, cy, svLod, newIdSet, serverId, allowEmpty)
+    if not mgr or type(newIdSet) ~= "table" then return 0 end
+    cx = tonumber(cx)
+    cy = tonumber(cy)
+    if not cx or not cy or cx < 0 or cy < 0 or (cx == 0 and cy == 0) then return 0 end
+    if (not allowEmpty) and next(newIdSet) == nil then return 0 end
+
+    local sid = ResolveCacheServerId(serverId, mgr)
+    local _, desertCache = GetServerCacheTables(sid, mgr)
+    local tw = TileCountX or 1000
+    local th = TileCountY or 1000
+    local effLod = tonumber(svLod) or 0
+    local innerHalfX = (effLod >= 1) and 32 or 20
+    local innerHalfY = (effLod >= 1) and 47 or 15
+    local minX = math.max(0, math.floor(cx - innerHalfX))
+    local maxX = math.min(tw - 1, math.floor(cx + innerHalfX))
+    local minY = math.max(0, math.floor(cy - innerHalfY))
+    local maxY = math.min(th - 1, math.floor(cy + innerHalfY))
+    local minBx = math.floor(minX / BUCKET_SIZE)
+    local maxBx = math.floor(maxX / BUCKET_SIZE)
+    local minBy = math.floor(minY / BUCKET_SIZE)
+    local maxBy = math.floor(maxY / BUCKET_SIZE)
+    local spatialGrid = _G._MasterSpatialGrid
+    local avp = mgr.allViewPoints
+    local toPurge = {}
+
+    for bx = minBx, maxBx do
+        for by = minBy, maxBy do
+            local sb = spatialGrid and spatialGrid[by * 4096 + bx]
+            if type(sb) == "table" then
+                for k, entry in pairs(sb) do
+                    if type(entry) == "table" and entry.desertInfo ~= nil and entry.pointInfo == nil and not newIdSet[k] then
+                        local px, py = FastIndexToXY(k)
+                        if px >= minX and px <= maxX and py >= minY and py <= maxY then
+                            toPurge[#toPurge + 1] = k
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for i = 1, #toPurge do
+        local k = toPurge[i]
+        local prevEntry = type(avp) == "table" and avp[k] or nil
+        if type(mgr.RemoveDesertInfo) == "function" then
+            pcall(mgr.RemoveDesertInfo, mgr, k)
+        elseif type(mgr._origRemovePointInfo) == "function" then
+            pcall(mgr._origRemovePointInfo, mgr, k, true, false)
+        end
+        if type(avp) == "table" then avp[k] = nil end
+        UnindexViewPoint(k, prevEntry)
+        if desertCache then desertCache[k] = nil end
+        if type(mgr.aoiDesertIdSet) == "table" then mgr.aoiDesertIdSet[k] = nil end
+    end
+    return #toPurge
+end
+
+function _G.PurgeStaleWorldGhosts(serverId)
+    local mgr = DataCenter and DataCenter.WorldPointManager
+    local sid = ResolveCacheServerId(serverId, mgr)
+    local ptCache = GetServerCacheTables(sid, mgr)
+    local avp = mgr and mgr.allViewPoints or nil
+    local hqs = {}
+    local seenMain = {}
+
+    local function collectHq(k, pi, entryMain)
+        if type(pi) ~= "table" then return end
+        local pt, bid, uid = _extractPointMeta(pi)
+        if pt ~= 6 or bid ~= 400000 then return end
+        local numK = tonumber(k)
+        if not numK or numK <= 0 then return end
+        local mainIdx = tonumber(entryMain or pi.mainIndex or pi.id or numK) or numK
+        if mainIdx <= 0 then mainIdx = numK end
+        if seenMain[mainIdx] then return end
+        seenMain[mainIdx] = true
+        local px, py = FastIndexToXY(mainIdx)
+        local bi = pi.buildInfo
+        local aoiVer = tonumber(pi.aoiVersion or 0) or 0
+        local lhp = (type(bi) == "table" and (tonumber(bi.lastHpTime or 0) or 0)) or 0
+        local seenAt = tonumber(pi._liveSeenAt or 0) or 0
+        hqs[#hqs + 1] = {
+            k = mainIdx,
+            x = px,
+            y = py,
+            uid = uid,
+            aoi = aoiVer,
+            lhp = lhp,
+            seenAt = seenAt,
+        }
+    end
+
+    if type(avp) == "table" then
+        for k, entry in pairs(avp) do
+            if type(entry) == "table" and entry.pointInfo then
+                collectHq(k, entry.pointInfo, entry.mainIndex)
+            end
+        end
+    end
+    if type(ptCache) == "table" then
+        for k, pi in pairs(ptCache) do
+            collectHq(k, pi, nil)
+        end
+    end
+
+    table.sort(hqs, function(a, b)
+        if a.seenAt ~= b.seenAt then return a.seenAt > b.seenAt end
+        if a.aoi ~= b.aoi then return a.aoi > b.aoi end
+        if a.lhp ~= b.lhp then return a.lhp > b.lhp end
+        return a.k > b.k
+    end)
+
+    local keepUid = {}
+    local occupied = {}
+    local purgedDup = 0
+    local purgedOverlap = 0
+    local hqByUid = {}
+    local hqByMain = {}
+
+    for i = 1, #hqs do
+        local h = hqs[i]
+        local dropReason = nil
+        if h.uid ~= "" and keepUid[h.uid] ~= nil then
+            dropReason = "moved"
+            purgedDup = purgedDup + 1
+        else
+            for dx = -1, 1 do
+                for dy = -1, 1 do
+                    local ck = (h.y + dy) * 2048 + (h.x + dx)
+                    if occupied[ck] ~= nil then
+                        dropReason = "clash_2x2"
+                        break
+                    end
+                end
+                if dropReason then break end
+            end
+            if dropReason then
+                purgedOverlap = purgedOverlap + 1
+            end
+        end
+        if dropReason then
+            if mgr then
+                _purgeWorldPoint(mgr, h.k, sid, dropReason)
+            else
+                if ptCache then ptCache[h.k] = nil end
+                _unindexCachePoint(sid, h.k)
+            end
+        else
+            if h.uid ~= "" then
+                keepUid[h.uid] = h.k
+                hqByUid[h.uid] = h.k
+            end
+            hqByMain[h.k] = h.uid
+            occupied[h.y * 2048 + h.x] = h.k
+        end
+    end
+
+    _G._MasterHqByOwnerUid[sid] = hqByUid
+    _G._MasterHqByMainIdx[sid] = hqByMain
+    if purgedDup > 0 or purgedOverlap > 0 then
+        _G._MasterWorldCacheEpoch = (os.time() * 1000) + math.random(100, 999)
+        MarkWorldCacheDirty(sid, purgedDup + purgedOverlap)
+    end
+    return {
+        purgedDup = purgedDup,
+        purgedOverlap = purgedOverlap,
+        remainingHqs = #hqs - purgedDup - purgedOverlap,
+    }
+end
+
 function _G.RestoreWorldMapCache(serverId)
     local mgr = DataCenter and DataCenter.WorldPointManager
     if not mgr then return end
     local sid = ResolveCacheServerId(serverId, mgr)
     local ptCache, desertCache = GetServerCacheTables(sid, mgr)
-    if next(ptCache) == nil then
-        _G.LoadWorldCacheFromDisk(sid)
+    -- Never auto-load stale hours-old disk cache into WorldPointManager; restore ONLY live-session in-memory points.
+    if next(ptCache) == nil and next(desertCache) == nil then
+        mgr.allViewPoints = mgr.allViewPoints or {}
+        SyncSpatialGridIfReplaced(mgr)
+        mgr._masterRestoredAllViewRef = mgr.allViewPoints
+        return
     end
     mgr.allViewPoints = mgr.allViewPoints or {}
     SyncSpatialGridIfReplaced(mgr)
@@ -2161,10 +2680,10 @@ function _G.ApplyLastZWorldMaster()
             if not proxyIdx or not _G.UIUtil or not _G.UIUtil.OnClickWorld then return false, nil end
             local fn = _G.UIUtil.OnClickWorld
             local firstParamName = (debug and debug.getlocal) and select(1, debug.getlocal(fn, 1)) or nil
-            if firstParamName == "pointIndex" or firstParamName == "index" or firstParamName == "tileIndex" or firstParamName == "pos" or firstParamName == "pIdx" or firstParamName == "pointId" then
-                return pcall(fn, proxyIdx)
+            if firstParamName == "self" or firstParamName == "_" then
+                return pcall(fn, _G.UIUtil, proxyIdx)
             end
-            return pcall(fn, _G.UIUtil, proxyIdx)
+            return pcall(fn, proxyIdx)
         end
 
         if type(wim.OnInputClick) == "function" then
@@ -2231,7 +2750,7 @@ function _G.ApplyLastZWorldMaster()
     local ShouldBuildPointNow = _G.ShouldBuildPointNow
 
     mgr.aoiOptimizeEnabled = true
-    mgr.aoiReconcileEnabled = false
+    mgr.aoiReconcileEnabled = true
     mgr.outOfViewOffX = 100000
 
     -- Patch upvalues across ALL WorldPointManager inheritance levels (instance, WorldPointManager_SLG, AND superclass _vtbl!)
@@ -2410,23 +2929,11 @@ function _G.ApplyLastZWorldMaster()
         return 0
     end
 
-    -- Never skip unbuilt points/deserts during continuous AOI version checks
+    -- Never skip live server point/desert updates (dropped shields, moved HQs, occupied RSS, dead/respawned NPCs)
     mgr.SkipWorldPointForContinuesAoiVersion = function(self, pointId)
-        if not self.aoiOptimizeEnabled then return false end
-        local pi = self:GetPointInfo(pointId)
-        local obj = self:GetObjectByPoint(pointId)
-        if pi ~= nil and obj ~= nil then
-            return true
-        end
         return false
     end
     mgr.SkipDesertForContinuesAoiVersion = function(self, pointId)
-        if not self.aoiOptimizeEnabled then return false end
-        local entry = self.allViewPoints and self.allViewPoints[pointId]
-        local obj = self:GetObjectByPoint(pointId)
-        if entry and entry.desertInfo ~= nil and obj ~= nil then
-            return true
-        end
         return false
     end
 
@@ -2487,13 +2994,110 @@ function _G.ApplyLastZWorldMaster()
         return _buildCount > 250
     end
 
+    if type(mgr.HandleViewPointsReply) == "function" then
+        local origHandleReply = mgr._origHandleViewPointsReplyV84 or mgr.HandleViewPointsReply
+        mgr._origHandleViewPointsReplyV84 = origHandleReply
+        mgr.HandleViewPointsReply = function(self, msg, ...)
+            if type(msg) == "table" and msg.x ~= nil and msg.y ~= nil then
+                local rx = tonumber(msg.x)
+                local ry = tonumber(msg.y)
+                local rLod = tonumber(msg.viewLvl) or 0
+                local activeSid = ResolveCacheServerId(nil, self)
+                local msgSid = tonumber(msg.serverId) or activeSid
+                if rx and ry and (msgSid == 0 or activeSid == 0 or msgSid == activeSid) then
+                    local effSid = (msgSid > 0) and msgSid or activeSid
+                    if type(msg.pointsIds) == "table" then
+                        local liveSet = {}
+                        for _, pid in pairs(msg.pointsIds) do
+                            local nPid = tonumber(pid)
+                            if nPid and nPid > 0 then
+                                liveSet[nPid] = true
+                            end
+                        end
+                        pcall(_reconcileSectorPoints, self, rx, ry, rLod, liveSet, effSid, true)
+                    end
+                    if type(msg.desertsIds) == "table" then
+                        local liveDesertSet = {}
+                        for _, did in pairs(msg.desertsIds) do
+                            local nDid = tonumber(did)
+                            if nDid and nDid > 0 then
+                                liveDesertSet[nDid] = true
+                            end
+                        end
+                        pcall(_reconcileSectorDeserts, self, rx, ry, rLod, liveDesertSet, effSid, true)
+                    end
+                end
+            end
+            return origHandleReply(self, msg, ...)
+        end
+    end
+
+    local function _resolveVerifiedAoiCenter(selfMgr, idSet)
+        local rx = selfMgr.reqPos and tonumber(selfMgr.reqPos.x) or nil
+        local ry = selfMgr.reqPos and tonumber(selfMgr.reqPos.y) or nil
+        if not rx or not ry or rx < 0 or ry < 0 or (rx == 0 and ry == 0) then
+            return nil, nil
+        end
+        if type(idSet) ~= "table" or next(idSet) == nil then
+            return nil, nil
+        end
+        -- Verify reqPos actually matches the spatial footprint of idSet so pipelined background sweeps
+        -- can never reconcile a sector against a mismatched camera reqPos.
+        local minX, maxX, minY, maxY = 99999, -1, 99999, -1
+        for k in pairs(idSet) do
+            local nk = tonumber(k)
+            if nk and nk > 0 then
+                local px, py = FastIndexToXY(nk)
+                if px < minX then minX = px end
+                if px > maxX then maxX = px end
+                if py < minY then minY = py end
+                if py > maxY then maxY = py end
+            end
+        end
+        if maxX < 0 then return nil, nil end
+        if rx < (minX - 40) or rx > (maxX + 40) or ry < (minY - 55) or ry > (maxY + 55) then
+            return nil, nil
+        end
+        return rx, ry
+    end
+
     mgr.ReconcileAoiPoints = function(self, newIdSet, newCount)
-        if not self.aoiPointIdSet then self.aoiPointIdSet = newIdSet or {}
-        else for k in pairs(newIdSet or {}) do self.aoiPointIdSet[k] = true end end
+        if type(newIdSet) == "table" then
+            local cx, cy = _resolveVerifiedAoiCenter(self, newIdSet)
+            if cx and cy then
+                local svLod = tonumber(self.aoiLodLevel) or (self.GetServerLod and self:GetServerLod(self.lodLv)) or 0
+                local sid = ResolveCacheServerId(nil, self)
+                self._masterLastReconcileBox = { cx = cx, cy = cy, svLod = svLod, sid = sid }
+                pcall(_reconcileSectorPoints, self, cx, cy, svLod, newIdSet, sid, false)
+            end
+        end
+        if not self.aoiPointIdSet then
+            self.aoiPointIdSet = {}
+        end
+        for k in pairs(newIdSet or {}) do
+            self.aoiPointIdSet[k] = true
+        end
     end
     mgr.ReconcileAoiDeserts = function(self, newIdSet, newCount)
-        if not self.aoiDesertIdSet then self.aoiDesertIdSet = newIdSet or {}
-        else for k in pairs(newIdSet or {}) do self.aoiDesertIdSet[k] = true end end
+        if type(newIdSet) == "table" then
+            local cx, cy = _resolveVerifiedAoiCenter(self, newIdSet)
+            if not cx or not cy then
+                local box = self._masterLastReconcileBox
+                cx = box and box.cx or nil
+                cy = box and box.cy or nil
+            end
+            if cx and cy then
+                local svLod = tonumber(self.aoiLodLevel) or (self.GetServerLod and self:GetServerLod(self.lodLv)) or 0
+                local sid = ResolveCacheServerId(nil, self)
+                pcall(_reconcileSectorDeserts, self, cx, cy, svLod, newIdSet, sid, false)
+            end
+        end
+        if not self.aoiDesertIdSet then
+            self.aoiDesertIdSet = {}
+        end
+        for k in pairs(newIdSet or {}) do
+            self.aoiDesertIdSet[k] = true
+        end
     end
 
     local function _clearAllProxyRenderers(targetMgr)
@@ -2518,10 +3122,31 @@ function _G.ApplyLastZWorldMaster()
         end
     end
 
-    -- Persistent Cache Lifecycle Hooks (Per-server cache; never wipe viewpoints across scene switches)
+    if type(mgr.OnChangeServerRemove) == "function" then
+        local origOnChangeSrv = mgr._origOnChangeServerRemoveV84 or mgr.OnChangeServerRemove
+        mgr._origOnChangeServerRemoveV84 = origOnChangeSrv
+        mgr.OnChangeServerRemove = function(self, ...)
+            local ret = origOnChangeSrv(self, ...)
+            _G._MasterAsyncRestoreToken = (_G._MasterAsyncRestoreToken or 0) + 1
+            _G._MasterSpatialGrid = {}
+            _G._MasterDirtyBuckets = {}
+            _G._MasterViewPointCount = 0
+            _G._MasterGridTableRef = nil
+            _G._MasterObjCount = 0
+            _G._MasterAllObjRef = nil
+            _G._MasterProxyMonsters = {}
+            _G._MasterStreamReset = true
+            _G._MasterWorldCacheEpoch = (os.time() * 1000) + math.random(100, 999)
+            return ret
+        end
+    end
+
+    -- Persistent Cache Lifecycle Hooks (Per-server live-session cache; never wipe viewpoints across scene switches)
     local mt = getmetatable(mgr)
     local proto = (mt and type(mt.__index) == "table") and mt.__index or mgr
-    if proto and not proto._masterCacheLifecycleHookedV82 then
+    if proto and not proto._masterCacheLifecycleHookedV85 then
+        proto._masterCacheLifecycleHookedV85 = true
+        proto._masterCacheLifecycleHookedV84 = true
         proto._masterCacheLifecycleHookedV82 = true
         proto._masterCacheLifecycleHookedV81 = true
         proto._masterCacheLifecycleHookedV8 = true
@@ -2601,8 +3226,23 @@ function _G.ApplyLastZWorldMaster()
         proto._origStartUpV8 = origStartUp
         proto.StartUp = function(self, ...)
             local res = origStartUp and origStartUp(self, ...) or nil
+            -- Vanilla StartUp resets aoiReconcileEnabled to false; re-assert live AOI reconciliation immediately.
+            self.aoiReconcileEnabled = true
+            self.outOfViewOffX = 100000
             SyncSpatialGridIfReplaced(self)
-            pcall(_G.RestoreWorldMapCache, ResolveCacheServerId(nil, self))
+            local sid = ResolveCacheServerId(nil, self)
+            if _G._MasterActiveWorldSid and _G._MasterActiveWorldSid > 0 and sid > 0 and sid ~= _G._MasterActiveWorldSid then
+                _G._MasterWorldCacheEpoch = (os.time() * 1000) + math.random(100, 999)
+                _G._MasterHqByOwnerUid[sid] = {}
+                _G._MasterHqByMainIdx[sid] = {}
+            end
+            if sid and sid > 0 then
+                _G._MasterActiveWorldSid = sid
+            end
+            pcall(_G.RestoreWorldMapCache, sid)
+            if _G.RefreshCameraSectorNow then
+                pcall(_G.RefreshCameraSectorNow, self, true)
+            end
             _G._ForceStreamRescan = true
             return res
         end
@@ -2614,19 +3254,122 @@ function _G.ApplyLastZWorldMaster()
                 local pKey, pInfo
                 if type(arg1) == "table" and arg2 == nil then
                     pInfo = arg1
-                    pKey = tonumber(arg1.id or arg1.pointIndex or arg1.mainIndex)
+                    pKey = tonumber(arg1.pointIndex or arg1.id or arg1.mainIndex)
                 else
-                    pKey = arg1
+                    pKey = tonumber(arg1) or arg1
                     pInfo = arg2
                 end
                 local sid = ResolveCacheServerId(nil, self)
+                local nowSec = os.time()
+                local sessId = _G._MasterLiveSessionId
                 if pKey and pInfo then
                     local ptCache = GetServerCacheTables(sid, self)
-                    if ptCache[pKey] ~= pInfo then
-                        ptCache[pKey] = pInfo
+                    local hqByUid, hqByMain = _getHqMaps(sid)
+                    local ptVal, bidVal, ownerUid = _extractPointMeta(pInfo)
+                    local numKey = tonumber(pKey)
+                    local mainIdx = (type(pInfo) == "table" and tonumber(pInfo.mainIndex or pInfo.id)) or numKey or pKey
+                    if type(mainIdx) == "number" and mainIdx <= 0 and numKey then
+                        mainIdx = numKey
+                    end
+                    local isMainTile = (numKey ~= nil and mainIdx == numKey) or (pKey == mainIdx)
+
+                    if type(pInfo) == "table" then
+                        pInfo._liveSeenAt = nowSec
+                        pInfo._liveSessionId = sessId
+                    end
+
+                    -- (A) Unique HQ per ownerUid + (B) 2x2 HQ footprint clash purge + stale RSS/monster purge under HQ
+                    if ptVal == 6 and bidVal == 400000 and type(mainIdx) == "number" and mainIdx > 0 then
+                        if ownerUid ~= "" then
+                            local oldIdx = hqByUid[ownerUid]
+                            if oldIdx ~= nil and oldIdx ~= mainIdx then
+                                _purgeWorldPoint(self, oldIdx, sid, "moved")
+                            end
+                        end
+                        if isMainTile then
+                            local tw = TileCountX or 1000
+                            local th = TileCountY or 1000
+                            local px, py = FastIndexToXY(mainIdx)
+                            local avp = self.allViewPoints
+                            -- If mainIdx itself previously held a different HQ owner, clear its owner mapping and record removal
+                            local prevTrackedUid = hqByMain[mainIdx]
+                            if prevTrackedUid ~= nil and prevTrackedUid ~= "" and prevTrackedUid ~= ownerUid then
+                                if hqByUid[prevTrackedUid] == mainIdx then
+                                    hqByUid[prevTrackedUid] = nil
+                                end
+                                local prevMainPi = (type(avp) == "table" and type(avp[mainIdx]) == "table" and avp[mainIdx].pointInfo) or (ptCache and ptCache[mainIdx])
+                                if prevMainPi then
+                                    _recordLiveRemoval(sid, mainIdx, prevMainPi, "replaced")
+                                end
+                            end
+                            -- Scan 3x3 neighborhood (px-1..px+1, py-1..py+1) for any overlapping 2x2 HQ or footprint-clashing RSS/monster
+                            for dx = -1, 1 do
+                                local nx = px + dx
+                                if nx >= 0 and nx < tw then
+                                    for dy = -1, 1 do
+                                        local ny = py + dy
+                                        if ny >= 0 and ny < th then
+                                            local nIdx = ny * tw + nx + 1
+                                            if nIdx ~= mainIdx then
+                                                if hqByMain[nIdx] ~= nil then
+                                                    _purgeWorldPoint(self, nIdx, sid, "clash_2x2")
+                                                else
+                                                    local nEntry = (type(avp) == "table") and avp[nIdx] or nil
+                                                    local nPi = (type(nEntry) == "table" and nEntry.pointInfo) or (ptCache and ptCache[nIdx]) or nil
+                                                    if type(nPi) == "table" then
+                                                        local nPt, nBid = _extractPointMeta(nPi)
+                                                        if nPt == 6 and nBid == 400000 then
+                                                            local otherMain = (type(nEntry) == "table" and tonumber(nEntry.mainIndex)) or tonumber(nPi.mainIndex or nPi.id) or nIdx
+                                                            if otherMain and otherMain > 0 and otherMain ~= mainIdx then
+                                                                local ox, oy = FastIndexToXY(otherMain)
+                                                                if math.abs(ox - px) <= 1 and math.abs(oy - py) <= 1 then
+                                                                    _purgeWorldPoint(self, otherMain, sid, "clash_2x2")
+                                                                end
+                                                            end
+                                                        elseif dx >= 0 and dx <= 1 and dy >= 0 and dy <= 1 and (nPt == 4 or nPt == 7) then
+                                                            _purgeWorldPoint(self, nIdx, sid, "footprint_occupied")
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            if ownerUid ~= "" then
+                                hqByUid[ownerUid] = mainIdx
+                            end
+                            hqByMain[mainIdx] = ownerUid
+                        end
+                    elseif (ptVal == 4 or ptVal == 7) and numKey ~= nil and numKey > 0 then
+                        -- A live monster or resource spawned on a tile where a stale HQ used to sit -> purge that stale HQ
+                        if hqByMain[numKey] ~= nil then
+                            _purgeWorldPoint(self, numKey, sid, "tile_replaced")
+                        else
+                            local prevE = self.allViewPoints and self.allViewPoints[numKey]
+                            local prevP = (type(prevE) == "table" and prevE.pointInfo) or (ptCache and ptCache[numKey]) or nil
+                            if type(prevP) == "table" then
+                                local prevPt, prevBid = _extractPointMeta(prevP)
+                                if prevPt == 6 and prevBid == 400000 then
+                                    local prevMain = (type(prevE) == "table" and tonumber(prevE.mainIndex)) or tonumber(prevP.mainIndex or prevP.id) or numKey
+                                    if prevMain and prevMain > 0 then
+                                        _purgeWorldPoint(self, prevMain, sid, "tile_replaced")
+                                    end
+                                end
+                            end
+                        end
+                    end
+
+                    local changed = (ptCache[pKey] ~= pInfo)
+                    ptCache[pKey] = pInfo
+                    if numKey then
+                        _indexCachePoint(sid, numKey)
+                    end
+                    if changed then
                         MarkWorldCacheDirty(sid, 1)
-                        local ptVal = (type(pInfo) == "table" and tonumber(pInfo.pointType or pInfo.PointType or 0)) or 0
-                        if ptVal == 6 or ptVal == 7 or ptVal == 11 or ptVal == 15 or ptVal == 16 or ptVal == 29 or ptVal == 32 then
+                    end
+                    if ptVal == 6 or ptVal == 7 or ptVal == 11 or ptVal == 15 or ptVal == 16 or ptVal == 29 or ptVal == 32 then
+                        if changed or (ptVal == 6 and bidVal == 400000 and isMainTile) then
                             local seq = (_G._MasterLivePointSeq or 0) + 1
                             _G._MasterLivePointSeq = seq
                             local ring = _G._MasterLivePointRing
@@ -2639,16 +3382,26 @@ function _G.ApplyLastZWorldMaster()
                         end
                     end
                     if self.allViewPoints and not self.allViewPoints[pKey] then
-                        self.allViewPoints[pKey] = { pointIndex = pKey, pointInfo = pInfo }
+                        self.allViewPoints[pKey] = {
+                            pointIndex = pKey,
+                            mainIndex = mainIdx,
+                            pointInfo = pInfo,
+                            _liveSeenAt = nowSec,
+                            _liveSessionId = sessId,
+                        }
                     elseif self.allViewPoints and type(self.allViewPoints[pKey]) == "table" then
                         self.allViewPoints[pKey]._monsterCat = nil
                         self.allViewPoints[pKey]._parsedExtra = nil
+                        self.allViewPoints[pKey]._liveSeenAt = nowSec
+                        self.allViewPoints[pKey]._liveSessionId = sessId
                     end
                 end
                 local ret = origAddPointInfo(self, arg1, arg2, ...)
                 if pKey and self.allViewPoints and self.allViewPoints[pKey] then
                     self.allViewPoints[pKey]._monsterCat = nil
                     self.allViewPoints[pKey]._parsedExtra = nil
+                    self.allViewPoints[pKey]._liveSeenAt = nowSec
+                    self.allViewPoints[pKey]._liveSessionId = sessId
                     IndexViewPoint(self, pKey, self.allViewPoints[pKey], true)
                 end
                 return ret
@@ -2704,36 +3457,50 @@ function _G.ApplyLastZWorldMaster()
     if origRemovePointInfo then
         mgr.RemovePointInfo = function(self, pointIndex, forceRemove, isOutOfView)
             if forceRemove == true and isOutOfView ~= true then
-                local prevEntry = self.allViewPoints and self.allViewPoints[pointIndex]
-                local prevObj = self.allObj and pointIndex ~= nil and self.allObj[pointIndex] or nil
+                local sid = ResolveCacheServerId(nil, self)
+                local numKey = tonumber(pointIndex)
+                local key = numKey or pointIndex
+                local prevEntry = self.allViewPoints and (self.allViewPoints[key] or self.allViewPoints[pointIndex])
+                local ptCache, desertCache = GetServerCacheTables(sid, self)
+                local prevPi = (type(prevEntry) == "table" and prevEntry.pointInfo) or (ptCache and (ptCache[key] or ptCache[pointIndex])) or nil
+                local prevObj = self.allObj and pointIndex ~= nil and (self.allObj[key] or self.allObj[pointIndex]) or nil
                 if prevObj and prevObj._ClearProxyVisual then
                     pcall(prevObj._ClearProxyVisual, prevObj)
                 end
-                if pointIndex ~= nil and _G._MasterNear3DMonsters then
-                    _G._MasterNear3DMonsters[pointIndex] = nil
+                if key ~= nil and _G._MasterNear3DMonsters then
+                    _G._MasterNear3DMonsters[key] = nil
                 end
-                if pointIndex ~= nil and _G._MasterProxyMonsterLabels then
-                    _G._MasterProxyMonsterLabels[pointIndex] = nil
+                if key ~= nil and _G._MasterProxyMonsterLabels then
+                    _G._MasterProxyMonsterLabels[key] = nil
                 end
-                if pointIndex ~= nil and _G._MasterProxyMonsters then
-                    _G._MasterProxyMonsters[pointIndex] = nil
+                if key ~= nil and _G._MasterProxyMonsters then
+                    _G._MasterProxyMonsters[key] = nil
                 end
                 local cntBefore = _G._MasterObjCount or 0
                 local ret = origRemovePointInfo(self, pointIndex, true, false)
-                if prevObj ~= nil and (self.allObj == nil or self.allObj[pointIndex] == nil) and (_G._MasterObjCount or 0) == cntBefore then
+                if prevObj ~= nil and (self.allObj == nil or self.allObj[key] == nil) and (_G._MasterObjCount or 0) == cntBefore then
                     _G._MasterObjCount = math.max(0, cntBefore - 1)
                 end
-                UnindexViewPoint(pointIndex, prevEntry)
-                local sid = ResolveCacheServerId(nil, self)
-                local ptCache, desertCache = GetServerCacheTables(sid, self)
+                UnindexViewPoint(key, prevEntry)
                 if pointIndex ~= nil then
                     if ptCache then ptCache[pointIndex] = nil end
                     if desertCache then desertCache[pointIndex] = nil end
-                    local numKey = tonumber(pointIndex)
                     if numKey ~= nil then
                         if ptCache then ptCache[numKey] = nil end
                         if desertCache then desertCache[numKey] = nil end
+                        _unindexCachePoint(sid, numKey)
                     end
+                    local pt, bid, uid = _extractPointMeta(prevPi)
+                    local hqByUid, hqByMain = _getHqMaps(sid)
+                    if pt == 6 and bid == 400000 and uid ~= "" and hqByUid[uid] == key then
+                        hqByUid[uid] = nil
+                    end
+                    if hqByMain[key] ~= nil then
+                        local tUid = hqByMain[key]
+                        if hqByUid[tUid] == key then hqByUid[tUid] = nil end
+                        hqByMain[key] = nil
+                    end
+                    _recordLiveRemoval(sid, key, prevPi, "server_remove")
                 end
                 MarkWorldCacheDirty(sid, 1)
                 return ret
@@ -2881,6 +3648,28 @@ function _G.ApplyLastZWorldMaster()
                 if ok and smObj and smObj.AddOccupyPoints2Queued then
                     return pcall(smObj.AddOccupyPoints2Queued, smObj, tilePos, radius, points, iscity)
                 end
+            end
+        end
+    end
+
+    -- Safe guard DataCenter.BuildManager.RemoveOneWorldBuildInView (and AddOneWorldBuildInView) against nil id during World -> City DestroyAll
+    local bmSafe = DataCenter and DataCenter.BuildManager
+    if bmSafe and not bmSafe._masterSafeRemoveOutViewV84 then
+        bmSafe._masterSafeRemoveOutViewV84 = true
+        if type(bmSafe.RemoveOneWorldBuildInView) == "function" then
+            local origRemOut = bmSafe._origRemoveOneWorldBuildInViewV84 or bmSafe.RemoveOneWorldBuildInView
+            bmSafe._origRemoveOneWorldBuildInViewV84 = origRemOut
+            bmSafe.RemoveOneWorldBuildInView = function(selfBm, id, ...)
+                if id == nil or not selfBm or type(selfBm.inViewWorldBuild) ~= "table" then return end
+                return origRemOut(selfBm, id, ...)
+            end
+        end
+        if type(bmSafe.AddOneWorldBuildInView) == "function" then
+            local origAddIn = bmSafe._origAddOneWorldBuildInViewV84 or bmSafe.AddOneWorldBuildInView
+            bmSafe._origAddOneWorldBuildInViewV84 = origAddIn
+            bmSafe.AddOneWorldBuildInView = function(selfBm, id, ...)
+                if id == nil or not selfBm or type(selfBm.inViewWorldBuild) ~= "table" then return end
+                return origAddIn(selfBm, id, ...)
             end
         end
     end
@@ -3087,6 +3876,19 @@ function _G.ApplyLastZWorldMaster()
         pcall(_refreshSlice)
     end
 
+    -- One-time v8.4 ghost sanitizer on live hot-upgrade + immediate camera sector refresh
+    local activeSid = ResolveCacheServerId(nil, mgr)
+    if activeSid > 0 then
+        _G._MasterActiveWorldSid = activeSid
+        if not _G._MasterV84SanitizedByServer[activeSid] then
+            _G._MasterV84SanitizedByServer[activeSid] = true
+            pcall(_G.PurgeStaleWorldGhosts, activeSid)
+        end
+    end
+    if _G.RefreshCameraSectorNow then
+        pcall(_G.RefreshCameraSectorNow, mgr, true)
+    end
+
     -- Ensure background preloader is continuously sweeping and parsing world data
     if _G.StartBackgroundWorldPreloader then
         pcall(_G.StartBackgroundWorldPreloader, false)
@@ -3106,6 +3908,95 @@ function _G.ApplyLastZWorldMaster()
         totalPts,
         totalObjs
     )
+end
+
+
+function _G.RefreshCameraSectorNow(mgr, force)
+    mgr = mgr or (DataCenter and DataCenter.WorldPointManager)
+    if not mgr or mgr.isInit ~= true then return false end
+    local sid = GetActiveWorldServerId(mgr)
+    if not sid or sid <= 0 then return false end
+    local ws = SceneManager and SceneManager.World
+    local camX, camY = GetActualCameraTilePos(mgr, ws)
+    if not camX or not camY then return false end
+    local nowClk = os.clock()
+    local lastClk = _G._MasterLastLiveCamReqClk or -999
+    local lastX = _G._MasterLastLiveCamReqX or -9999
+    local lastY = _G._MasterLastLiveCamReqY or -9999
+    if (not force) and (nowClk - lastClk) < 0.40 and math.abs(camX - lastX) < 18 and math.abs(camY - lastY) < 18 then
+        return false
+    end
+    local tw = TileCountX or 1000
+    local th = TileCountY or 1000
+    local cx = math.max(0, math.min(tw - 1, math.floor(camX)))
+    local cy = math.max(0, math.min(th - 1, math.floor(camY)))
+    local svLod = (mgr.GetServerLod and mgr:GetServerLod(mgr.lodLv or 1)) or 0
+    _G._MasterLastLiveCamReqClk = nowClk
+    _G._MasterLastLiveCamReqX = cx
+    _G._MasterLastLiveCamReqY = cy
+    if type(mgr.DoSendViewRequest) == "function" then
+        mgr.waitingForReply = false
+        pcall(mgr.DoSendViewRequest, mgr, cx, cy, svLod, sid)
+        return true
+    end
+    if SFSNetwork and SFSNetwork.SendMessage and MsgDefines and MsgDefines.GetViewLevelWorldInfo then
+        SFSNetwork.SendMessage(MsgDefines.GetViewLevelWorldInfo, cx, cy, 0, svLod, sid, 0, nil, 0)
+        return true
+    end
+    return false
+end
+
+function _G.ResetAndResyncLiveWorldMap(serverId)
+    local mgr = DataCenter and DataCenter.WorldPointManager
+    local sid = ResolveCacheServerId(serverId, mgr)
+    local ptCache, desertCache = GetServerCacheTables(sid, mgr)
+    if mgr and type(mgr.allObj) == "table" then
+        local keys = {}
+        for k in pairs(mgr.allObj) do keys[#keys + 1] = k end
+        for i = 1, #keys do
+            local k = keys[i]
+            if type(mgr.DestroyObject) == "function" then
+                pcall(mgr.DestroyObject, mgr, k)
+            end
+            mgr.allObj[k] = nil
+        end
+    end
+    if mgr and type(mgr.allViewPoints) == "table" then
+        for k in pairs(mgr.allViewPoints) do
+            mgr.allViewPoints[k] = nil
+        end
+    end
+    if type(ptCache) == "table" then
+        for k in pairs(ptCache) do ptCache[k] = nil end
+    end
+    if type(desertCache) == "table" then
+        for k in pairs(desertCache) do desertCache[k] = nil end
+    end
+    _G._MasterHqByOwnerUid[sid] = {}
+    _G._MasterHqByMainIdx[sid] = {}
+    _G._MasterCacheGridByServer[sid] = {}
+    _G._MasterSpatialGrid = {}
+    _G._MasterDirtyBuckets = {}
+    _G._MasterViewPointCount = 0
+    _G._MasterObjCount = 0
+    _G._MasterLiveSessionId = tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))
+    _G._MasterWorldCacheEpoch = (os.time() * 1000) + math.random(100, 999)
+    _G._MasterPendingAoiBoxes = {}
+    _G._WorldCacheDirtyCount[sid] = 0
+    _G._WorldCacheLastSaveTs[sid] = 0
+    _G._MasterStreamReset = true
+    _G._ForceStreamRescan = true
+    if mgr then
+        mgr.aoiPointIdSet = {}
+        mgr.aoiDesertIdSet = {}
+        if mgr.isInit == true then
+            pcall(_G.RefreshCameraSectorNow, mgr, true)
+        end
+    end
+    if _G.StartBackgroundWorldPreloader then
+        pcall(_G.StartBackgroundWorldPreloader, true)
+    end
+    return _G._MasterWorldCacheEpoch
 end
 
 
@@ -3255,7 +4146,11 @@ function _G.StartBackgroundWorldPreloader(forceRestart)
 
         local liveSid = GetActiveWorldServerId(mgr)
         if liveSid > 0 and liveSid ~= serverId then
-            -- User switched to another state (e.g. VS Duel cross-state visit); restart sweep on the live server!
+            -- User switched to another state (e.g. VS Duel cross-state visit); reset live state and restart sweep!
+            _G._MasterActiveWorldSid = liveSid
+            _G._MasterWorldCacheEpoch = (os.time() * 1000) + math.random(100, 999)
+            _G._MasterHqByOwnerUid[liveSid] = {}
+            _G._MasterHqByMainIdx[liveSid] = {}
             mgr._bgSweepActive = false
             _G.StartBackgroundWorldPreloader(true)
             return
@@ -3314,9 +4209,10 @@ function _G.StartBackgroundWorldPreloader(forceRestart)
                 deferTries = deferTries + 1
                 local curMgr = DataCenter and DataCenter.WorldPointManager
                 local inWorld = (curMgr and curMgr.isInit == true)
-                local camQuiet = (os.clock() - (_G._LastCameraMoveClock or 0)) >= 2.5
+                local camQuiet = (os.clock() - (_G._LastCameraMoveClock or 0)) >= 1.5
                 local streamIdle = (_G._MasterStreamActive ~= true)
-                if (not inWorld) or (streamIdle and camQuiet) or deferTries >= 12 then
+                if (not inWorld) or (streamIdle and camQuiet) or deferTries >= 4 then
+                    pcall(_G.PurgeStaleWorldGhosts, serverId)
                     _G.SaveWorldCacheToDisk(serverId, true)
                     return
                 end
@@ -3583,8 +4479,13 @@ if TimerManager then
     end
 
     local function _hbHeliWork()
+        local nowSec = os.time()
+        if (nowSec - (_G._MasterLastHelpAllTs or 0)) < 30 then
+            return
+        end
         local ahm = DataCenter and DataCenter.AllianceHelpDataManager
         if ahm and ahm.GetHelpNum and ahm:GetHelpNum() > 0 then
+            _G._MasterLastHelpAllTs = nowSec
             ahm:OnHelpAll()
         end
     end
@@ -3942,6 +4843,9 @@ if TimerManager then
         local moved = (math.abs(camX - lastStreamCamX) >= 6 or math.abs(camY - lastStreamCamY) >= 6)
         if moved then
             _G._LastCameraMoveClock = streamStart
+            if _G.RefreshCameraSectorNow then
+                pcall(_G.RefreshCameraSectorNow, curMgr, false)
+            end
         end
         local resMoved = (curLod ~= lastResLodReconcile)
             or (math.abs(camX - (_G._MasterLastResLodCamX or -9999)) >= 6)

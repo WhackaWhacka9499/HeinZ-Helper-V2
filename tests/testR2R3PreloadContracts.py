@@ -781,7 +781,8 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
             saved = json.loads(s702_file.read_text(encoding="utf-8"))
             self.assertIn("500502", saved, "SaveWorldCacheToDisk(0, true) must write to world_map_cache_s702.json")
 
-            # Clear in-memory caches and verify RestoreWorldMapCache(0) & RestoreWorldMapCache(nil) load s702
+            # Clear in-memory caches: RestoreWorldMapCache(0) must NOT auto-load stale disk JSON,
+            # while explicit LoadWorldCacheFromDisk(0) resolves 0 -> 702 and populates s702 cleanly.
             lua.execute(
                 r"""
                 _G._PersistentWorldPointCacheByServer = {}
@@ -792,6 +793,16 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
             )
             self.assertIsNotNone(lua.eval("_G._PersistentWorldPointCacheByServer[702]"))
             self.assertIsNone(lua.eval("_G._PersistentWorldPointCacheByServer[0]"))
+            self.assertIsNone(
+                lua.eval("DataCenter.WorldPointManager.allViewPoints[500502]"),
+                "RestoreWorldMapCache must NOT auto-load stale disk cache into live WorldPointManager",
+            )
+            lua.execute(
+                r"""
+                _G.LoadWorldCacheFromDisk(0)
+                _G.RestoreWorldMapCache(0)
+                """
+            )
             self.assertIsNotNone(lua.eval("DataCenter.WorldPointManager.allViewPoints[500502]"))
 
     def test_lua_remove_point_info_purge_and_v80_to_v81_hot_upgrade(self) -> None:
@@ -2615,6 +2626,324 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
             self.assertTrue(lua.eval("_G._ok1000"), f"1000x1000 preloader errored: {lua.eval('_G._res1000')}")
             sec1000 = _lua_to_py(lua.eval("_G._sec1000"))
             self.assertEqual(len(sec1000), 192)
+
+    def test_lua_no_stale_disk_autoload_and_clean_cache_overwrites_bloat(self) -> None:
+        """lupa: Boot/RestoreWorldMapCache never auto-load disk ghosts; SaveWorldCacheToDisk overwrites bloated files and skips monsters."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            target_file = cache_dir / "world_map_cache_s702.json"
+            bloated_payload = {
+                str(500000 + i): {
+                    "pointType": 6,
+                    "mainIndex": 500000 + i,
+                    "serverId": 702,
+                    "buildInfo": {"buildId": 400000, "ownerUid": f"stale_{i}", "name": "StaleGhostHQ" * 6},
+                }
+                for i in range(1, 200)
+            }
+            target_file.write_text(json.dumps(bloated_payload), encoding="utf-8")
+            self.assertGreater(target_file.stat().st_size, 15000)
+
+            lua, _ = _boot_master_lua_in_lupa(self.master_lua, cache_dir=str(cache_dir), active_sid=702)
+            # Boot must NOT have auto-loaded stale disk cache
+            self.assertEqual(lua.eval("next(_G._PersistentWorldPointCacheByServer[702] or {})"), None)
+            lua.execute("_G.RestoreWorldMapCache(702)")
+            self.assertEqual(lua.eval("next(DataCenter.WorldPointManager.allViewPoints or {})"), None)
+
+            # Save a small clean live cache (plus a monster pt=4 that must be excluded from disk)
+            lua.execute(
+                r"""
+                _G._PersistentWorldPointCacheByServer[702] = {
+                    [500501] = { pointType = 6, mainIndex = 500501, serverId = 702, buildInfo = { buildId = 400000, ownerUid = "live_1", name = "LiveHQ" } },
+                    [500510] = { pointType = 4, mainIndex = 500510, serverId = 702, monsterInfo = { type = 1 } },
+                }
+                _G._WorldCacheDirtyCount[702] = 2
+                _G._WorldCacheLastSaveTs[702] = 0
+                _G.SaveWorldCacheToDisk(702, true)
+                """
+            )
+            saved = json.loads(target_file.read_text(encoding="utf-8"))
+            self.assertIn("500501", saved)
+            self.assertNotIn("500510", saved, "Ephemeral monsters (pointType == 4) must NOT be saved to disk cache")
+            self.assertNotIn("500001", saved, "Bloated stale disk cache must be cleanly overwritten by smaller live cache")
+
+    def test_lua_hq_move_2x2_clash_and_live_aoi_reconciliation(self) -> None:
+        """lupa: AddPointInfo purges moved/clashing HQs & footprint RSS; ReconcileAoiPoints purges inner-box vacated entities and preserves outside."""
+        with tempfile.TemporaryDirectory() as tmp:
+            lua, _ = _boot_master_lua_in_lupa(self.master_lua, cache_dir=tmp, active_sid=702)
+            lua.execute(
+                r"""
+                local mgr = DataCenter.WorldPointManager
+                mgr.isInit = true
+                mgr.lodLv = 3
+                mgr.reqPos = { x = 500, y = 500 }
+                mgr.allViewPoints = {}
+                mgr.allObj = {}
+                mgr.toBuildSet = {}
+                mgr.AddPointInfo = function(self, idx, info)
+                    self.allViewPoints[idx] = { pointIndex = idx, mainIndex = info.mainIndex or idx, pointType = info.pointType, pointInfo = info }
+                    self.allObj[idx] = { pointIndex = idx }
+                end
+                mgr.RemovePointInfo = function(self, idx, forceRemove, isOutOfView)
+                    if forceRemove == true and isOutOfView ~= true then
+                        self.allViewPoints[idx] = nil
+                        self.allObj[idx] = nil
+                    end
+                end
+                mgr.HandleViewPointsReply = function(self, msg) return true end
+                _G.ApplyLastZWorldMaster()
+
+                local function idxOf(x, y) return y * 1000 + x + 1 end
+                _G._tIdxHqA1 = idxOf(500, 500)
+                _G._tIdxHqA2 = idxOf(520, 520)
+                _G._tIdxHqClash = idxOf(521, 520)
+                _G._tIdxRssUnder = idxOf(521, 521)
+                _G._tIdxNpcDead = idxOf(505, 505)
+                _G._tIdxRssDead = idxOf(506, 505)
+                _G._tIdxHqVacated = idxOf(510, 505)
+                _G._tIdxOutside = idxOf(800, 800)
+
+                -- 1. Place HQ A at (500, 500) -> verify freshness tag
+                mgr:AddPointInfo(_G._tIdxHqA1, { pointType = 6, mainIndex = _G._tIdxHqA1, serverId = 702, buildInfo = { buildId = 400000, ownerUid = "uid_A", name = "PlayerA" } })
+                -- 2. Place HQ B at (521, 520) and RSS at (521, 521)
+                mgr:AddPointInfo(_G._tIdxHqClash, { pointType = 6, mainIndex = _G._tIdxHqClash, serverId = 702, buildInfo = { buildId = 400000, ownerUid = "uid_B", name = "PlayerB" } })
+                mgr:AddPointInfo(_G._tIdxRssUnder, { pointType = 7, mainIndex = _G._tIdxRssUnder, serverId = 702, resourceInfo = { resourceId = 408 } })
+                -- 3. Move HQ A to (520, 520): must purge old (500, 500), clashing HQ B at (521, 520), AND RSS at (521, 521)
+                mgr:AddPointInfo(_G._tIdxHqA2, { pointType = 6, mainIndex = _G._tIdxHqA2, serverId = 702, buildInfo = { buildId = 400000, ownerUid = "uid_A", name = "PlayerA" } })
+
+                _G._afterMoveOldA = mgr.allViewPoints[_G._tIdxHqA1]
+                _G._afterMoveNewA = mgr.allViewPoints[_G._tIdxHqA2]
+                _G._afterMoveClashB = mgr.allViewPoints[_G._tIdxHqClash]
+                _G._afterMoveRssUnder = mgr.allViewPoints[_G._tIdxRssUnder]
+                _G._seenAtA = _G._afterMoveNewA and _G._afterMoveNewA._liveSeenAt or 0
+                _G._sessIdMatch = (_G._afterMoveNewA and _G._afterMoveNewA._liveSessionId == _G._MasterLiveSessionId)
+
+                -- 4. Verify SkipWorldPointForContinuesAoiVersion NEVER skips live updates
+                _G._skipPt = mgr:SkipWorldPointForContinuesAoiVersion(_G._tIdxHqA2)
+                _G._skipDes = mgr:SkipDesertForContinuesAoiVersion(_G._tIdxHqA2)
+
+                -- 4b. Verify BuildManager.RemoveOneWorldBuildInView nil-id guard during World -> City DestroyAll
+                DataCenter.BuildManager = {
+                    inViewWorldBuild = { ["b1"] = true },
+                    RemoveOneWorldBuildInView = function(selfBm, id)
+                        selfBm.inViewWorldBuild[id] = nil
+                    end,
+                }
+                _G.ApplyLastZWorldMaster()
+                _G._nilRemOk = pcall(function()
+                    DataCenter.BuildManager:RemoveOneWorldBuildInView(nil)
+                    DataCenter.BuildManager:RemoveOneWorldBuildInView("b1")
+                end)
+                _G._b1Cleared = (DataCenter.BuildManager.inViewWorldBuild["b1"] == nil)
+
+                -- 4c. Verify StartUp re-asserts aoiReconcileEnabled=true after vanilla resets it, and OnClickWorld uses dot-call
+                mgr._masterCacheLifecycleHookedV85 = nil
+                mgr._origStartUpV8 = function(self) self.aoiReconcileEnabled = false; self.outOfViewOffX = 10 end
+                mgr.StartUp = mgr._origStartUpV8
+                _G.ApplyLastZWorldMaster()
+                mgr:StartUp()
+                _G._reconcileAfterStartUp = mgr.aoiReconcileEnabled
+                _G._offXAfterStartUp = mgr.outOfViewOffX
+
+                -- 4d. Verify 1-arg compiled-style UIUtil.OnClickWorld receives numeric index (NOT UIUtil table)
+                local _dotArgType = nil
+                UIUtil = {
+                    OnClickWorld = function(curIndex)
+                        _dotArgType = type(curIndex)
+                        return true
+                    end,
+                }
+                local wimMod = {
+                    curClickPos = { x = 10, y = 0, z = 10 },
+                    GetInstancedBuildingClickIndex = function() return nil end,
+                    ClickWorld = function() return nil end,
+                }
+                package.loaded["Scene.WorldScene.SubModule.WorldInputManager"] = wimMod
+                SceneUtils = { WorldToTileIndex = function() return 10011 end }
+                ForceChangeScene = { World = 1 }
+                mgr.allViewPoints[10011] = { pointIndex = 10011, mainIndex = 10011, pointType = 4 }
+                mgr.allObj[10011] = { pointIndex = 10011, _isProxyMode = true }
+                _G.ApplyLastZWorldMaster()
+                wimMod:ClickWorld()
+                _G._dotCallArgType = _dotArgType
+
+                -- 5. Add NPC, RSS, vacated HQ inside (500,500) AOI box + an HQ outside at (800,800)
+                mgr:AddPointInfo(_G._tIdxNpcDead, { pointType = 4, mainIndex = _G._tIdxNpcDead, serverId = 702, monsterInfo = { type = 2 } })
+                mgr:AddPointInfo(_G._tIdxRssDead, { pointType = 7, mainIndex = _G._tIdxRssDead, serverId = 702, resourceInfo = { resourceId = 408 } })
+                mgr:AddPointInfo(_G._tIdxHqVacated, { pointType = 6, mainIndex = _G._tIdxHqVacated, serverId = 702, buildInfo = { buildId = 400000, ownerUid = "uid_Vacated", name = "Vacated" } })
+                mgr:AddPointInfo(_G._tIdxOutside, { pointType = 6, mainIndex = _G._tIdxOutside, serverId = 702, buildInfo = { buildId = 400000, ownerUid = "uid_Out", name = "Outside" } })
+
+                -- 6. Server reply for (500, 500, svLod=1) returns ONLY HQ A2 as live
+                mgr:HandleViewPointsReply({ x = 500, y = 500, viewLvl = 1, serverId = 702, pointsIds = { _G._tIdxHqA2 } })
+                mgr:ReconcileAoiPoints({ [_G._tIdxHqA2] = true }, 1)
+
+                _G._afterRecHqA2 = mgr.allViewPoints[_G._tIdxHqA2]
+                _G._afterRecNpcDead = mgr.allViewPoints[_G._tIdxNpcDead]
+                _G._afterRecRssDead = mgr.allViewPoints[_G._tIdxRssDead]
+                _G._afterRecHqVacated = mgr.allViewPoints[_G._tIdxHqVacated]
+                _G._afterRecOutside = mgr.allViewPoints[_G._tIdxOutside]
+
+                -- Collect removed UIDs from _MasterLiveRemovedRing
+                local rUids = {}
+                for _, item in pairs(_G._MasterLiveRemovedRing or {}) do
+                    if type(item) == "table" and item.uid and item.uid ~= "" then
+                        rUids[item.uid] = true
+                    end
+                end
+                _G._removedB = (rUids["uid_B"] == true)
+                _G._removedVacated = (rUids["uid_Vacated"] == true)
+                _G._removedRssDead = (rUids["rss:702:" .. tostring(_G._tIdxRssDead)] == true)
+                """
+            )
+            self.assertIsNone(lua.eval("_G._afterMoveOldA"), "Moved HQ old tile must be purged")
+            self.assertIsNotNone(lua.eval("_G._afterMoveNewA"), "Moved HQ new tile must exist")
+            self.assertIsNone(lua.eval("_G._afterMoveClashB"), "2x2 overlapping stale HQ must be purged")
+            self.assertIsNone(lua.eval("_G._afterMoveRssUnder"), "Stale RSS under HQ 2x2 footprint must be purged")
+            self.assertGreater(lua.eval("_G._seenAtA"), 0, "AddPointInfo must stamp _liveSeenAt")
+            self.assertTrue(lua.eval("_G._sessIdMatch"), "AddPointInfo must stamp _liveSessionId")
+            self.assertFalse(lua.eval("_G._skipPt"), "SkipWorldPointForContinuesAoiVersion must return false")
+            self.assertFalse(lua.eval("_G._skipDes"), "SkipDesertForContinuesAoiVersion must return false")
+            self.assertTrue(lua.eval("_G._nilRemOk"), "BuildManager.RemoveOneWorldBuildInView(nil) must not throw")
+            self.assertTrue(lua.eval("_G._b1Cleared"), "BuildManager.RemoveOneWorldBuildInView(validId) must still remove entry")
+            self.assertTrue(lua.eval("_G._reconcileAfterStartUp"), "proto.StartUp must re-assert aoiReconcileEnabled=true")
+            self.assertEqual(lua.eval("_G._offXAfterStartUp"), 100000, "proto.StartUp must re-assert outOfViewOffX=100000")
+            self.assertEqual(lua.eval("_G._dotCallArgType"), "number", "invokeUIOnClickWorld must dot-call UIUtil.OnClickWorld(curIndex)")
+            self.assertIsNotNone(lua.eval("_G._afterRecHqA2"), "Live HQ inside AOI must remain")
+            self.assertIsNone(lua.eval("_G._afterRecNpcDead"), "Dead NPC absent from AOI must be purged")
+            self.assertIsNone(lua.eval("_G._afterRecRssDead"), "Depleted RSS absent from AOI must be purged")
+            self.assertIsNone(lua.eval("_G._afterRecHqVacated"), "Vacated HQ absent from AOI must be purged")
+            self.assertIsNotNone(lua.eval("_G._afterRecOutside"), "HQ outside queried AOI box must remain loaded")
+            self.assertTrue(lua.eval("_G._removedB"), "Clashing HQ uid_B must appear in _MasterLiveRemovedRing")
+            self.assertTrue(lua.eval("_G._removedVacated"), "Vacated HQ uid_Vacated must appear in _MasterLiveRemovedRing")
+            self.assertTrue(lua.eval("_G._removedRssDead"), "Depleted RSS uid must appear in _MasterLiveRemovedRing")
+
+    def test_hub_map_rip_2x2_overlap_and_live_removed_uids_eviction(self) -> None:
+        """Python: _get_world_map_index and _merge_live_map_points evict 2x2-clashing ghosts, removed_uids, and update rss_by_server."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("hub_mod_v2", str(PROJECT_ROOT / "launcher" / "heinzhubweb.py"))
+        hub_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hub_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            idx_old = 500 * 1000 + 500 + 1
+            idx_new = 500 * 1000 + 501 + 1
+            idx_far = 600 * 1000 + 600 + 1
+            raw = {
+                str(idx_old): {
+                    "pointType": 6, "serverId": 702, "mainIndex": idx_old, "aoiVersion": 10,
+                    "buildInfo": {"buildId": 400000, "ownerUid": "u_old_ghost", "name": "OldGhost", "alAbbr": "OLD", "level": 30, "lastHpTime": 100},
+                },
+                str(idx_new): {
+                    "pointType": 6, "serverId": 702, "mainIndex": idx_new, "aoiVersion": 50,
+                    "buildInfo": {"buildId": 400000, "ownerUid": "u_live", "name": "LiveBase", "alAbbr": "WARG", "level": 32, "lastHpTime": 200},
+                },
+                str(idx_far): {
+                    "pointType": 6, "serverId": 702, "mainIndex": idx_far, "aoiVersion": 50,
+                    "buildInfo": {"buildId": 400000, "ownerUid": "u_far", "name": "FarBase", "alAbbr": "LUVO", "level": 28, "lastHpTime": 200},
+                },
+            }
+            (cache_dir / "world_map_cache_s702.json").write_text(json.dumps(raw), encoding="utf-8")
+
+            with hub_mod._MAP_INDEX_LOCK:
+                hub_mod._WORLD_MAP_INDEX_CACHE.clear()
+            idx_obj = hub_mod._get_world_map_index(tmp, dedup_by_uid=True)
+            uids_after_parse = {h["uid"] for h in idx_obj["dedup_hqs"]}
+            self.assertIn("u_live", uids_after_parse)
+            self.assertIn("u_far", uids_after_parse)
+            self.assertNotIn("u_old_ghost", uids_after_parse, "Strictly older 2x2-overlapping ghost HQ must be evicted during parse")
+
+            # Now simulate live delta: new HQ lands at (601, 600) clashing u_far, new RSS arrives, and u_live is removed
+            removed_out: list[str] = []
+            rss_idx = 400 * 1000 + 400 + 1
+            hub_mod.HubBackend._merge_live_map_points(
+                tmp,
+                raw_pts=[
+                    {"pt": 6, "idx": 600 * 1000 + 601 + 1, "x": 601, "y": 600, "srv": 702, "uid": "u_invader", "name": "Invader", "tag": "KING", "lv": 35},
+                    {"pt": 7, "idx": rss_idx, "x": 400, "y": 400, "srv": 702, "rid": 408, "occ": False},
+                ],
+                now_ts=1795906000.0,
+                removed_items=[{"srv": 702, "x": 501, "y": 500, "pt": 6, "uid": "u_live", "reason": "aoi_reconcile"}],
+                out_removed_uids=removed_out,
+            )
+            uids_after_merge = {h["uid"] for h in idx_obj["dedup_hqs"]}
+            self.assertIn("u_invader", uids_after_merge)
+            self.assertNotIn("u_far", uids_after_merge, "2x2 overlapping HQ must be evicted on live merge")
+            self.assertNotIn("u_live", uids_after_merge, "Removed HQ from _MasterLiveRemovedRing must be evicted on live merge")
+            self.assertIn("u_far", removed_out)
+            self.assertIn("u_live", removed_out)
+            self.assertTrue(
+                any(r.get("uid") == f"rss:702:{rss_idx}" for r in idx_obj["rss_by_server"].get(702, [])),
+                "Live RSS must also be indexed into rss_by_server",
+            )
+            with hub_mod._MAP_INDEX_LOCK:
+                hub_mod._WORLD_MAP_INDEX_CACHE.clear()
+
+    def test_jump_to_target_vector2_cross_server_and_no_foreign_bleed(self) -> None:
+        """lupa: jump to target.py resolves Vector2.New/CS.UnityEngine.Vector2, passes 5th serverId arg, and never bleeds foreign points."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("jump_target_mod", str(PROJECT_ROOT / "tools" / "jump to target.py"))
+        jmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(jmod)
+
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(
+            r"""
+            _G._gotoCalls = {}
+            _G._viewReqs = {}
+            _G._changeToWorldArgs = {}
+            Vector3 = { New = function(x, y, z) return { x = x, y = y, z = z, _src = "Vector3.New" } end }
+            Vector2 = { New = function(x, y) return { x = x, y = y, _src = "Vector2.New" } end }
+            SceneManager = {
+                IsInWorld = function() return false end,
+                ChangeToWorld = function(a1) _G._changeToWorldArgs[#_G._changeToWorldArgs + 1] = type(a1) end,
+                World = { Camera = {}, Lookat = function() end, TileXYToWorld = function(x, y) return { x = x, y = y } end },
+            }
+            GoToUtil = {
+                GotoWorldPos = function(pos, zoom, t, cb, srvId)
+                    _G._gotoCalls[#_G._gotoCalls + 1] = { x = pos.x, y = pos.y, src = pos._src, zoom = zoom, srvId = srvId }
+                end,
+            }
+            DataCenter = {
+                WorldPointManager = {
+                    aoiServerId = 702,
+                    GetShowServerId = function(self) return self._showSid or 702 end,
+                    DoSendViewRequest = function(self, tx, ty, lod, sid)
+                        _G._viewReqs[#_G._viewReqs + 1] = { x = tx, y = ty, lod = lod, sid = sid }
+                    end,
+                },
+            }
+            """
+        )
+        # 1. Cross-server jump to #694 while showServerId stays 702: GotoWorldPos gets 5th arg 694, DoSendViewRequest MUST NOT inject 694 onto 702!
+        res_cross = lua.execute(jmod.build_jump_lua(142, 906, 694))
+        self.assertIn("JUMP_OK: 142, 906 (Server 694)", str(res_cross))
+        self.assertEqual(lua.eval("_G._changeToWorldArgs[1]"), "nil", "ChangeToWorld must use dot-call with nil arg1")
+        self.assertEqual(lua.eval("_G._gotoCalls[1].src"), "Vector3.New")
+        self.assertEqual(lua.eval("_G._gotoCalls[1].x"), 142)
+        self.assertEqual(lua.eval("_G._gotoCalls[1].y"), 906)
+        self.assertEqual(lua.eval("_G._gotoCalls[1].srvId"), 694)
+        self.assertEqual(lua.eval("#_G._viewReqs"), 0, "Must NOT send raw DoSendViewRequest(694) while showServerId is 702")
+
+        # 2. Same-server jump on #702 using CS.UnityEngine.Vector2 fallback (when Vector3/Vector2 globals are nil): DoSendViewRequest DOES fire with 702
+        lua.execute(
+            r"""
+            Vector3 = nil
+            Vector2 = nil
+            CS = { UnityEngine = { Vector2 = function(x, y) return { x = x, y = y, _src = "CS.Vector2" } end } }
+            _G._gotoCalls = {}
+            _G._viewReqs = {}
+            """
+        )
+        res_same = lua.execute(jmod.build_jump_lua(444, 500, 702))
+        self.assertIn("JUMP_OK: 444, 500 (Server 702)", str(res_same))
+        self.assertEqual(lua.eval("_G._gotoCalls[1].src"), "CS.Vector2")
+        self.assertEqual(lua.eval("_G._gotoCalls[1].srvId"), 702)
+        self.assertEqual(lua.eval("#_G._viewReqs"), 1)
+        self.assertEqual(lua.eval("_G._viewReqs[1].sid"), 702)
 
 
 

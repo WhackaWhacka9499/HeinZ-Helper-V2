@@ -1764,17 +1764,17 @@ class TestR1BotAndDiscoveryOptimisations(unittest.TestCase):
         self.assertTrue(res_live.get("ok"))
         self.assertEqual(sent_messages, [("ActivityEventInfoGet", "60002")])
 
-    def test_bot_actions_ensure_world_scene_colon_call_and_timeout(self) -> None:
-        """ensure_world_scene must invoke SceneManager:ChangeToWorld() with colon-call and fail cleanly on timeout."""
+    def test_bot_actions_ensure_world_scene_dot_call_and_timeout(self) -> None:
+        """ensure_world_scene must invoke SceneManager.ChangeToWorld() with dot-call (not passing SceneManager as action) and fail cleanly on timeout."""
         lua = LuaRuntime(unpack_returned_tuples=True)
         lua.execute(
             r"""
             _G._changeToWorldCalls = 0
             SceneManager = {
                 IsInWorld = function(self) return false end,
-                ChangeToWorld = function(self)
-                    if self ~= SceneManager then
-                        error("SceneManager.ChangeToWorld must be called with colon syntax (self == SceneManager)")
+                ChangeToWorld = function(action)
+                    if action == SceneManager or type(action) == "table" then
+                        error("SceneManager.ChangeToWorld must be called with dot syntax (no SceneManager table as action callback)")
                     end
                     _G._changeToWorldCalls = _G._changeToWorldCalls + 1
                 end,
@@ -1790,7 +1790,7 @@ class TestR1BotAndDiscoveryOptimisations(unittest.TestCase):
 
         cd = _LupaCD()
 
-        # 1. Timeout when still 0 world points -> ok=False, reason='world_scene_timeout', colon-call verified
+        # 1. Timeout when still 0 world points -> ok=False, reason='world_scene_timeout', dot-call verified
         snaps_timeout = [
             {"ok": True, "inWorld": False, "worldPointsCount": 0},
             {"ok": True, "inWorld": True, "worldPointsCount": 0},
@@ -1801,7 +1801,7 @@ class TestR1BotAndDiscoveryOptimisations(unittest.TestCase):
             mock.patch.object(self.bot_actions.time, "sleep"),
         ):
             res_to = self.bot_actions.ensure_world_scene(cd, 77702, wait_seconds=0.05)
-        self.assertEqual(lua.eval("_G._changeToWorldCalls"), 1, "SceneManager:ChangeToWorld() was not called with self")
+        self.assertEqual(lua.eval("_G._changeToWorldCalls"), 1, "SceneManager.ChangeToWorld() was not called cleanly with dot syntax")
         self.assertFalse(res_to.get("ok"), "ensure_world_scene must return ok=False when world points remain 0 at timeout")
         self.assertEqual(res_to.get("reason"), "world_scene_timeout")
 

@@ -629,6 +629,56 @@ local function _safe_call(fn, default)
   return default
 end
 
+local function _is_fresh_world_point(ptObj, info, expectedServerId, maxAgeSec)
+  local expSrv = tonumber(expectedServerId or 0) or 0
+  local objSid = tonumber((type(info) == 'table' and (info.serverId or info.srcServerId)) or (type(ptObj) == 'table' and (ptObj.serverId or ptObj.srcServerId)) or 0) or 0
+  if expSrv > 0 and objSid > 0 and objSid ~= expSrv then
+    return false
+  end
+  local curSess = _G._MasterLiveSessionId
+  local seenAt = 0
+  if type(ptObj) == 'table' then
+    local s1 = tonumber(ptObj._liveSeenAt or 0) or 0
+    if s1 > seenAt then seenAt = s1 end
+  end
+  if type(info) == 'table' then
+    local s2 = tonumber(info._liveSeenAt or 0) or 0
+    if s2 > seenAt then seenAt = s2 end
+  end
+  local ptSess = (type(ptObj) == 'table' and ptObj._liveSessionId) or (type(info) == 'table' and info._liveSessionId) or nil
+  if curSess ~= nil and curSess ~= '' and curSess ~= 0 then
+    if ptSess ~= nil and ptSess ~= '' and ptSess ~= 0 and tostring(ptSess) ~= tostring(curSess) then
+      return false
+    end
+    if seenAt <= 0 then
+      return false
+    end
+  end
+  if seenAt > 0 then
+    local ageLimit = tonumber(maxAgeSec or 120) or 120
+    if (os.time() - seenAt) > ageLimit then
+      return false
+    end
+  end
+  return true
+end
+
+local function _has_fresh_world_points(avp, expectedServerId, maxAgeSec)
+  if type(avp) == 'table' then
+    local lim = tonumber(maxAgeSec or 300) or 300
+    for _, ptObj in pairs(avp) do
+      if _is_fresh_world_point(ptObj, nil, expectedServerId, lim) then
+        return true
+      end
+    end
+    return false
+  elseif avp ~= nil then
+    local okC, cnt = pcall(function() return avp.Count end)
+    return (okC and (tonumber(cnt) or 0) > 0) and true or false
+  end
+  return false
+end
+
 local function _get_player_snapshot()
   local p = LuaEntry and LuaEntry.Player
   local dc = DataCenter
@@ -2232,7 +2282,7 @@ def _with_task_telemetry(task_name: str) -> Callable[[Callable[..., dict[str, An
     return _decorator
 
 
-_HZ_COMMON_VERSION = 8
+_HZ_COMMON_VERSION = 9
 
 _LUA_COMMON_BOOTSTRAP = LUA_COMMON_HELPERS + f"""
 pcall(function() if CS and CS.UnityEngine and CS.UnityEngine.Application then CS.UnityEngine.Application.runInBackground = true end end)
@@ -2246,6 +2296,8 @@ _G.__hzBridge = {{
   to_xy = _to_xy,
   dist = _dist,
   safe_call = _safe_call,
+  is_fresh_world_point = _is_fresh_world_point,
+  has_fresh_world_points = _has_fresh_world_points,
   get_player_snapshot = _get_player_snapshot,
   get_march_util = _get_march_util,
   loc = _loc,
@@ -2280,6 +2332,8 @@ local _jarr = _hzB.jarr
 local _to_xy = _hzB.to_xy
 local _dist = _hzB.dist
 local _safe_call = _hzB.safe_call
+local _is_fresh_world_point = _hzB.is_fresh_world_point
+local _has_fresh_world_points = _hzB.has_fresh_world_points
 local _get_player_snapshot = _hzB.get_player_snapshot
 local _get_march_util = _hzB.get_march_util
 local _loc = _hzB.loc
@@ -2431,8 +2485,10 @@ def snapshot_client(cd: Any, pid: int, include_world_count: bool = False) -> dic
 local wpm = DataCenter and DataCenter.WorldPointManager
 local avp = wpm and wpm.allViewPoints
 if type(avp) == 'table' then
-  for _ in pairs(avp) do
-    snap.worldPointsCount = snap.worldPointsCount + 1
+  for _, ptObj in pairs(avp) do
+    if _is_fresh_world_point(ptObj, nil, snap.serverId, 300) then
+      snap.worldPointsCount = snap.worldPointsCount + 1
+    end
   end
   snap.hasWorldPoints = (snap.worldPointsCount > 0)
 elseif avp ~= nil then
@@ -2445,13 +2501,7 @@ end
         wp_block = """
 local wpm = DataCenter and DataCenter.WorldPointManager
 local avp = wpm and wpm.allViewPoints
-local hasWp = false
-if type(avp) == 'table' then
-  hasWp = (next(avp) ~= nil)
-elseif avp ~= nil then
-  local okC, cnt = pcall(function() return avp.Count end)
-  hasWp = (okC and (tonumber(cnt) or 0) > 0)
-end
+local hasWp = _has_fresh_world_points(avp, snap.serverId, 300)
 snap.hasWorldPoints = hasWp
 snap.worldPointsCount = hasWp and 1 or 0
 """
@@ -2506,7 +2556,7 @@ def ensure_world_scene(cd: Any, pid: int, wait_seconds: float = 3.2) -> dict[str
     lua = r"""
 if SceneManager and SceneManager.IsInWorld and not SceneManager:IsInWorld() then
   if SceneManager.ChangeToWorld then
-    SceneManager:ChangeToWorld()
+    SceneManager.ChangeToWorld()
     return _enc({ok = true, triggered = true})
   end
   return _enc({ok = false, triggered = false, error = 'SceneManager.ChangeToWorld unavailable'})
@@ -2567,13 +2617,7 @@ local occ = _get_squad_occupancy(snap)
 local usable = _pick_free_formations({resv}, {exclude_lua}, false, true)
 local wpm = DataCenter and DataCenter.WorldPointManager
 local avp = wpm and wpm.allViewPoints
-local hasWp = false
-if type(avp) == 'table' then
-  hasWp = (next(avp) ~= nil)
-elseif avp ~= nil then
-  local okC, cnt = pcall(function() return avp.Count end)
-  hasWp = (okC and (tonumber(cnt) or 0) > 0)
-end
+local hasWp = _has_fresh_world_points(avp, snap.serverId, 300)
 return _enc({{
   ok = true,
   inWorld = snap.inWorld and true or false,
@@ -3642,7 +3686,7 @@ if wpm and wpm.allViewPoints then
       local pnum = tonumber(ptIdx) or tonumber(pt and pt.pointId) or 0
       if pnum > 0 and not seenPt[pnum] then
         local info = (pt and pt.treasureInfo) and pt or (wpm.GetPointInfo and wpm:GetPointInfo(pnum) or nil)
-        if info and info.treasureInfo then
+        if info and info.treasureInfo and _is_fresh_world_point(pt, info, snap.serverId, 180) then
           _inspect_treasure(info.uuid, pnum, 'viewport')
         end
       end
@@ -6330,6 +6374,8 @@ def run_boomer_runs(
         min_stamina = max(0, int(task_cfg.get("min_stamina", (cfg or {}).get("min_stamina", 60))))
     search_lv_override = ctx.get("search_level")
     search_lv_val = max(min_lv, min(max_lv, int(search_lv_override))) if search_lv_override is not None else 0
+    max_dist_raw = ctx.get("max_distance_override") if ctx.get("max_distance_override") is not None else task_cfg.get("max_distance", 350)
+    max_dist = max(20, int(max_dist_raw or 350))
 
     early = _precheck_world_step_readiness(
         cd,
@@ -6361,6 +6407,7 @@ local minStam = {min_stamina}
 local staminaCost = {stamina_cost}
 local strictReserve = {str(has_min_stam_override).lower()}
 local reqSearchLv = {search_lv_val}
+local maxDist = {max_dist}
 local claimedPts = {claimed_lua}
 local blacklistedPts = {blacklisted_lua}
 
@@ -6525,7 +6572,8 @@ if autoRally and not ranOutOfTroops and formIdx <= #forms and remStamBudget > 0 
       local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
       if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
         local info = _safe_call(function() return wpm:GetPointInfo(pnum) end, nil) or ptObj
-        local pb = info and info._parsedExtra or nil
+        if _is_fresh_world_point(ptObj, info, snap.serverId, 90) then
+        local pb = (ptObj and ptObj._parsedExtra) or (info and info._parsedExtra) or nil
         if not pb and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
           local ok_pb, parsed = pcall(function() return PBController.ParsePbFromBytes('protobuf.WorldPointMonster', info.extraInfo) end)
           if ok_pb and parsed then pb = parsed end
@@ -6551,18 +6599,21 @@ if autoRally and not ranOutOfTroops and formIdx <= #forms and remStamBudget > 0 
                  and not _is_point_blacklisted(blacklistedPts, targetPt, claimKey, nil)
                  and not _is_my_march_target(targetPt, occ.my_march_targets) then
                 seenPt[targetPt] = true
-                local d = snap.mainPos > 0 and _dist(snap.mainPos, targetPt) or 9999
-                table.insert(cands, {{
-                  pointId = targetPt,
-                  claimKey = claimKey,
-                  uuid = (info and info.uuid) or (pb and pb.uuid) or 0,
-                  monsterId = tonumber(pb.monsterId) or 0,
-                  level = lv,
-                  dist = math.floor(d * 10) / 10,
-                }})
+                local d = snap.mainPos > 0 and _dist(snap.mainPos, targetPt) or 0
+                if d <= maxDist then
+                  table.insert(cands, {{
+                    pointId = targetPt,
+                    claimKey = claimKey,
+                    uuid = (info and info.uuid) or (pb and pb.uuid) or 0,
+                    monsterId = tonumber(pb.monsterId) or 0,
+                    level = lv,
+                    dist = math.floor(d * 10) / 10,
+                  }})
+                end
               end
             end
           end
+        end
         end
       end
     end
@@ -6812,7 +6863,7 @@ for ptIdx, ptObj in pairs(wpm.allViewPoints) do
        and not _is_point_blacklisted(blacklistedPts, pnum, claimKey, nil)
        and not _is_my_march_target(pnum, occ.my_march_targets) then
       local info = _safe_call(function() return wpm:GetPointInfo(pnum) end, nil) or ptObj
-      local ri = info and info.resourceInfo or nil
+      local ri = (_is_fresh_world_point(ptObj, info, snap.serverId, 120) and info and info.resourceInfo) or nil
       if ri and (tonumber(ri.gatherUuid or 0) or 0) == 0 and tostring(ri.ownerUid or '') == '' then
         local rmeta = _get_gather_res_meta(ri.resourceId or 0)
         if rmeta then
@@ -7104,7 +7155,8 @@ if out.target_point == 0 and wpm and wpm.allViewPoints and wpm.GetPointInfo and 
     local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
     if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
       local info = _safe_call(function() return wpm:GetPointInfo(pnum) end, nil) or ptObj
-      local pb = info and info._parsedExtra or nil
+      if _is_fresh_world_point(ptObj, info, snap.serverId, 90) then
+      local pb = (ptObj and ptObj._parsedExtra) or (info and info._parsedExtra) or nil
       if not pb and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
         local okP, parsed = pcall(function() return PBController.ParsePbFromBytes('protobuf.WorldPointMonster', info.extraInfo) end)
         if okP and parsed then pb = parsed end
@@ -7127,6 +7179,7 @@ if out.target_point == 0 and wpm and wpm.allViewPoints and wpm.GetPointInfo and 
             end
           end
         end
+      end
       end
     end
   end
@@ -7530,6 +7583,7 @@ local function _consider_resource_point(pnum, ptObj, fromFindRes)
     return false
   end
   local info = (wpm and wpm.GetPointInfo) and _safe_call(function() return wpm:GetPointInfo(pnum) end, nil) or ptObj
+  if not _is_fresh_world_point(ptObj, info, snap.serverId, 120) then return false end
   local ri = info and info.resourceInfo or nil
   if not ri then return false end
   local gUuid = tonumber(ri.gatherUuid or 0) or 0
@@ -7585,7 +7639,7 @@ if findResPt > 0 and not seenPt[findResPt] then
        and findResPt ~= (tonumber(req.prevPt) or 0)
        and (prioOrder[req.resName] or prioIdOrder[req.resId]) then
       local infoCheck = (wpm and wpm.GetPointInfo) and _safe_call(function() return wpm:GetPointInfo(findResPt) end, nil) or nil
-      local hasRi = (type(infoCheck) == 'table' and infoCheck.resourceInfo ~= nil)
+      local hasRi = (type(infoCheck) == 'table' and infoCheck.resourceInfo ~= nil and _is_fresh_world_point(nil, infoCheck, snap.serverId, 90))
       if not hasRi then
         local claimKey = tostring(snap.serverId) .. ':' .. tostring(findResPt)
         if not claimedPts[claimKey]
@@ -7900,7 +7954,8 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
     local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
     if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
       local info = _safe_call(function() return wpm:GetPointInfo(pnum) end, nil) or ptObj
-      local pb = info and info._parsedExtra or nil
+      if _is_fresh_world_point(ptObj, info, snap.serverId, 90) then
+      local pb = (ptObj and ptObj._parsedExtra) or (info and info._parsedExtra) or nil
       if not pb and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
         local ok_pb, parsed = pcall(function() return PBController.ParsePbFromBytes('protobuf.WorldPointMonster', info.extraInfo) end)
         if ok_pb and parsed then pb = parsed end
@@ -7939,6 +7994,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
             end
           end
         end
+      end
       end
     end
   end
@@ -8263,7 +8319,8 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
     local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
     if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
       local info = _safe_call(function() return wpm:GetPointInfo(pnum) end, nil) or ptObj
-      local pb = info and info._parsedExtra or nil
+      if _is_fresh_world_point(ptObj, info, snap.serverId, 90) then
+      local pb = (ptObj and ptObj._parsedExtra) or (info and info._parsedExtra) or nil
       if not pb and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
         local ok_pb, parsed = pcall(function() return PBController.ParsePbFromBytes('protobuf.WorldPointMonster', info.extraInfo) end)
         if ok_pb and parsed then pb = parsed end
@@ -8316,6 +8373,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
             end
           end
         end
+      end
       end
     end
   end
@@ -8651,11 +8709,12 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo and lc and TableName and Table
     local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
     if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
       local info = _safe_call(function() return wpm:GetPointInfo(pnum) end, nil) or ptObj
+      if _is_fresh_world_point(ptObj, info, snap.serverId, 90) then
       local targetPt = tonumber(info and info.mainIndex or 0) or 0
       if targetPt <= 0 then targetPt = pnum end
       if not seenPt[targetPt] then
         seenPt[targetPt] = true
-        local pb = info and info._parsedExtra or nil
+        local pb = (ptObj and ptObj._parsedExtra) or (info and info._parsedExtra) or nil
         if not pb and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
           local okP, parsed = pcall(function() return PBController.ParsePbFromBytes('protobuf.WorldPointMonster', info.extraInfo) end)
           if okP and parsed then pb = parsed end
@@ -8678,6 +8737,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo and lc and TableName and Table
             end
           end
         end
+      end
       end
     end
   end
@@ -9417,6 +9477,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
     if ptype == tonumber(dispType) then
       local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
       local info = (pnum > 0 and wpm:GetPointInfo(pnum)) or (ptObj and ptObj.pointInfo) or ptObj
+      if _is_fresh_world_point(ptObj, info, 0, 180) then
       local dmInfo = info and (info.dispatchMission or info._parsedExtra) or nil
       if (not dmInfo or not dmInfo.uuid) and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
         local ok_pb, pb = pcall(function() return PBController.ParsePbFromBytes('protobuf.DispatchMission', info.extraInfo) end)
@@ -9455,6 +9516,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
             lowTierCnt = lowTierCnt + 1
           end
         end
+      end
       end
     end
   end
@@ -16776,7 +16838,8 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
     local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
     if ptType == (PointType and PointType.WorldMonster or 4) and pnum > 0 then
       local info = wpm:GetPointInfo(pnum)
-      local pb = info and info._parsedExtra or nil
+      if _is_fresh_world_point(ptObj, info, snap.serverId, 90) then
+      local pb = (ptObj and ptObj._parsedExtra) or (info and info._parsedExtra) or nil
       if not pb and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
         local ok_pb, parsed = pcall(function() return PBController.ParsePbFromBytes('protobuf.WorldPointMonster', info.extraInfo) end)
         if ok_pb and parsed then pb = parsed end
@@ -16808,6 +16871,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
             end
           end
         end
+      end
       end
     end
   end
@@ -16913,12 +16977,13 @@ end
 local wpm = dc and dc.WorldPointManager
 local crm = dc and dc.CollectResourceManager
 local cands = {{}}
-local function add_point(pnum, boost)
+local function add_point(pnum, boost, ptObj)
   pnum = tonumber(pnum) or 0
   if pnum <= 0 or not wpm or not wpm.GetPointInfo then return end
   local ck = tostring(snap.serverId) .. ':' .. tostring(pnum)
   if claimedPts[ck] then return end
   local info = wpm:GetPointInfo(pnum)
+  if not boost and not _is_fresh_world_point(ptObj, info, snap.serverId, 120) then return end
   local ri = info and info.resourceInfo or nil
   if ri and tonumber(ri.gatherUuid or 0) == 0 and tostring(ri.ownerUid or '') == '' then
     local rmeta = _get_gather_res_meta(ri.resourceId or 0)
@@ -16936,14 +17001,14 @@ local function add_point(pnum, boost)
 end
 if crm and crm.GetFindResPoint then
   local fp = _safe_call(function() return crm:GetFindResPoint() end, 0)
-  if tonumber(fp or 0) > 0 then add_point(fp, true) end
+  if tonumber(fp or 0) > 0 then add_point(fp, true, nil) end
 end
 if wpm and wpm.allViewPoints then
   for ptIdx, ptObj in pairs(wpm.allViewPoints) do
     local ptType = tonumber(ptObj and ptObj.pointType or -1)
     local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
     if ptType == (PointType and PointType.WorldResource or 7) and pnum > 0 then
-      add_point(pnum, false)
+      add_point(pnum, false, ptObj)
     end
   end
 end
@@ -17317,7 +17382,8 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
     local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
     if tonumber(ptObj and ptObj.pointType or -1) == (PointType and PointType.WorldMonster or 4) and pnum > 0 then
       local info = wpm:GetPointInfo(pnum)
-      local pb = info and info._parsedExtra
+      if _is_fresh_world_point(ptObj, info, snap.serverId, 90) then
+      local pb = (ptObj and ptObj._parsedExtra) or (info and info._parsedExtra)
       if not pb and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
         local okP, parsed = pcall(function() return PBController.ParsePbFromBytes('protobuf.WorldPointMonster', info.extraInfo) end)
         if okP and parsed then pb = parsed end
@@ -17330,6 +17396,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
             target = {{ pointId = tonumber(info and info.mainIndex or pnum) or pnum, uuid = (info and info.uuid) or 0, lv = lv }}
           end
         end
+      end
       end
     end
   end
@@ -17381,7 +17448,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
     local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
     if tonumber(ptObj and ptObj.pointType or -1) == (PointType and PointType.WorldCity or 6) and pnum > 0 then
       local info = wpm:GetPointInfo(pnum)
-      local bi = info and info.buildInfo
+      local bi = (_is_fresh_world_point(ptObj, info, snap.serverId, 120) and info and info.buildInfo) or nil
       if type(bi) == 'table' then
         local tUid = tostring(bi.uid or bi.ownerUid or '')
         local tAlly = tostring(bi.allianceId or bi.allianceUid or '')
@@ -21526,6 +21593,10 @@ return _enc(out)
         return res
 
     sc = res.get("season_core") if isinstance(res.get("season_core"), dict) else {}
+    if sc.get("season_show_name"):
+        sc["season_show_name"] = re.sub(r"\s*\(#\d+\)", "", str(sc.get("season_show_name") or "")).strip()
+    if sc.get("season_show_title"):
+        sc["season_show_title"] = re.sub(r"\s*\(#\d+\)", "", str(sc.get("season_show_title") or "")).strip()
     cats = res.get("categories") if isinstance(res.get("categories"), dict) else {}
     profile = resolve_season_profile(
         season_int=sc.get("season"),
@@ -21543,18 +21614,29 @@ return _enc(out)
         active_event_categories=cats,
     )
 
-    # Map unresolved seasonal resistance lab fallback (Building #460000) to the active theme's resistance building
+    # Strip trailing localization ID suffixes like " (#912439)" and map Building #460000 fallback
     res_bldg_fallback = str(profile.get("resistance_building") or "Seasonal Lab")
     if isinstance(res.get("buildings"), list):
         for b_item in res["buildings"]:
             if not isinstance(b_item, dict):
                 continue
             b_id = int(b_item.get("itemId") or b_item.get("type") or 0)
-            b_nm = str(b_item.get("name") or "").strip()
+            b_nm = re.sub(r"\s*\(#\d+\)", "", str(b_item.get("name") or "")).strip()
+            if b_nm:
+                b_item["name"] = b_nm
             if b_id == 460000 and (not b_nm or b_nm == "Building #460000"):
                 b_item["name"] = res_bldg_fallback
                 if int(res.get("virus_resistance") or 0) <= 0 and int(b_item.get("level") or 0) > 0:
                     res["virus_resistance"] = int(b_item["level"]) * 100
+    if isinstance(res.get("resources"), dict):
+        cleaned_res: dict[str, Any] = {}
+        for rk, rv in res["resources"].items():
+            clean_k = re.sub(r"\s*\(#\d+\)", "", str(rk or "")).strip() or str(rk or "")
+            if clean_k in cleaned_res and isinstance(cleaned_res[clean_k], (int, float)) and isinstance(rv, (int, float)):
+                cleaned_res[clean_k] = cleaned_res[clean_k] + rv
+            else:
+                cleaned_res[clean_k] = rv
+        res["resources"] = cleaned_res
 
     # Compute current day, week, and remaining days/seconds inside season
     srv_time = int(res.get("server_time") or time.time())

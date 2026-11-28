@@ -1214,6 +1214,110 @@ class TestEventsTabSidebarAndLiveMapUpgrades(unittest.TestCase):
                 self.assertEqual(kinds, {"base", "rss"})
                 self.assertIn("u_enemy_1", idx_entry["hqs_by_uid"])
 
+    def test_header_lucky_pill_and_removed_uids_and_loc_suffix_stripping_v2_and_v1(self) -> None:
+        """Verify persistent #hdr-lucky-pill in .hero-top, openLuckyNumberFromHeader, removed_uids, and (#digits) stripping."""
+        for root_dir in (PROJECT_ROOT, PROJECT_ROOT.parent / "V1-LastZ-PC-Master-Overhaul"):
+            html_file = root_dir / "launcher" / "web" / "index.html"
+            if not html_file.is_file():
+                continue
+            html = html_file.read_text(encoding="utf-8")
+            hdr_m = re.search(r'<header class="hero-header">\s*<div class="hero-top">(.*?)</div>\s*</header>', html, flags=re.S)
+            self.assertIsNotNone(hdr_m, f"Missing .hero-top header in {root_dir.name}")
+            hdr_inner = hdr_m.group(1)
+            idx_brand = hdr_inner.find('class="brand"')
+            idx_lucky = hdr_inner.find('id="hdr-lucky-pill"')
+            idx_meta = hdr_inner.find('class="topbar-meta"')
+            self.assertGreater(idx_brand, -1, f"Missing .brand in {root_dir.name}")
+            self.assertGreater(idx_lucky, idx_brand, f"#hdr-lucky-pill must appear after .brand in {root_dir.name}")
+            self.assertGreater(idx_meta, idx_lucky, f"#hdr-lucky-pill must appear before .topbar-meta in {root_dir.name}")
+            self.assertIn('onclick="openLuckyNumberFromHeader()"', hdr_inner)
+
+            fn_m = re.search(r'function openLuckyNumberFromHeader\s*\(\s*\)\s*\{(.*?)\n\}', html, flags=re.S)
+            self.assertIsNotNone(fn_m, f"Missing openLuckyNumberFromHeader in {root_dir.name}")
+            self.assertIn('switchView("events")', fn_m.group(1))
+            self.assertIn('setEventsSubTab("lucky")', fn_m.group(1))
+
+            self.assertIn("function _syncHeaderLuckyPill(ln)", html)
+            self.assertIn("res.removed_uids", html)
+            self.assertIn("res.world_cache_epoch", html)
+            self.assertIn("res.session_id", html)
+            self.assertIn("syncLiveMapNow", html)
+            self.assertIn("_seasonalLastLiveScanMs", html)
+            self.assertIn(r'.replace(/\s*\(#\d+\)/g, "")', html)
+
+        # Verify world-point freshness guard rejects stale/wrong-session/wrong-server points in Lua
+        fresh_lua = r"""
+        _G._MasterLiveSessionId = "sess_live_42"
+        local now = os.time()
+        DataCenter = {
+          WorldPointManager = {
+            allViewPoints = {
+              [101] = { pointType = 4, serverId = 702, _liveSessionId = "sess_old_01", _liveSeenAt = now - 5 },
+              [102] = { pointType = 4, serverId = 702, _liveSessionId = "sess_live_42", _liveSeenAt = now - 600 },
+              [103] = { pointType = 4, serverId = 694, _liveSessionId = "sess_live_42", _liveSeenAt = now - 5 },
+              [104] = { pointType = 4, serverId = 702 },
+            },
+          },
+        }
+        LuaEntry = {
+          Player = {
+            GetCurServerId = function() return 702 end,
+            GetSelfServerId = function() return 702 end,
+          },
+        }
+        """
+        cd_stale, _, _, _ = _build_lupa_mock_cd(fresh_lua)
+        snap_stale = ba.snapshot_client(cd_stale, 28952, include_world_count=True)
+        self.assertTrue(snap_stale["ok"])
+        self.assertFalse(snap_stale["hasWorldPoints"])
+        self.assertEqual(snap_stale["worldPointsCount"], 0)
+
+        # Verify mine melee module also wires _is_fresh_world_point into _scan_vp_point
+        mm_src = (PROJECT_ROOT / "tools" / "bot mine melee.py").read_text(encoding="utf-8")
+        self.assertIn("local function _is_fresh_world_point(", mm_src)
+        self.assertIn("_is_fresh_world_point(ptObj, info, snap.serverId, 120)", mm_src)
+
+        # Verify inspect_seasonal_state strips (#digits) localization suffixes from buildings and resources
+        lua_env = r"""
+        DataCenter = {
+          SeasonDataManager = {
+            GetSeason = function() return 2 end,
+            GetWorldSeason = function() return 3 end,
+            IsSeasonOpen = function() return true end,
+            GetSeasonShowName = function() return "Everfrost Era (#901122)" end,
+          },
+          BuildManager = {
+            MainLv = 30,
+            allBuilding = {
+              ["u-gh1"] = { uuid = "u-gh1", itemId = 460201, name = "Bio Greenhouse I (#912439)", level = 7, state = 0 },
+              ["u-mh"] = { uuid = "u-mh", itemId = 320000, name = "Mastery Hall (#900545)", level = 1, state = 0 },
+            },
+          },
+          ItemData = {
+            ItemInfos = {
+              ["243114"] = { itemId = 243114, count = 24 },
+            },
+          },
+          ItemTemplateManager = {
+            GetItemTemplate = function(_, iid)
+              if tonumber(iid) == 243114 then return { type = 120, name = "Zazz Snowman (#899043)" } end
+              return { type = 1, name = "Misc" }
+            end,
+          },
+        }
+        """
+        cd, _, _, _ = _build_lupa_mock_cd(lua_env)
+        insp = ba.inspect_seasonal_state(cd, 28952)
+        self.assertTrue(insp["ok"])
+        b_names = [b["name"] for b in insp["buildings"]]
+        self.assertIn("Bio Greenhouse I", b_names)
+        self.assertIn("Mastery Hall", b_names)
+        for bn in b_names:
+            self.assertNotRegex(bn, r"\(#\d+\)", f"Building name still has (#digits): {bn}")
+        self.assertEqual(insp["resources"].get("Zazz Snowman"), 24)
+        for rk in insp["resources"].keys():
+            self.assertNotRegex(rk, r"\(#\d+\)", f"Resource key still has (#digits): {rk}")
+
 
 if __name__ == "__main__":
     unittest.main()

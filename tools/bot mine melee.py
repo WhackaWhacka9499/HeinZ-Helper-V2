@@ -295,6 +295,40 @@ local function _safe_call(fn, default)
   return default
 end
 
+local function _is_fresh_world_point(ptObj, info, expectedServerId, maxAgeSec)
+  local expSrv = tonumber(expectedServerId or 0) or 0
+  local objSid = tonumber((type(info) == 'table' and (info.serverId or info.srcServerId)) or (type(ptObj) == 'table' and (ptObj.serverId or ptObj.srcServerId)) or 0) or 0
+  if expSrv > 0 and objSid > 0 and objSid ~= expSrv then
+    return false
+  end
+  local curSess = _G._MasterLiveSessionId
+  local seenAt = 0
+  if type(ptObj) == 'table' then
+    local s1 = tonumber(ptObj._liveSeenAt or 0) or 0
+    if s1 > seenAt then seenAt = s1 end
+  end
+  if type(info) == 'table' then
+    local s2 = tonumber(info._liveSeenAt or 0) or 0
+    if s2 > seenAt then seenAt = s2 end
+  end
+  local ptSess = (type(ptObj) == 'table' and ptObj._liveSessionId) or (type(info) == 'table' and info._liveSessionId) or nil
+  if curSess ~= nil and curSess ~= '' and curSess ~= 0 then
+    if ptSess ~= nil and ptSess ~= '' and ptSess ~= 0 and tostring(ptSess) ~= tostring(curSess) then
+      return false
+    end
+    if seenAt <= 0 then
+      return false
+    end
+  end
+  if seenAt > 0 then
+    local ageLimit = tonumber(maxAgeSec or 120) or 120
+    if (os.time() - seenAt) > ageLimit then
+      return false
+    end
+  end
+  return true
+end
+
 local function _first_pos(a, b, c, d, ...)
   local n = tonumber(a); if n and n > 0 then return n end
   n = tonumber(b); if n and n > 0 then return n end
@@ -1384,6 +1418,7 @@ if dispatchWorldResources and fCursor <= #usableForms and wpm and wpm.allViewPoi
     local claimKey = tostring(snap.serverId) .. ':' .. tostring(pnum)
     if claimedPts[claimKey] then return end
     local info = _safe_call(function() return wpm:GetPointInfo(pnum) end, nil)
+    if not _is_fresh_world_point(ptObj, info, snap.serverId, 120) then return end
     local ri = info and info.resourceInfo or nil
     if ri and tonumber(ri.gatherUuid or 0) == 0 and tostring(ri.ownerUid or '') == '' then
       local rName = nil
