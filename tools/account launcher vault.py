@@ -16,6 +16,7 @@ from ctypes import wintypes
 import importlib.util
 import inspect
 import json
+import logging
 import os
 import re
 import struct
@@ -103,7 +104,10 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x1
 _DAEMON_SCRIPT_MARKERS: tuple[str, ...] = (
     "lastz auto engine daemon.py",
     "live translator server.py",
+    "multi client bot.py",
 )
+
+_LOGGER = logging.getLogger("heinz.account_launcher_vault")
 
 _EMAIL_PATTERN = re.compile(
     r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
@@ -1027,7 +1031,8 @@ def sync_discovered_accounts(save: bool = True) -> list[dict[str, Any]]:
 
     try:
         discovered = cd.discover_clients(save_cache=False) or []
-    except Exception:
+    except Exception as exc:
+        _LOGGER.warning("sync_discovered_accounts failed during client discovery: %s", exc)
         return list(load_vault().get("accounts") or [])
 
     with _VAULT_IO_LOCK:
@@ -1805,16 +1810,16 @@ def _run_enhanced_auto_pin_worker(pid: int, pin: str, timeout_sec: float = 60.0)
         try:
             if not psutil.pid_exists(int(pid)):
                 return "PID_EXITED"
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Auto-PIN pid_exists check failed for PID %s: %s", pid, exc)
         try:
             if cd._xlua_loaded(int(pid), min_uptime_sec=2.0):
                 ok, res = cd.frida_eval_lua(int(pid), lua_code, timeout=3.0, retries=0)
                 res_str = str(res or "")
                 if ok and res_str in ("DONE", "SUBMITTED_UIPIN", "SUBMITTED_UIPINCODE", "SUBMITTED_NET"):
                     return res_str
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Auto-PIN eval attempt failed for PID %s: %s", pid, exc)
         time.sleep(0.5)
     return "TIMEOUT"
 
@@ -1924,8 +1929,8 @@ def launch_bound_account(
     if not dry_run and reg_reader is None:
         try:
             _prepare_runtime_prefs(prof, exe_path, eff_mode)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.warning("Failed to prepare runtime prefs for '%s' (%s): %s", prof, exe_path, exc)
 
     stopped_count = 0
     if eff_mode == "vanilla" and not dry_run:

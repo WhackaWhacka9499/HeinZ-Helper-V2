@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import importlib.util
 import inspect
 import json
@@ -1678,8 +1679,8 @@ def run_client_stage_machine(
             if not res.get("detail_lines") and hasattr(ba, "_build_detail_lines"):
                 try:
                     res["detail_lines"] = ba._build_detail_lines(tname, res)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("  %s [%s] _build_detail_lines failed for %s: %s", stage_tag, label, tname, exc)
             detail_lines = res.get("detail_lines")
             if isinstance(detail_lines, (list, tuple)):
                 for d_line in detail_lines:
@@ -1907,15 +1908,35 @@ def run_cycle(
 
     snapshots: list[dict[str, Any]] = []
     client_snaps: dict[int, dict[str, Any]] = {}
-    for proc in selected:
-        pid = int(proc["pid"])
-        snap = _wait_client_ready(cd, ba, pid, logger=logger)
-        snap["label"] = proc.get("label") or proc.get("unity_profile") or f"PID:{pid}"
-        snap["role"] = proc.get("role") or "farm"
-        snap["pid"] = pid
-        client_snaps[pid] = snap
-        if snap.get("ok"):
-            snapshots.append(snap)
+    if len(selected) > 1:
+        def _probe_ready(proc_item: dict[str, Any]) -> tuple[int, dict[str, Any], dict[str, Any]]:
+            p_id = int(proc_item["pid"])
+            try:
+                s_res = _wait_client_ready(cd, ba, p_id, logger=logger)
+            except Exception as exc:
+                s_res = {"ok": False, "error": str(exc)}
+            return p_id, proc_item, s_res
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(selected))) as pool:
+            futs = [pool.submit(_probe_ready, proc) for proc in selected]
+            for fut in futs:
+                pid, proc, snap = fut.result()
+                snap["label"] = proc.get("label") or proc.get("unity_profile") or f"PID:{pid}"
+                snap["role"] = proc.get("role") or "farm"
+                snap["pid"] = pid
+                client_snaps[pid] = snap
+                if snap.get("ok"):
+                    snapshots.append(snap)
+    else:
+        for proc in selected:
+            pid = int(proc["pid"])
+            snap = _wait_client_ready(cd, ba, pid, logger=logger)
+            snap["label"] = proc.get("label") or proc.get("unity_profile") or f"PID:{pid}"
+            snap["role"] = proc.get("role") or "farm"
+            snap["pid"] = pid
+            client_snaps[pid] = snap
+            if snap.get("ok"):
+                snapshots.append(snap)
 
     protected_uids = _update_protected_uids(cfg_root, discovered_clients, snapshots)
     shared_ctx: dict[str, Any] = {
@@ -2180,6 +2201,7 @@ def _query_task(task_name: str) -> dict[str, Any]:
         capture_output=True,
         text=True,
         stdin=subprocess.DEVNULL,
+        timeout=15,
         **_hidden_subproc_kwargs(),
     )
     raw_out = (res.stdout or res.stderr).strip()
@@ -2231,13 +2253,13 @@ def install_scheduled_task(keep_legacy: bool = False) -> dict[str, Any]:
         tr_cmd,
         "/f",
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, **_hidden_subproc_kwargs())
+    res = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15, **_hidden_subproc_kwargs())
     removed_legacy: list[str] = []
     if res.returncode == 0 and not keep_legacy:
         for legacy_name in legacy_names:
             q = _query_task(str(legacy_name))
             if q["exists"]:
-                dres = subprocess.run(["schtasks", "/delete", "/tn", str(legacy_name), "/f"], capture_output=True, text=True, stdin=subprocess.DEVNULL, **_hidden_subproc_kwargs())
+                dres = subprocess.run(["schtasks", "/delete", "/tn", str(legacy_name), "/f"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15, **_hidden_subproc_kwargs())
                 if dres.returncode == 0:
                     removed_legacy.append(str(legacy_name))
     _invalidate_task_status_cache()
@@ -2254,7 +2276,7 @@ def install_scheduled_task(keep_legacy: bool = False) -> dict[str, Any]:
 def uninstall_scheduled_task() -> dict[str, Any]:
     cfg_root = load_config()
     task_name, _ = _extract_schedule_key(cfg_root)
-    res = subprocess.run(["schtasks", "/delete", "/tn", task_name, "/f"], capture_output=True, text=True, stdin=subprocess.DEVNULL, **_hidden_subproc_kwargs())
+    res = subprocess.run(["schtasks", "/delete", "/tn", task_name, "/f"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15, **_hidden_subproc_kwargs())
     _invalidate_task_status_cache()
     return {"ok": res.returncode == 0, "task_name": task_name, "output": (res.stdout + "\n" + res.stderr).strip()}
 

@@ -248,6 +248,7 @@ def ensure_data_junction(game_dir: Path, exe_stem: str):
                 ["cmd", "/c", "fsutil", "reparsepoint", "query", str(custom_data)],
                 capture_output=True,
                 text=True,
+                timeout=15,
                 **hidden_kw,
             )
             if res.returncode == 0:
@@ -260,6 +261,7 @@ def ensure_data_junction(game_dir: Path, exe_stem: str):
             ["cmd", "/c", "mklink", "/j", str(custom_data), str(survival_data)],
             capture_output=True,
             text=True,
+            timeout=15,
             **hidden_kw,
         )
         if res.returncode != 0:
@@ -330,7 +332,7 @@ def sync_client(target_client: dict, main_client: dict = None, force: bool = Fal
         cmd.append("/XD")
         cmd.extend(exclude_dirs)
 
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", **_hidden_subproc_kwargs())
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=600, **_hidden_subproc_kwargs())
     if res.returncode >= 8:
         return False, f"robocopy failed (exit {res.returncode}): {res.stderr or res.stdout}"
 
@@ -1187,6 +1189,7 @@ def create_account_shortcut(label: str, game_exe: Path) -> tuple[bool, str]:
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
         capture_output=True,
         text=True,
+        timeout=20,
         **_hidden_subproc_kwargs(),
     )
     if res.returncode == 0 and lnk_path.exists():

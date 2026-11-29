@@ -10,7 +10,8 @@ root = r"data/cache"
 top10_info_path = os.path.join(root, "state_694_top10_alliances.json")
 output_rosters_path = os.path.join(root, "top10_alliance_rosters.json")
 
-alliances = json.load(open(top10_info_path, 'r', encoding='utf-8'))
+with open(top10_info_path, 'r', encoding='utf-8') as _f:
+    alliances = json.load(_f)
 aid_list = [a['uid'] for a in alliances]
 print(f"Loaded {len(alliances)} top alliances: {aid_list}")
 
@@ -187,7 +188,8 @@ print(f"\nTotal Rosters Captured: {len(captured_rosters)}/{len(alliances)}")
 # If VS33 was cached or needs fallback
 roster_vs33_path = os.path.join(root, "vs33_alliance_roster.json")
 if 'c7d0e0f2c4bf4357b8eb2fc42a3fc221' not in captured_rosters and os.path.exists(roster_vs33_path):
-    d_vs33 = json.load(open(roster_vs33_path, 'r', encoding='utf-8'))
+    with open(roster_vs33_path, 'r', encoding='utf-8') as _f:
+        d_vs33 = json.load(_f)
     captured_rosters['c7d0e0f2c4bf4357b8eb2fc42a3fc221'] = d_vs33.get('members', [])
     print(f"Loaded VS33 from local cache: {len(captured_rosters['c7d0e0f2c4bf4357b8eb2fc42a3fc221'])} members")
 

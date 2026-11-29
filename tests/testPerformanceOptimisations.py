@@ -63,6 +63,20 @@ def _load_mod(unique_name: str, rel_path: str):
     return mod
 
 
+def _load_isolated_daemon_mod(unique_name: str, log_dir: Path | None = None):
+    mod = _load_mod(unique_name, "daemon/lastz auto engine daemon.py")
+    env_data = os.environ.get("HEINZ_DATA_DIR", "").strip()
+    if log_dir is not None:
+        target_dir = Path(log_dir)
+    elif env_data:
+        target_dir = Path(env_data) / "logs"
+    else:
+        target_dir = Path(tempfile.gettempdir()) / "heinz_test_logs"
+    mod.LOG_FILE = str(target_dir / "lastz_auto_engine.log")
+    mod._LOG_DIR_READY = False
+    return mod
+
+
 def _extract_js_function(html: str, fn_header_regex: str) -> str:
     """Extract a balanced-brace JS function block starting at fn_header_regex."""
     m = re.search(fn_header_regex, html)
@@ -1351,28 +1365,28 @@ class TestR1BotAndDiscoveryOptimisations(unittest.TestCase):
         """Daemon _acquire_daemon_pid_lock must use atomic O_EXCL (returning None on contention) & _is_parent_alive defeats PID reuse."""
         daemon_path = PROJECT_ROOT / "daemon" / "lastz auto engine daemon.py"
         daemon_src = daemon_path.read_text(encoding="utf-8")
-        daemon_mod = _load_mod("test_perf_daemon_mod", "daemon/lastz auto engine daemon.py")
-
-        # Static contract: uses O_CREAT | O_EXCL and zero bare open() calls outside `with`
-        self.assertIn("os.O_EXCL", daemon_src)
-        tree = ast.parse(daemon_src)
-        with_open_ids: set[int] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.With):
-                for item in node.items:
-                    if isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Name) and item.context_expr.func.id == "open":
-                        with_open_ids.add(id(item.context_expr))
-        bare_opens = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "open"
-            and id(node) not in with_open_ids
-        ]
-        self.assertEqual(bare_opens, [], f"Bare open() calls without `with` found at lines: {bare_opens}")
-
         with tempfile.TemporaryDirectory() as tmp:
+            daemon_mod = _load_isolated_daemon_mod("test_perf_daemon_mod", log_dir=Path(tmp))
+
+            # Static contract: uses O_CREAT | O_EXCL and zero bare open() calls outside `with`
+            self.assertIn("os.O_EXCL", daemon_src)
+            tree = ast.parse(daemon_src)
+            with_open_ids: set[int] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.With):
+                    for item in node.items:
+                        if isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Name) and item.context_expr.func.id == "open":
+                            with_open_ids.add(id(item.context_expr))
+            bare_opens = [
+                node.lineno
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "open"
+                and id(node) not in with_open_ids
+            ]
+            self.assertEqual(bare_opens, [], f"Bare open() calls without `with` found at lines: {bare_opens}")
+
             lock_file = Path(tmp) / "lastz_auto_engine.pid"
 
             # 1. Clean atomic acquisition writes current PID
@@ -1432,7 +1446,7 @@ class TestR1BotAndDiscoveryOptimisations(unittest.TestCase):
     def test_daemon_nonblocking_next_retry_at_and_dead_pid_cleanup(self) -> None:
         """Daemon patch loop must have zero time.sleep(0.5), use per-PID next_retry_at backoff, and prune dead unpatched PIDs."""
         daemon_src = (PROJECT_ROOT / "daemon" / "lastz auto engine daemon.py").read_text(encoding="utf-8")
-        daemon_mod = _load_mod("test_perf_daemon_nonblock", "daemon/lastz auto engine daemon.py")
+        daemon_mod = _load_isolated_daemon_mod("test_perf_daemon_nonblock")
 
         self.assertNotIn("time.sleep(0.5)", daemon_src, "Blocking time.sleep(0.5) must be removed from daemon")
 
@@ -1526,11 +1540,76 @@ class TestR1BotAndDiscoveryOptimisations(unittest.TestCase):
         self.assertNotIn(999, translator_retry_after)
         self.assertIn(102, patched_pids)
 
+    def test_b07_daemon_check_patched_sessions_invalidates_on_reset_uid_logout_role(self) -> None:
+        """B-07: _check_patched_sessions invalidates patched_pids on masterPatched=False, uid_changed, logged_out, and role_changed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon_mod = _load_isolated_daemon_mod("test_b07_daemon_mod", log_dir=Path(tmp))
+
+            class _FakeCD:
+                def __init__(self, payloads: dict[int, dict[str, Any]]) -> None:
+                    self.payloads = payloads
+
+                def _xlua_loaded(self, pid: int) -> bool:
+                    return True
+
+                def frida_eval_lua(self, pid: int, lua_code: str, timeout: float = 3.0, retries: int = 0):
+                    return True, json.dumps(self.payloads[int(pid)])
+
+            # 1. Seed session_state for uid/login checks + test all 4 invalidation triggers
+            current_map = {
+                101: {"pid": 101, "role": "main", "exe_name": "Survival.exe", "label": "Main"},
+                102: {"pid": 102, "role": "main", "exe_name": "Alt1.exe", "label": "Alt1"},
+                103: {"pid": 103, "role": "main", "exe_name": "Alt2.exe", "label": "Alt2"},
+                104: {"pid": 104, "role": "main", "exe_name": "Alt3.exe", "label": "Alt3"},
+            }
+            patched_pids = {pid: dict(info) for pid, info in current_map.items()}
+            patch_next_retry_at = {101: 1.0, 102: 1.0, 103: 1.0, 104: 1.0}
+            preload_state = {101: {"done": True}, 102: {"done": True}, 103: {"done": True}, 104: {"done": True}}
+            translator_hook_sig = {101: ("a",), 102: ("a",), 103: ("a",), 104: ("a",)}
+            translator_retry_after = {101: 5.0, 102: 5.0, 103: 5.0, 104: 5.0}
+            patch_retry_counts = {101: 2, 102: 2, 103: 2, 104: 2}
+            session_state = {
+                101: {"uid": "u1", "logged_in": True, "scene_id": 2, "last_probe_at": 10.0},
+                102: {"uid": "u2_old", "logged_in": True, "scene_id": 2, "last_probe_at": 10.0},
+                103: {"uid": "u3", "logged_in": True, "scene_id": 2, "last_probe_at": 10.0},
+                104: {"uid": "u4", "logged_in": True, "scene_id": 2, "last_probe_at": 10.0},
+            }
+            # Role changed on 104; masterPatched=False on 101; uid_changed on 102; logged_out on 103
+            current_map[104]["role"] = "farm"
+            cd = _FakeCD({
+                101: {"masterPatched": False, "farmEco": False, "loggedIn": True, "uid": "u1", "sceneId": 2, "serverId": 702},
+                102: {"masterPatched": True, "farmEco": False, "loggedIn": True, "uid": "u2_new", "sceneId": 2, "serverId": 702},
+                103: {"masterPatched": True, "farmEco": False, "loggedIn": False, "uid": "", "sceneId": 0, "serverId": 0},
+                104: {"masterPatched": True, "farmEco": False, "loggedIn": True, "uid": "u4", "sceneId": 2, "serverId": 702},
+            })
+
+            invalidated = daemon_mod._check_patched_sessions(
+                cd,
+                current_map,
+                patched_pids,
+                patch_next_retry_at,
+                preload_state,
+                translator_hook_sig,
+                translator_retry_after,
+                patch_retry_counts=patch_retry_counts,
+                session_state=session_state,
+                now_mono=100.0,
+                probe_interval_sec=5.0,
+            )
+            self.assertEqual(set(invalidated), {101, 102, 103, 104})
+            for pid in (101, 102, 103, 104):
+                self.assertNotIn(pid, patched_pids)
+                self.assertNotIn(pid, preload_state)
+                self.assertNotIn(pid, translator_hook_sig)
+                self.assertNotIn(pid, translator_retry_after)
+                self.assertNotIn(pid, patch_next_retry_at)
+                self.assertNotIn(pid, patch_retry_counts)
+                self.assertNotIn(pid, session_state)
+
     def test_daemon_translator_config_mtime_size_cache_and_throttled_probe(self) -> None:
         """Daemon caches translator config by (mtime_ns, size) and throttles ensure_server_running() probes to 30s."""
-        daemon_mod = _load_mod("test_perf_daemon_tr_cache", "daemon/lastz auto engine daemon.py")
-
         with tempfile.TemporaryDirectory() as tmp:
+            daemon_mod = _load_isolated_daemon_mod("test_perf_daemon_tr_cache", log_dir=Path(tmp))
             cfg_path = Path(tmp) / "translator config.json"
             cache_state: dict = {}
             probe_calls = 0
@@ -1659,6 +1738,62 @@ class TestR1BotAndDiscoveryOptimisations(unittest.TestCase):
             self.assertEqual(seen_attrs, [["name"]])
             self.assertEqual(non_game_exe_calls, 0)
             self.assertIn(game_dir, roots)
+
+    def test_hz_ac_client_discovery_and_vault_accounts_dir(self) -> None:
+        """client discovery.py matches Hz01Game.exe/Hz12Game.exe/Ac01Game.exe, scans <engine>/accounts/*/Game, and rejects IGNORE_EXES."""
+        self.assertTrue(self.cd._is_candidate_game_exe_name("Hz01Game.exe"))
+        self.assertTrue(self.cd._is_candidate_game_exe_name("Hz12Game.exe"))
+        self.assertTrue(self.cd._is_candidate_game_exe_name("Ac01Game.exe"))
+        self.assertFalse(self.cd._is_candidate_game_exe_name("unitycrashhandler64.exe"))
+        self.assertFalse(self.cd._is_candidate_game_exe_name("launcher.exe"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine_dir = Path(tmp) / "engine"
+            slot_dirs: list[tuple[str, str]] = [
+                ("Hz01Z", "Hz01Game.exe"),
+                ("Hz12Z", "Hz12Game.exe"),
+                ("Ac01Z", "Ac01Game.exe"),
+            ]
+            created_gdirs: list[Path] = []
+            for slot_name, exe_name in slot_dirs:
+                gdir = engine_dir / "accounts" / slot_name / "Game"
+                gdir.mkdir(parents=True)
+                (gdir / "GameAssembly.dll").write_bytes(b"MZ")
+                (gdir / exe_name).write_bytes(b"MZ")
+                created_gdirs.append(gdir)
+
+            with mock.patch.dict(os.environ, {"HEINZ_ENGINE_DIR": str(engine_dir)}):
+                acct_dirs = self.cd._iter_engine_account_game_dirs()
+                for gdir in created_gdirs:
+                    self.assertIn(gdir, acct_dirs)
+
+                class _SlotProc:
+                    def __init__(self, name: str, exe_path: str, is_game: bool) -> None:
+                        self.info = {"name": name}
+                        self._exe_path = exe_path
+                        self._is_game = is_game
+
+                    def exe(self) -> str:
+                        if not self._is_game:
+                            raise AssertionError(f"Ignored exe {self.info['name']} must not call .exe()")
+                        return self._exe_path
+
+                fake_procs = [
+                    _SlotProc("UnityCrashHandler64.exe", str(created_gdirs[0] / "UnityCrashHandler64.exe"), False),
+                    _SlotProc("Hz01Game.exe", str(created_gdirs[0] / "Hz01Game.exe"), True),
+                    _SlotProc("Hz12Game.exe", str(created_gdirs[1] / "Hz12Game.exe"), True),
+                    _SlotProc("Ac01Game.exe", str(created_gdirs[2] / "Ac01Game.exe"), True),
+                ]
+                with (
+                    mock.patch.object(self.cd.psutil, "process_iter", return_value=fake_procs),
+                    mock.patch.object(self.cd, "_fixed_drive_letters", return_value=[]),
+                    mock.patch.object(self.cd, "_scan_uninstall_registry", return_value=set()),
+                    mock.patch.object(self.cd, "_scan_shortcut_dirs", return_value=set()),
+                    mock.patch.object(self.cd.os.path, "expandvars", side_effect=lambda s: str(Path(tmp) / "NoSuchRoot")),
+                ):
+                    roots = self.cd._scan_filesystem_roots()
+                for gdir in created_gdirs:
+                    self.assertIn(gdir, roots)
 
     def test_client_discovery_parallel_discover_running_clients_deterministic_order(self) -> None:
         """discover_running_clients(query_lua=True) must run per-PID queries concurrently, preserve order, and isolate errors."""
@@ -1820,6 +1955,50 @@ class TestR1BotAndDiscoveryOptimisations(unittest.TestCase):
         self.assertTrue(res_ok.get("switched"))
         self.assertEqual(res_ok.get("points"), 88)
 
+    def test_bot_actions_ensure_world_scene_evicts_stale_cache_on_city_snap(self) -> None:
+        """ensure_world_scene evicts stale _world_scene_ok entry when known_snap has inWorld=False, worldPointsCount=0 and invokes ChangeToWorld."""
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(
+            r"""
+            _G._changeToWorldCalls = 0
+            SceneManager = {
+                IsInWorld = function(self) return false end,
+                ChangeToWorld = function(action)
+                    _G._changeToWorldCalls = _G._changeToWorldCalls + 1
+                end,
+            }
+            LuaEntry = { Player = { uid = "uid_world_evict" } }
+            DataCenter = {}
+            """
+        )
+
+        class _LupaCD:
+            def frida_eval_lua(self, pid: int, code: str, timeout: float = 8.0):
+                return True, str(lua.execute(code))
+
+        cd = _LupaCD()
+        ctx: dict[str, Any] = {"_world_scene_ok": {77703: (time.monotonic(), 50)}}
+        snaps = [
+            {"ok": True, "inWorld": False, "worldPointsCount": 0},
+            {"ok": True, "inWorld": True, "worldPointsCount": 42},
+        ]
+        with (
+            mock.patch.object(self.bot_actions, "snapshot_client", side_effect=lambda *a, **k: snaps.pop(0)),
+            mock.patch.object(self.bot_actions.time, "sleep"),
+        ):
+            res = self.bot_actions.ensure_world_scene(
+                cd,
+                77703,
+                wait_seconds=1.0,
+                known_snap={"ok": True, "inWorld": False, "worldPointsCount": 0},
+                context=ctx,
+            )
+        self.assertEqual(lua.eval("_G._changeToWorldCalls"), 1)
+        self.assertTrue(res.get("ok"))
+        self.assertTrue(res.get("switched"))
+        self.assertEqual(res.get("points"), 42)
+        self.assertEqual(ctx["_world_scene_ok"][77703][1], 42)
+
 
 def run_benchmarks() -> dict[str, dict[str, Any]]:
     """Run reproducible micro-benchmarks across Discovery, Bot, Config, and live 42 MB Map Rip."""
@@ -1907,7 +2086,7 @@ def run_benchmarks() -> dict[str, dict[str, Any]]:
     results["load_module"] = {"first_ms": round(lm_1, 3), "repeat_ms": round(lm_2, 4)}
 
     # 8. Live 40+ MB Map Rip queries (prefer world_map_cache_s702.json, fall back to world_map_cache.json)
-    cache_dir = PROJECT_ROOT / "data" / "cache"
+    cache_dir = Path(hub.DATA_DIR) / "cache"
     live_cache = cache_dir / "world_map_cache_s702.json"
     if not live_cache.exists():
         fallback_cache = cache_dir / "world_map_cache.json"
@@ -1966,7 +2145,8 @@ class TestPerformanceBenchmarks(unittest.TestCase):
         self.assertIn("load_module", bench)
         self.assertLess(bench["discover_clients"]["warm_ms"], 50.0)
         mr = bench.get("map_rip_live_s702", {})
-        cache_dir = PROJECT_ROOT / "data" / "cache"
+        hub_mod = _load_mod("bench_hub_check_mod", "launcher/heinzhubweb.py")
+        cache_dir = Path(hub_mod.DATA_DIR) / "cache"
         has_live_cache = (cache_dir / "world_map_cache_s702.json").exists() or (cache_dir / "world_map_cache.json").exists()
         if has_live_cache:
             self.assertFalse(mr.get("skipped"), f"Map Rip benchmark must not skip when cache is on disk: {mr}")

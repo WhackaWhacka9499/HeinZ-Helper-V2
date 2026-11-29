@@ -1523,6 +1523,56 @@ class TestAccountLauncherVault(unittest.TestCase):
             else:
                 os.environ["HEINZ_COMMUNITYZ_API_URL"] = orig_cz_url
 
+    def test_b06_get_launcher_boot_state_nonblocking_offline_and_remote_flag(self) -> None:
+        """B-06: get_launcher_boot_state(check_remote=False) skips remote auth while check_remote=True invokes get_heinz_auth_status(verify_remote=True)."""
+        hub_path = PROJECT_ROOT / "launcher" / "heinzhubweb.py"
+        spec = importlib.util.spec_from_file_location("test_b06_hub_mod", str(hub_path))
+        assert spec is not None and spec.loader is not None
+        hub_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hub_mod)
+
+        backend = hub_mod.HubBackend.__new__(hub_mod.HubBackend)
+        backend._lock = threading.RLock()
+        backend._engine_task_lock = threading.RLock()
+        backend._engine_task_state = {"stage": "idle", "progress": 0}
+        backend._heinz_auth_session = {"signed_in": True, "mode": "account", "identifier": "sub@example.com"}
+        backend._enhanced_active = False
+
+        engine_calls: list[bool] = []
+        auth_calls: list[bool] = []
+
+        fake_em = types.SimpleNamespace(
+            get_engine_status=lambda check_remote=False: (
+                engine_calls.append(bool(check_remote))
+                or {"ok": True, "installed": True, "detected_local_installs": []}
+            )
+        )
+        fake_av = types.SimpleNamespace(
+            list_bound_accounts=lambda sync_discovered=True: [],
+            has_dpapi_secret=lambda ns, key: True,
+        )
+
+        def _fake_auth_status(verify_remote: bool = False):
+            auth_calls.append(bool(verify_remote))
+            return {"ok": True, "signed_in": True, "has_dpapi_token": True}
+
+        with (
+            mock.patch.object(backend, "_load_engine_manager_mod", return_value=fake_em),
+            mock.patch.object(backend, "_load_account_vault_mod", return_value=fake_av),
+            mock.patch.object(backend, "_read_heinz_login_prefs", return_value={"remember": True, "identifier": "sub@example.com"}),
+            mock.patch.object(backend, "_resolve_communityz_api_url", return_value="https://communityz.example"),
+            mock.patch.object(backend, "get_heinz_auth_status", side_effect=_fake_auth_status),
+        ):
+            res_offline = backend.get_launcher_boot_state(check_remote=False)
+            self.assertTrue(res_offline["ok"])
+            self.assertEqual(engine_calls, [False])
+            self.assertEqual(auth_calls, [])
+
+            res_online = backend.get_launcher_boot_state(check_remote=True)
+            self.assertTrue(res_online["ok"])
+            self.assertEqual(engine_calls, [False, True])
+            self.assertEqual(auth_calls, [True])
+
     def test_m1_extended_hygiene_no_dashes_or_emojis_in_owned_files(self) -> None:
         """All M1 owned files must contain zero em/en dashes, zero astral emojis, and clean M1 HTML/JS sections."""
         astral_emoji_re = re.compile(r"[\U0001F300-\U0001FAFF]")

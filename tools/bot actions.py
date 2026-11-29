@@ -666,9 +666,30 @@ end
 local function _has_fresh_world_points(avp, expectedServerId, maxAgeSec)
   if type(avp) == 'table' then
     local lim = tonumber(maxAgeSec or 300) or 300
+    local grid = _G._MasterSpatialGrid
+    if type(grid) == 'table' and next(grid) ~= nil and (_G._MasterGridTableRef == nil or _G._MasterGridTableRef == avp) then
+      local gChecked = 0
+      for _, bucket in pairs(grid) do
+        if type(bucket) == 'table' then
+          for _, ptObj in pairs(bucket) do
+            if _is_fresh_world_point(ptObj, nil, expectedServerId, lim) then
+              return true
+            end
+            gChecked = gChecked + 1
+            if gChecked >= 256 then break end
+          end
+        end
+        if gChecked >= 256 then break end
+      end
+    end
+    local checked = 0
     for _, ptObj in pairs(avp) do
       if _is_fresh_world_point(ptObj, nil, expectedServerId, lim) then
         return true
+      end
+      checked = checked + 1
+      if checked >= 512 then
+        break
       end
     end
     return false
@@ -677,6 +698,59 @@ local function _has_fresh_world_points(avp, expectedServerId, maxAgeSec)
     return (okC and (tonumber(cnt) or 0) > 0) and true or false
   end
   return false
+end
+
+local function _iter_nearby_view_points(wpm, centerPt, maxDist, fn)
+  local avp = wpm and wpm.allViewPoints or nil
+  if not avp or type(fn) ~= 'function' then return end
+  local grid = _G._MasterSpatialGrid
+  local useGrid = (type(grid) == 'table' and next(grid) ~= nil and type(avp) == 'table')
+  if useGrid and _G._MasterGridTableRef ~= nil and _G._MasterGridTableRef ~= avp then
+    useGrid = false
+  end
+  if useGrid then
+    local bSize = tonumber(_G._MasterSpatialBucketSize) or 50
+    local maxB = math.floor(999 / bSize)
+    local cx, cy = 500, 500
+    local cpt = tonumber(centerPt) or 0
+    if cpt > 0 then cx, cy = _to_xy(cpt) end
+    local camBx = math.max(0, math.min(maxB, math.floor(cx / bSize)))
+    local camBy = math.max(0, math.min(maxB, math.floor(cy / bSize)))
+    local minBx, maxBx, minBy, maxBy = 0, maxB, 0, maxB
+    local md = tonumber(maxDist) or 0
+    if cpt > 0 and md > 0 then
+      minBx = math.max(0, math.floor((cx - md) / bSize))
+      maxBx = math.min(maxB, math.floor((cx + md) / bSize))
+      minBy = math.max(0, math.floor((cy - md) / bSize))
+      maxBy = math.min(maxB, math.floor((cy + md) / bSize))
+    end
+    local ordered = {}
+    for bx = minBx, maxBx do
+      for by = minBy, maxBy do
+        local bKey = by * 4096 + bx
+        local bucket = grid[bKey]
+        if type(bucket) == 'table' and next(bucket) ~= nil then
+          local dx, dy = bx - camBx, by - camBy
+          ordered[#ordered + 1] = { key = bKey, d2 = dx * dx + dy * dy }
+        end
+      end
+    end
+    table.sort(ordered, function(a, b) return a.d2 < b.d2 end)
+    for i = 1, #ordered do
+      local bucket = grid[ordered[i].key]
+      if type(bucket) == 'table' then
+        for ptIdx, ptObj in pairs(bucket) do
+          if fn(ptIdx, ptObj) == true then return end
+        end
+      end
+    end
+    return
+  end
+  if type(avp) == 'table' then
+    for ptIdx, ptObj in pairs(avp) do
+      if fn(ptIdx, ptObj) == true then return end
+    end
+  end
 end
 
 local function _get_player_snapshot()
@@ -2282,7 +2356,7 @@ def _with_task_telemetry(task_name: str) -> Callable[[Callable[..., dict[str, An
     return _decorator
 
 
-_HZ_COMMON_VERSION = 9
+_HZ_COMMON_VERSION = 10
 
 _LUA_COMMON_BOOTSTRAP = LUA_COMMON_HELPERS + f"""
 pcall(function() if CS and CS.UnityEngine and CS.UnityEngine.Application then CS.UnityEngine.Application.runInBackground = true end end)
@@ -2298,6 +2372,7 @@ _G.__hzBridge = {{
   safe_call = _safe_call,
   is_fresh_world_point = _is_fresh_world_point,
   has_fresh_world_points = _has_fresh_world_points,
+  iter_nearby_view_points = _iter_nearby_view_points,
   get_player_snapshot = _get_player_snapshot,
   get_march_util = _get_march_util,
   loc = _loc,
@@ -2334,6 +2409,7 @@ local _dist = _hzB.dist
 local _safe_call = _hzB.safe_call
 local _is_fresh_world_point = _hzB.is_fresh_world_point
 local _has_fresh_world_points = _hzB.has_fresh_world_points
+local _iter_nearby_view_points = _hzB.iter_nearby_view_points
 local _get_player_snapshot = _hzB.get_player_snapshot
 local _get_march_util = _hzB.get_march_util
 local _loc = _hzB.loc
@@ -2545,13 +2621,50 @@ return _enc({
     return _eval_json(cd, pid, lua, timeout=6.0)
 
 
-def ensure_world_scene(cd: Any, pid: int, wait_seconds: float = 3.2) -> dict[str, Any]:
+def invalidate_world_scene_cache(context: dict[str, Any] | None, pid: int | None = None) -> None:
+    if not isinstance(context, dict):
+        return
+    cache = context.get("_world_scene_ok")
+    if not isinstance(cache, dict):
+        return
+    if pid is None:
+        cache.clear()
+    else:
+        cache.pop(int(pid), None)
+
+
+def ensure_world_scene(
+    cd: Any,
+    pid: int,
+    wait_seconds: float = 3.2,
+    known_snap: dict[str, Any] | None = None,
+    context: dict[str, Any] | None = None,
+    ttl_sec: float = 15.0,
+) -> dict[str, Any]:
+    if isinstance(known_snap, dict) and known_snap.get("ok"):
+        known_in_world = bool(known_snap.get("inWorld"))
+        known_pts = int(known_snap.get("worldPointsCount", 0) or 0)
+        if known_in_world and known_pts > 0:
+            if isinstance(context, dict):
+                context.setdefault("_world_scene_ok", {})[int(pid)] = (time.monotonic(), known_pts)
+            return {"ok": True, "switched": False, "points": known_pts, "cached": True}
+        invalidate_world_scene_cache(context, pid)
+
+    if isinstance(context, dict):
+        scene_cache = context.get("_world_scene_ok")
+        if isinstance(scene_cache, dict) and int(pid) in scene_cache:
+            cached_ts, cached_pts = scene_cache[int(pid)]
+            if (time.monotonic() - float(cached_ts)) < max(0.0, float(ttl_sec)):
+                return {"ok": True, "switched": False, "points": int(cached_pts), "cached": True}
+
     snap = snapshot_client(cd, pid)
     if not snap.get("ok"):
         return snap
     last_in_world = bool(snap.get("inWorld"))
     last_points = int(snap.get("worldPointsCount", 0) or 0)
     if last_in_world and last_points > 0:
+        if isinstance(context, dict):
+            context.setdefault("_world_scene_ok", {})[int(pid)] = (time.monotonic(), last_points)
         return {"ok": True, "switched": False, "points": last_points}
     lua = r"""
 if SceneManager and SceneManager.IsInWorld and not SceneManager:IsInWorld() then
@@ -2576,6 +2689,8 @@ return _enc({ok = true, triggered = false})
         last_in_world = bool(post.get("inWorld"))
         last_points = int(post.get("worldPointsCount", 0) or 0)
         if last_in_world and last_points > 0:
+            if isinstance(context, dict):
+                context.setdefault("_world_scene_ok", {})[int(pid)] = (time.monotonic(), last_points)
             return {"ok": True, "switched": triggered, "points": last_points}
     return {
         "ok": False,
@@ -2747,7 +2862,7 @@ return _enc({{
         )
 
     if not pre.get("inWorld") or not pre.get("hasWorldPoints"):
-        sw = ensure_world_scene(cd, pid)
+        sw = ensure_world_scene(cd, pid, context=context)
         if not sw.get("ok") and not sw.get("inWorld"):
             return _ensure_step_contract(
                 {
@@ -2762,6 +2877,8 @@ return _enc({{
                 },
                 task_name=task_name,
             )
+    elif isinstance(context, dict):
+        context.setdefault("_world_scene_ok", {})[int(pid)] = (time.monotonic(), 1)
     return None
 
 
@@ -3680,7 +3797,7 @@ if wpm and wpm.allViewPoints then
   local ptMon = (PointType and PointType.WorldMonster) or 4
   local ptCity = (PointType and PointType.WorldCity) or 6
   local ptRes = (PointType and PointType.WorldResource) or 7
-  for ptIdx, pt in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, 0, function(ptIdx, pt)
     local ptType = tonumber(pt and pt.pointType or -1) or -1
     if (pt and pt.treasureInfo ~= nil) or (ptType ~= ptMon and ptType ~= ptCity and ptType ~= ptRes) then
       local pnum = tonumber(ptIdx) or tonumber(pt and pt.pointId) or 0
@@ -3691,7 +3808,7 @@ if wpm and wpm.allViewPoints then
         end
       end
     end
-  end
+  end)
 end
 
 return _enc(out)
@@ -6567,7 +6684,7 @@ if autoRally and not ranOutOfTroops and formIdx <= #forms and remStamBudget > 0 
   local cands = {{}}
   local seenPt = {{}}
   if wpm and wpm.allViewPoints and wpm.GetPointInfo then
-    for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+    _iter_nearby_view_points(wpm, snap.mainPos, maxDist, function(ptIdx, ptObj)
       local ptType = tonumber(ptObj and ptObj.pointType or -1) or -1
       local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
       if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
@@ -6616,7 +6733,7 @@ if autoRally and not ranOutOfTroops and formIdx <= #forms and remStamBudget > 0 
         end
         end
       end
-    end
+    end)
   end
 
   table.sort(cands, function(a, b)
@@ -6854,7 +6971,7 @@ end
 
 local lc = LocalController and LocalController.instance and LocalController.instance()
 local cands = {{}}
-for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+_iter_nearby_view_points(wpm, snap.mainPos, maxDist, function(ptIdx, ptObj)
   local ptType = tonumber(ptObj and ptObj.pointType or -1) or -1
   local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.mainIndex or ptObj.pointId)) or 0
   if ptType == ((PointType and PointType.WorldResource) or 7) and pnum > 0 then
@@ -6889,7 +7006,7 @@ for ptIdx, ptObj in pairs(wpm.allViewPoints) do
       end
     end
   end
-end
+end)
 
 out.candidates_found = #cands
 if #cands == 0 then
@@ -7150,7 +7267,7 @@ if out.target_point == 0 and wpm and wpm.allViewPoints and wpm.GetPointInfo and 
   local roamNorm = (MonsterSpecialType and MonsterSpecialType.RoamingBossNormal) or 27
   local roamSpec = (MonsterSpecialType and MonsterSpecialType.RoamingBossSpecial) or 28
   local bestDist = 1e9
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, 0, function(ptIdx, ptObj)
     local ptType = tonumber(ptObj and ptObj.pointType or -1) or -1
     local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
     if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
@@ -7182,7 +7299,7 @@ if out.target_point == 0 and wpm and wpm.allViewPoints and wpm.GetPointInfo and 
       end
       end
     end
-  end
+  end)
 end
 
 if out.target_point > 0 and targetUuid == 0 and wpm and wpm.GetPointInfo then
@@ -7615,13 +7732,13 @@ local function _consider_resource_point(pnum, ptObj, fromFindRes)
 end
 
 if wpm and wpm.allViewPoints and wpm.GetPointInfo then
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, maxDist, function(ptIdx, ptObj)
     local ptType = tonumber(ptObj and ptObj.pointType or -1) or -1
     local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.mainIndex or ptObj.pointId)) or 0
     if ptType == ((PointType and PointType.WorldResource) or 7) and pnum > 0 then
       _consider_resource_point(pnum, ptObj, false)
     end
-  end
+  end)
 end
 
 -- Check CollectResourceManager:GetFindResPoint() directly so server-found tiles work even before camera pan
@@ -7949,7 +8066,7 @@ local cands = {{}}
 local seenPt = {{}}
 
 if wpm and wpm.allViewPoints and wpm.GetPointInfo then
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, maxDist, function(ptIdx, ptObj)
     local ptType = tonumber(ptObj and ptObj.pointType or -1) or -1
     local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
     if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
@@ -7997,7 +8114,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
       end
       end
     end
-  end
+  end)
 end
 
 out.candidates_found = #cands
@@ -8314,7 +8431,7 @@ local function _parse_challenge_boss_pb(info, pb)
 end
 
 if wpm and wpm.allViewPoints and wpm.GetPointInfo then
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, 0, function(ptIdx, ptObj)
     local ptType = tonumber(ptObj and ptObj.pointType or -1) or -1
     local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
     if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
@@ -8376,7 +8493,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
       end
       end
     end
-  end
+  end)
 end
 
 out.boss_count = #sagaBosses
@@ -8704,7 +8821,7 @@ local flVpCount = 0
 local seenPt = {}
 
 if wpm and wpm.allViewPoints and wpm.GetPointInfo and lc and TableName and TableName.Monster then
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, 0, function(ptIdx, ptObj)
     local ptType = tonumber(ptObj and ptObj.pointType or -1) or -1
     local pnum = tonumber(ptIdx) or tonumber(ptObj and (ptObj.pointIndex or ptObj.pointId)) or 0
     if ptType == ((PointType and PointType.WorldMonster) or 4) and pnum > 0 then
@@ -8740,7 +8857,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo and lc and TableName and Table
       end
       end
     end
-  end
+  end)
 end
 
 -- Single-pass scan of open alliance rallies
@@ -9472,7 +9589,7 @@ local scanned, sameStateCnt, lowTierCnt = 0, 0, 0
 local cands = {}
 if wpm and wpm.allViewPoints and wpm.GetPointInfo then
   local dispType = WorldPointType and WorldPointType.HERO_DISPATCH or 22
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, 0, 0, function(ptIdx, ptObj)
     local ptype = tonumber(ptObj and ptObj.pointType or -1)
     if ptype == tonumber(dispType) then
       local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
@@ -9519,7 +9636,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
       end
       end
     end
-  end
+  end)
 end
 """
     base_res = _eval_json(cd, pid, lua, timeout=10.0)
@@ -9592,13 +9709,14 @@ return _enc({ok=true, scanned=scanned, same_state=sameStateCnt, low_tier=lowTier
         _merge_scan(home_scan)
 
     if not dry_run and rem > 0 and foreign_sids and max_scan_val > 0:
-        ensure_world_scene(cd, pid, wait_seconds=2.2)
+        ensure_world_scene(cd, pid, wait_seconds=2.2, context=context)
         switched = False
         try:
             for fsid in foreign_sids[:max_scan_val]:
                 if rem <= 0:
                     break
                 switched = True
+                invalidate_world_scene_cache(context, pid)
                 _eval_json(
                     cd,
                     pid,
@@ -11100,6 +11218,7 @@ def run_hero_battlefield(
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pre-fill each of the 3 Campervan factions strictly with strongest faction heroes, borrow F1 gear, and push highest stage with >=90% win-rate."""
+    invalidate_world_scene_cache(context, pid)
     hcfg = ccfg.get("hero_battlefield") or {}
     prefill = bool(hcfg.get("auto_prefill_strongest_faction", True))
     use_quick_deploy = bool(hcfg.get("use_quick_deploy", True))
@@ -11761,6 +11880,7 @@ def run_arena(
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run daily Arena battles (auto-detects 1v1 vs 3v3, pure faction top-5 teams, >win-odds filter)."""
+    invalidate_world_scene_cache(context, pid)
     acfg = ccfg.get("arena") or {}
     max_battles = max(1, min(10, int(acfg.get("max_battles_per_cycle", 5))))
     refresh_opps = bool(acfg.get("refresh_opponents", True))
@@ -12288,6 +12408,7 @@ def run_area_exploration(
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Claim Exploration idle chest, execute available Batch Jump, and auto-battle solo stages until fail."""
+    invalidate_world_scene_cache(context, pid)
     ecfg = ccfg.get("area_exploration") or {}
     claim_hangup = bool(ecfg.get("claim_hangup_rewards", True))
     auto_jump = bool(ecfg.get("auto_jump", True))
@@ -14983,7 +15104,7 @@ def run_radar_events(
     min_stamina = int(cfg.get("min_stamina", 60) or 60)
 
     if auto_dispatch and not dry_run:
-        ensure_world_scene(cd, pid, wait_seconds=2.2)
+        ensure_world_scene(cd, pid, wait_seconds=2.2, known_snap=client_state, context=context)
 
     # Phase 0 (Separate pre-pass): Top-Left Lady Walkie-Talkie (30424) + Radar Summon (SU_DetectSummon) + Level Reward + Laura Milestone
     # Runs BEFORE checking freeSquads and gives server 0.65s to push newly spawned radar pins!
@@ -16755,7 +16876,7 @@ def _do_daily_boss_rally(
     kw = (target_keyword or "").strip().lower()
 
     if not dry_run:
-        ensure_world_scene(cd, pid)
+        ensure_world_scene(cd, pid, context=context)
 
     def _attempt_rally(allow_search: bool) -> dict[str, Any]:
         lua = f"""
@@ -16833,7 +16954,7 @@ if canMax >= 20 then searchLv = math.min(canMax, 10) end
 local wpm = dc and dc.WorldPointManager
 local bosses = {{}}
 if wpm and wpm.allViewPoints and wpm.GetPointInfo then
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, 0, function(ptIdx, ptObj)
     local ptType = tonumber(ptObj and ptObj.pointType or -1)
     local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
     if ptType == (PointType and PointType.WorldMonster or 4) and pnum > 0 then
@@ -16874,7 +16995,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
       end
       end
     end
-  end
+  end)
 end
 
 table.sort(bosses, function(a, b) return a.score < b.score end)
@@ -16953,7 +17074,7 @@ def _do_daily_gather_acts(
     reserve = int(cfg.get("formation_reserve", 0))
 
     if not dry_run:
-        ensure_world_scene(cd, pid)
+        ensure_world_scene(cd, pid, context=context)
 
     dispatched: list[dict[str, Any]] = []
     claimed_keys = list((context or {}).get("claimed_gather_points", []))
@@ -17004,13 +17125,13 @@ if crm and crm.GetFindResPoint then
   if tonumber(fp or 0) > 0 then add_point(fp, true, nil) end
 end
 if wpm and wpm.allViewPoints then
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, 0, function(ptIdx, ptObj)
     local ptType = tonumber(ptObj and ptObj.pointType or -1)
     local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
     if ptType == (PointType and PointType.WorldResource or 7) and pnum > 0 then
       add_point(pnum, false, ptObj)
     end
-  end
+  end)
 end
 if #cands == 0 then
   if allowSearch and not dryRun and SFSNetwork and MsgDefines and MsgDefines.FindResourcePoint then
@@ -17363,7 +17484,7 @@ def run_daily_tasks_complete(
                 detail_lines.append(f"[{tid}] {desc} ({cur_n}/{tot_n}) -> {sub_res.get('action') or 'done'}")
             elif kind == "defeat_creeps":
                 if not dry_run and not daily_in_world:
-                    sw = ensure_world_scene(cd, pid)
+                    sw = ensure_world_scene(cd, pid, context=context)
                     if sw.get("ok") or sw.get("inWorld"):
                         daily_in_world = True
                 sub_res = _eval_json(
@@ -17378,7 +17499,7 @@ if not f then return _enc({{ ok = true, attacked = 0, reason = 'no_free_formatio
 local wpm = DataCenter and DataCenter.WorldPointManager
 local target = nil
 if wpm and wpm.allViewPoints and wpm.GetPointInfo then
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, 0, function(ptIdx, ptObj)
     local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
     if tonumber(ptObj and ptObj.pointType or -1) == (PointType and PointType.WorldMonster or 4) and pnum > 0 then
       local info = wpm:GetPointInfo(pnum)
@@ -17399,7 +17520,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
       end
       end
     end
-  end
+  end)
 end
 if target then
   local mu = _get_march_util()
@@ -17421,7 +17542,7 @@ return _enc({{ ok = true, attacked = 0, reason = 'searching_creep' }})
             elif kind == "attack_hq":
                 # Opt-in only (allow_pvp_hq_attack=True): NEVER breaks own Peace Shield, skips allies and shielded bases
                 if not dry_run and not daily_in_world:
-                    sw = ensure_world_scene(cd, pid)
+                    sw = ensure_world_scene(cd, pid, context=context)
                     if sw.get("ok") or sw.get("inWorld"):
                         daily_in_world = True
                 sub_res = _eval_json(
@@ -17444,7 +17565,7 @@ local nowSec = tonumber(snap.serverSec or os.time()) or os.time()
 local myUid = tostring(snap.uid or '')
 local myAlly = tostring(snap.allianceUid or '')
 if wpm and wpm.allViewPoints and wpm.GetPointInfo then
-  for ptIdx, ptObj in pairs(wpm.allViewPoints) do
+  _iter_nearby_view_points(wpm, snap.mainPos, 0, function(ptIdx, ptObj)
     local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
     if tonumber(ptObj and ptObj.pointType or -1) == (PointType and PointType.WorldCity or 6) and pnum > 0 then
       local info = wpm:GetPointInfo(pnum)
@@ -17463,7 +17584,7 @@ if wpm and wpm.allViewPoints and wpm.GetPointInfo then
         end
       end
     end
-  end
+  end)
 end
 if not target then
   return _enc({{ ok = true, attacked = 0, reason = 'no_safe_unshielded_low_hq_found' }})

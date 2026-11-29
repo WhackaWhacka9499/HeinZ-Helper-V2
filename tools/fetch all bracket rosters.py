@@ -23,7 +23,8 @@ for s in BRACKET_STATES:
     if not t10_path.exists():
         print(f"Warning: {t10_path} does not exist!")
         continue
-    top10 = json.load(open(t10_path, "r", encoding="utf-8"))
+    with open(t10_path, "r", encoding="utf-8") as _f:
+        top10 = json.load(_f)
     for item in top10:
         aid = item.get("uid")
         if aid:
@@ -232,7 +233,8 @@ for s in BRACKET_STATES:
     t10_path = state_dir / "top10_alliances.json"
     if not t10_path.exists():
         continue
-    top10 = json.load(open(t10_path, "r", encoding="utf-8"))
+    with open(t10_path, "r", encoding="utf-8") as _f:
+        top10 = json.load(_f)
     
     state_rosters = []
     total_state_players = 0

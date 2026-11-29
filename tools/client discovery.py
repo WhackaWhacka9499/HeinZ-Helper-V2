@@ -663,6 +663,9 @@ def _scan_uninstall_registry() -> set[Path]:
     return found
 
 
+_SLOT_GAME_EXE_RE = re.compile(r"^(?:hz|ac)\d+game\.exe$")
+
+
 def _is_candidate_game_exe_name(name: str, known_exe_names: set[str] | None = None) -> bool:
     """Fast name-only filter for candidate Last Z game executables."""
     low = (name or "").lower()
@@ -670,10 +673,52 @@ def _is_candidate_game_exe_name(name: str, known_exe_names: set[str] | None = No
         return False
     return (
         low in ("survival.exe", "farmgame.exe", "alt3game.exe")
+        or bool(_SLOT_GAME_EXE_RE.match(low))
         or (known_exe_names is not None and low in known_exe_names)
         or "lastz" in low
         or (low.startswith(("farm", "alt")) and "game" in low)
     )
+
+
+def _iter_engine_account_game_dirs() -> list[Path]:
+    """Return `<engine_root>/accounts/*/Game` dirs without including the master `<engine_root>/Game`."""
+    engine_roots: list[Path] = []
+    env_eng = os.environ.get("HEINZ_ENGINE_DIR", "").strip()
+    if env_eng:
+        engine_roots.append(Path(env_eng))
+    if getattr(sys, "frozen", False):
+        engine_roots.append(Path(sys.executable).resolve().parent / "engine")
+    engine_roots.append(REPO_ROOT / "engine")
+    local_app = os.path.expandvars(r"%LOCALAPPDATA%")
+    if local_app and "%" not in local_app:
+        engine_roots.append(Path(local_app) / "HeinZ V2" / "engine")
+
+    found: list[Path] = []
+    seen_roots: list[Path] = []
+    for eng_root in engine_roots:
+        if any(_is_same_target(eng_root, prev) for prev in seen_roots):
+            continue
+        seen_roots.append(eng_root)
+        accounts_dir = eng_root / "accounts"
+        if not accounts_dir.is_dir():
+            continue
+        try:
+            for slot_dir in accounts_dir.iterdir():
+                if not slot_dir.is_dir():
+                    continue
+                gdir = slot_dir / "Game"
+                if not gdir.is_dir():
+                    continue
+                if (
+                    (gdir / "GameAssembly.dll").exists()
+                    or (gdir / "Survival_Data").exists()
+                    or any(gdir.glob("*_Data"))
+                    or any(gdir.glob("*.exe"))
+                ):
+                    found.append(gdir)
+        except OSError:
+            continue
+    return found
 
 
 def _scan_filesystem_roots():
@@ -716,11 +761,16 @@ def _scan_filesystem_roots():
             exe = _resolve_proc_exe(proc)
             if exe:
                 gdir = Path(exe).parent
-                if (gdir / "GameAssembly.dll").exists() and ((gdir / "Survival_Data").exists() or (gdir / "Survival.exe").exists()):
+                if (gdir / "GameAssembly.dll").exists() and (
+                    (gdir / "Survival_Data").exists()
+                    or (gdir / "Survival.exe").exists()
+                    or any(gdir.glob("*_Data"))
+                ):
                     candidates.add(gdir)
         except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
             continue
 
+    candidates.update(_iter_engine_account_game_dirs())
     candidates.update(_scan_uninstall_registry())
     candidates.update(_scan_shortcut_dirs())
     return sorted(candidates, key=lambda p: str(p).lower())
@@ -886,6 +936,30 @@ def discover_clients(save_cache=True, force_refresh: bool = False):
         if gd.exists() and all(not _is_same_target(gd, x) for x in raw_dirs):
             raw_dirs.append(gd)
 
+    # Also include any bound account slot game directories from bound accounts.json
+    vault_candidates = [
+        PROFILES_PATH.parent / "json cache" / "bound accounts.json",
+        DATA_DIR / "json cache" / "bound accounts.json",
+    ]
+    for vpath in vault_candidates:
+        if not vpath.is_file():
+            continue
+        try:
+            vdata = json.loads(vpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(vdata, dict):
+            for acc in vdata.get("accounts") or []:
+                if not isinstance(acc, dict):
+                    continue
+                g_str = str(acc.get("game_dir") or "").strip()
+                if not g_str:
+                    continue
+                gd = Path(g_str)
+                if gd.exists() and all(not _is_same_target(gd, x) for x in raw_dirs):
+                    raw_dirs.append(gd)
+        break
+
     # Deduplicate NTFS junctions pointing to the same physical Game directory, preferring %LOCALAPPDATA% path
     deduped = []
     local_app_str = str(Path(os.path.expandvars(r"%LOCALAPPDATA%"))).lower()
@@ -995,22 +1069,23 @@ def is_lastz_process(proc, known_exe_names: set[str] | None = None):
         name = (proc.info.get("name") or "").lower()
         if not _is_candidate_game_exe_name(name, known_exe_names=known_exe_names):
             return False
+        is_known_slot = name in ("survival.exe", "farmgame.exe", "alt3game.exe") or bool(_SLOT_GAME_EXE_RE.match(name))
         exe = _resolve_proc_exe(proc)
         if exe:
             gdir = Path(exe).parent
             has_ga = (gdir / "GameAssembly.dll").exists()
-            has_surv_data = (gdir / "Survival_Data").exists()
+            has_surv_data = (gdir / "Survival_Data").exists() or any(gdir.glob("*_Data"))
             company = ""
             if has_ga:
                 company, _ = _read_app_info(gdir)
                 if company == "ReadyGo":
                     return True
-            if name in ("survival.exe", "farmgame.exe", "alt3game.exe") and has_surv_data:
+            if is_known_slot and has_surv_data:
                 return True
             if known_exe_names is not None and name in known_exe_names and has_ga:
                 if company == "ReadyGo" or has_surv_data:
                     return True
-        elif name in ("survival.exe", "farmgame.exe", "alt3game.exe"):
+        elif is_known_slot:
             return True
     except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
         pass

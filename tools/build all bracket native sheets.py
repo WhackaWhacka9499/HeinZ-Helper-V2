@@ -552,21 +552,21 @@ def generate_state_master_excel(state_id, cache):
 def upload_native_sheet(state_id, xlsx_path):
     print(f"Uploading State {state_id} Migration to Google Drive as True Native Google Spreadsheet...")
     cmd = f'gdrive mutate upload "{str(xlsx_path)}" --parent {TARGET_FOLDER_ID} --mime-type application/vnd.google-apps.spreadsheet'
-    res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=120)
     out = res.stdout + res.stderr
     print(out.strip())
     m = re.search(r"\(ID:\s*([^\)]+)\)", out)
     if m:
         new_id = m.group(1).strip()
         share_cmd = f'gdrive mutate share {new_id} --role reader --type anyone'
-        subprocess.run(share_cmd, shell=True, capture_output=True)
+        subprocess.run(share_cmd, shell=True, capture_output=True, timeout=30)
         return new_id
     return None
 
 def clean_old_files():
     print("\nScanning Google Drive folder for old binary .xlsx files to clean up...")
     cmd = f'gdrive readonly ls {TARGET_FOLDER_ID} --json'
-    res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
     if res.returncode == 0:
         try:
             files = json.loads(res.stdout)
@@ -577,7 +577,7 @@ def clean_old_files():
                 # Trash binary sheets or old test files
                 if f_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
                     print(f"Trashing old binary xlsx: {f_name} (ID: {f_id})")
-                    subprocess.run(f'gdrive mutate trash {f_id}', shell=True, capture_output=True)
+                    subprocess.run(f'gdrive mutate trash {f_id}', shell=True, capture_output=True, timeout=30)
         except Exception as e:
             print(f"Error parsing folder contents: {e}")
 

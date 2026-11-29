@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -38,6 +39,13 @@ def _load_mod(mod_name: str, rel_path: str):
 
 TR_MOD = _load_mod("test_live_translator_server", "tools/live translator server.py")
 DAEMON_MOD = _load_mod("test_live_translator_daemon", "daemon/lastz auto engine daemon.py")
+_LT_ENV_DATA_DIR = os.environ.get("HEINZ_DATA_DIR", "").strip()
+DAEMON_MOD.LOG_FILE = str(
+    (Path(_LT_ENV_DATA_DIR) / "logs" / "lastz_auto_engine.log")
+    if _LT_ENV_DATA_DIR
+    else (Path(tempfile.gettempdir()) / "heinz_test_lastz_auto_engine.log")
+)
+DAEMON_MOD._LOG_DIR_READY = False
 
 
 class TestGameTokenProtector(unittest.TestCase):
@@ -708,6 +716,94 @@ class TestLocalHttpServerRoundtrip(unittest.TestCase):
             self.assertEqual(body_s["cache_hits"], 1)
             self.assertIn("avg_ms", body_s)
             self.assertEqual(len(body_s["recent"]), 4)
+
+    def test_b08_concurrent_ensure_server_running_single_bind(self) -> None:
+        """B-08: 4 concurrent threads calling ensure_server_running() bind a single port and bridge cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_data = os.environ.get("HEINZ_DATA_DIR")
+            os.environ["HEINZ_DATA_DIR"] = tmp
+            tr_iso = _load_mod("test_b08_tr_iso", "tools/live translator server.py")
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+                    probe_sock.bind(("127.0.0.1", 0))
+                    free_port = int(probe_sock.getsockname()[1])
+                tr_iso.DEFAULT_PORT = free_port
+                tr_iso.PORT_FALLBACK_END = free_port + 5
+
+                barrier = threading.Barrier(4, timeout=5.0)
+                results: list[dict] = []
+                errors: list[str] = []
+                res_lock = threading.Lock()
+
+                def _worker() -> None:
+                    try:
+                        barrier.wait()
+                        info = tr_iso.ensure_server_running()
+                        with res_lock:
+                            results.append(info)
+                    except Exception as exc:
+                        with res_lock:
+                            errors.append(repr(exc))
+
+                threads = [threading.Thread(target=_worker) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10.0)
+
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), 4)
+                ports = {int(r["port"]) for r in results}
+                self.assertEqual(len(ports), 1)
+                self.assertTrue(all(r.get("running") for r in results))
+                bridge_data = json.loads(tr_iso.get_bridge_path().read_text(encoding="utf-8"))
+                self.assertEqual(int(bridge_data["port"]), next(iter(ports)))
+            finally:
+                tr_iso.stop_server()
+                if getattr(tr_iso, "_GLOBAL_CACHE", None) is not None:
+                    try:
+                        tr_iso._GLOBAL_CACHE.close()
+                    except Exception:
+                        pass
+                    tr_iso._GLOBAL_CACHE = None
+                if orig_data is None:
+                    os.environ.pop("HEINZ_DATA_DIR", None)
+                else:
+                    os.environ["HEINZ_DATA_DIR"] = orig_data
+
+    def test_oversized_invalid_negative_content_length_returns_4xx_immediately(self) -> None:
+        """Raw socket POST /client.php with not_a_number, -50, or 999999999 returns immediate 400/413 without timeout."""
+        port = int(self.info["port"])
+        cases = [
+            ("not_a_number", 400),
+            ("-50", 400),
+            ("999999999", 413),
+        ]
+        for cl_val, expected_code in cases:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.5) as sock:
+                sock.settimeout(1.5)
+                raw_req = (
+                    f"POST /client.php HTTP/1.0\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/x-www-form-urlencoded\r\n"
+                    f"Content-Length: {cl_val}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(raw_req)
+                resp_bytes = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    resp_bytes += chunk
+                    if b"\r\n\r\n" in resp_bytes:
+                        break
+            status_line = resp_bytes.decode("latin-1", errors="replace").splitlines()[0]
+            code = int(status_line.split()[1])
+            self.assertEqual(code, expected_code, f"Unexpected HTTP status for Content-Length={cl_val!r}: {status_line!r}")
+
+        with urllib.request.urlopen(f"{self.base_url}/health", timeout=2.0) as resp_h:
+            self.assertEqual(int(resp_h.status), 200)
 
 
 class TestLuaHookGeneratorAndBehavior(unittest.TestCase):

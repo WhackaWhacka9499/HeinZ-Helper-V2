@@ -8,7 +8,8 @@ json_path = r"data/cache/vs33_alliance_migration_scores.json"
 desktop_xlsx = r"data/exports/VS33_State_694_Migration_Master.xlsx"
 scratch_xlsx = r"data/cache/VS33_State_694_Migration_Master.xlsx"
 
-data = json.load(open(json_path, 'r', encoding='utf-8'))
+with open(json_path, 'r', encoding='utf-8') as _f:
+    data = json.load(_f)
 records = data['records']
 
 wb = openpyxl.Workbook()

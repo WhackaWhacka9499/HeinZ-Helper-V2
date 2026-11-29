@@ -1876,9 +1876,9 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
                 _G._countAfterRecreate = _G._MasterObjCount
                 """
             )
-            self.assertEqual(lua.eval("_G._beforePath"), "Assets/Main/Sprites/LodIcon/G_Sj_iocnboss_1.png")
+            self.assertEqual(lua.eval("_G._beforePath"), "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_02.png")
             self.assertEqual(lua.eval("_G._beforeLv"), 15)
-            self.assertEqual(lua.eval("_G._afterPath"), "Assets/Main/Sprites/LodIcon/UIworld_img_boss.png")
+            self.assertEqual(lua.eval("_G._afterPath"), "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_03.png")
             self.assertEqual(lua.eval("_G._afterLv"), 99)
             self.assertEqual(lua.eval("_G._nilPiMode"), "HIDDEN")
             self.assertGreaterEqual(lua.eval("_G._countBeforeClear"), 2)
@@ -2239,9 +2239,9 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
                 """
             )
             self.assertEqual(lua.eval("_G._handleBefore"), 42)
-            self.assertEqual(lua.eval("_G._pathBefore"), "Assets/Main/Sprites/LodIcon/G_Sj_iocnboss_1.png")
+            self.assertEqual(lua.eval("_G._pathBefore"), "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_02.png")
             self.assertEqual(lua.eval("_G._handleAfter"), 42, "Void UpdateIcon must preserve existing _proxyIconHandle")
-            self.assertEqual(lua.eval("_G._pathAfter"), "Assets/Main/Sprites/LodIcon/UIworld_img_boss.png", "Void UpdateIcon must update _proxyIconPath")
+            self.assertEqual(lua.eval("_G._pathAfter"), "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_03.png", "Void UpdateIcon must update _proxyIconPath")
             self.assertTrue(lua.eval("_G._okBoolClick"), "GetInstancedBuildingClickIndex(true) must not throw")
             self.assertIsNone(lua.eval("_G._resBoolClick"))
             self.assertTrue(lua.eval("_G._okStrClick"), "GetInstancedBuildingClickIndex('bad_input') must not throw")
@@ -2944,6 +2944,224 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
         self.assertEqual(lua.eval("_G._gotoCalls[1].srvId"), 702)
         self.assertEqual(lua.eval("#_G._viewReqs"), 1)
         self.assertEqual(lua.eval("_G._viewReqs[1].sid"), 702)
+
+    def test_lua_eagle_eye_booting_wait_biir_ceiling_adjuster_maxlod_and_hq_proxies(self) -> None:
+        """lupa: top BOOTING_WAIT guard, biir LOD_VISIBLE_MAX 7->20, lowercase 'icon' adjuster 3..12, maxLodDict 4->12, and far-HQ proxies."""
+        # 1. Top BOOTING_WAIT guard on empty / '0' / nil LuaEntry.Player.uid
+        for bad_uid_lua in ('""', '"0"', "nil"):
+            lua_boot = LuaRuntime(unpack_returned_tuples=True)
+            lua_boot.execute(
+                f"""
+                DataCenter = {{}}
+                SceneManager = {{}}
+                TimerManager = {{ GetInstance = function() return {{ DelayInvoke = function() end }} end }}
+                LuaEntry = {{ Player = {{ uid = {bad_uid_lua} }} }}
+                """
+            )
+            boot_res = lua_boot.execute(self.master_lua.replace("__FORCE_FULL_LOAD_FLAG__", "false"))
+            self.assertEqual(boot_res, "BOOTING_WAIT", f"Expected BOOTING_WAIT for uid={bad_uid_lua}")
+
+        # 2-5. Eagle-eye patches inside ApplyLastZWorldMaster
+        with tempfile.TemporaryDirectory() as tmp:
+            pre_lua = r"""
+            _G._testHqIcons = {}
+            _G._testRemovedHandles = {}
+            _G._testNextHqH = 100
+            _G._testOrigCreateMainCalls = 0
+
+            SceneUtils = {
+                TileIndexToWorld = function(idx, _)
+                    local z = idx - 1
+                    local py = math.floor(z / 1000)
+                    local px = z - py * 1000
+                    return { x = px * 1.0, y = 0.0, z = py * 1.0 }
+                end,
+                WorldToTileXZ = function(wx, wz, _)
+                    return math.floor(wx), math.floor(wz)
+                end,
+            }
+            ForceChangeScene = { World = 1 }
+            LuaEntry.Player.allianceId = "ally_1"
+
+            local LOD_VISIBLE_MAX = 7
+            local biirMod = {
+                Render = function(self, curLod)
+                    if curLod > LOD_VISIBLE_MAX then return "CULLED" end
+                    return "RENDERED:" .. tostring(LOD_VISIBLE_MAX)
+                end,
+                _AddToBatch = function(self, curLod)
+                    if curLod > LOD_VISIBLE_MAX then return false end
+                    return true
+                end,
+            }
+            package.loaded["SlgEngine.DataCenter.WorldPointManager.BuildIconInstanceRenderer"] = biirMod
+
+            DataCenter.WorldLodManager = {
+                maxLodDict = { [1003] = 4, [2001] = 4, [2002] = 4, [6000] = 4 },
+                templateDict = {
+                    t_icon = { lodStart = 3, path = "Icon", lodEnd = 4 },
+                    t_model = { lodStart = 1, path = "ModelGo", lodEnd = 2 },
+                },
+            }
+
+            local function makeList(arr)
+                local items = {}
+                for i, v in ipairs(arr or {}) do items[i] = v end
+                return {
+                    Clear = function(self) items = {} end,
+                    Add = function(self, v) items[#items + 1] = v end,
+                    _items = function(self) return items end,
+                }
+            end
+            local showLodsLowerIcon = makeList({ 3, 4 })
+            local settingElem = {
+                targets = { Length = 1, [0] = { name = "icon" } },
+                showLods = showLodsLowerIcon,
+            }
+            local settingsArr = {
+                Length = 1,
+                [0] = settingElem,
+                GetType = function()
+                    return {
+                        GetElementType = function()
+                            return {
+                                GetField = function(_, fname)
+                                    return {
+                                        GetValue = function(_, obj)
+                                            return obj[fname]
+                                        end
+                                    }
+                                end
+                            }
+                        end
+                    }
+                end,
+            }
+            local mockAdjuster = {
+                GetType = function()
+                    return {
+                        GetField = function(_, fname)
+                            if fname == "settings" then
+                                return { GetValue = function() return settingsArr end }
+                            end
+                            return nil
+                        end
+                    }
+                end,
+                UpdateLod = function(self, lod) self._updatedLod = lod end,
+            }
+            _G._testMockAdj = mockAdjuster
+            _G._testShowLodsLowerIcon = showLodsLowerIcon
+
+            WorldPointObject = {
+                SetAutoAdjustLod = function(self) end,
+            }
+
+            local wboCls = {
+                _class_type = { __cname = "WorldBuildObject" },
+                CreateMain = function(self, info)
+                    _G._testOrigCreateMainCalls = _G._testOrigCreateMainCalls + 1
+                end,
+            }
+            package.loaded["SlgEngine.DataCenter.WorldPointManager.WorldBuildObject"] = wboCls
+            """
+            lua, _ = _boot_master_lua_in_lupa(self.master_lua, cache_dir=tmp, active_sid=702, pre_lua=pre_lua)
+            lua.execute(
+                r"""
+                local mgr = DataCenter.WorldPointManager
+                mgr.isInit = true
+                mgr.lodLv = 6
+                mgr.GetIconRenderer = function()
+                    return {
+                        AddIcon = function(self, pos, path, cfg)
+                            _G._testNextHqH = _G._testNextHqH + 1
+                            local h = _G._testNextHqH
+                            _G._testHqIcons[h] = { path = path, pos = pos }
+                            return h
+                        end,
+                        UpdateIcon = function(self, h, pos, path, cfg)
+                            _G._testHqIcons[h] = { path = path, pos = pos }
+                            return h
+                        end,
+                        RemoveIcon = function(self, h)
+                            _G._testRemovedHandles[h] = true
+                            _G._testHqIcons[h] = nil
+                        end,
+                    }
+                end
+
+                _G.ApplyLastZWorldMaster()
+
+                -- Check biir LOD_VISIBLE_MAX upvalue raised to 20
+                local biir = require("SlgEngine.DataCenter.WorldPointManager.BuildIconInstanceRenderer")
+                _G._biirRenderLod10 = biir:Render(10)
+                _G._biirAddLod10 = biir:_AddToBatch(10)
+
+                -- Check expandAdjuster lowercase "icon" match expanded to 3..12
+                local wpoInst = { adjuster = _G._testMockAdj }
+                WorldPointObject.SetAutoAdjustLod(wpoInst)
+                _G._adjExpandedFlag = _G._testMockAdj._masterExpanded
+                local expandedLods = _G._testShowLodsLowerIcon:_items()
+                _G._adjLodCount = #expandedLods
+                _G._adjLodMin = expandedLods[1]
+                _G._adjLodMax = expandedLods[#expandedLods]
+
+                -- Check WorldLodManager.maxLodDict & templateDict
+                local wlm = DataCenter.WorldLodManager
+                _G._maxLod1003 = wlm.maxLodDict[1003]
+                _G._maxLod2001 = wlm.maxLodDict[2001]
+                _G._maxLod2002 = wlm.maxLodDict[2002]
+                _G._maxLod6000 = wlm.maxLodDict[6000]
+                _G._tplIconEnd = wlm.templateDict.t_icon.lodEnd
+                _G._tplModelEnd = wlm.templateDict.t_model.lodEnd
+
+                -- Check HQ_LOD_ICON far-HQ proxy creation & cleanup
+                local wbo = require("SlgEngine.DataCenter.WorldPointManager.WorldBuildObject")
+                local farIdx = 300 * 1000 + 300 + 1
+                local futureShield = os.time() + 3600
+                mgr.allViewPoints[farIdx] = {
+                    pointIndex = farIdx,
+                    pointType = 6,
+                    buildInfo = { buildId = 400000, ownerUid = "enemy_9", allianceId = "enemy_ally", protectEndTime = futureShield },
+                }
+                local hqObj = { pointIndex = farIdx, pointType = 6 }
+                setmetatable(hqObj, { __index = wbo })
+                hqObj:CreateMain(mgr.allViewPoints[farIdx])
+                _G._farIsProxy = hqObj._isProxyMode
+                _G._farIconPath = hqObj._proxyIconPath
+                _G._farIconHandle = hqObj._proxyIconHandle
+                _G._farShieldHandle = hqObj._proxyShieldHandle
+                _G._farShieldPath = hqObj._proxyShieldHandle and _G._testHqIcons[hqObj._proxyShieldHandle] and _G._testHqIcons[hqObj._proxyShieldHandle].path or nil
+                _G._farOrigCalls = _G._testOrigCreateMainCalls
+
+                -- Cleanup via _ClearProxyVisual
+                hqObj:_ClearProxyVisual()
+                _G._clearedIconHandle = hqObj._proxyIconHandle
+                _G._clearedShieldHandle = hqObj._proxyShieldHandle
+                _G._removedIconRecorded = (_G._testRemovedHandles[_G._farIconHandle] == true)
+                _G._removedShieldRecorded = (_G._testRemovedHandles[_G._farShieldHandle] == true)
+                """
+            )
+            self.assertEqual(lua.eval("_G._biirRenderLod10"), "RENDERED:20")
+            self.assertTrue(lua.eval("_G._biirAddLod10"))
+            self.assertTrue(lua.eval("_G._adjExpandedFlag"))
+            self.assertEqual(lua.eval("_G._adjLodCount"), 10)
+            self.assertEqual(lua.eval("_G._adjLodMin"), 3)
+            self.assertEqual(lua.eval("_G._adjLodMax"), 12)
+            self.assertEqual(lua.eval("_G._maxLod1003"), 12)
+            self.assertEqual(lua.eval("_G._maxLod2001"), 12)
+            self.assertEqual(lua.eval("_G._maxLod2002"), 12)
+            self.assertEqual(lua.eval("_G._maxLod6000"), 12)
+            self.assertEqual(lua.eval("_G._tplIconEnd"), 12)
+            self.assertEqual(lua.eval("_G._tplModelEnd"), 2)
+            self.assertTrue(lua.eval("_G._farIsProxy"))
+            self.assertEqual(lua.eval("_G._farIconPath"), "Assets/Main/Sprites/LodIcon/G_chengshisuolue_05.png")
+            self.assertEqual(lua.eval("_G._farShieldPath"), "Assets/Main/Sprites/LodIcon/map_huzhao.png")
+            self.assertEqual(lua.eval("_G._farOrigCalls"), 0)
+            self.assertIsNone(lua.eval("_G._clearedIconHandle"))
+            self.assertIsNone(lua.eval("_G._clearedShieldHandle"))
+            self.assertTrue(lua.eval("_G._removedIconRecorded"))
+            self.assertTrue(lua.eval("_G._removedShieldRecorded"))
 
 
 

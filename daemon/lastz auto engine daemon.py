@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import time
+import traceback
 import psutil
 from datetime import datetime
 
@@ -25,6 +26,28 @@ _CLIENT_DISCOVERY_MOD = None
 _LIVE_TRANSLATOR_MOD = None
 _SYNC_FARM_CLIENTS_MOD = None
 _TRANSLATOR_PROBE_INTERVAL_SEC = 30.0
+_PATCH_BACKOFF_SCHEDULE = (2.0, 4.0, 8.0, 15.0)
+_DEFAULT_PATCH_RETRY_COUNTS: dict[int, int] = {}
+_SESSION_HEALTH_PROBE_INTERVAL_SEC = 12.0
+_SESSION_HEALTH_LUA = r"""
+local p = LuaEntry and LuaEntry.Player
+local uid = p and (p.uid or (p.GetUid and p:GetUid())) or ""
+local uidStr = tostring(uid or "")
+local loggedIn = (p ~= nil and uidStr ~= "" and uidStr ~= "nil")
+local sid = 0
+if loggedIn then
+    sid = tonumber((p.GetCurServerId and p:GetCurServerId()) or p.serverId or 0) or 0
+end
+local sc = tonumber(SceneManager and SceneManager.CurrSceneID or 0) or 0
+local mp = (_G._MasterAppliedForThisWorldSession == true)
+local fe = (_G._FarmEcoMode == true)
+return string.format(
+    '{"loggedIn":%s,"uid":"%s","serverId":%d,"sceneId":%d,"masterPatched":%s,"farmEco":%s}',
+    tostring(loggedIn),
+    uidStr:gsub('\\', '\\\\'):gsub('"', '\\"'),
+    sid, sc, tostring(mp), tostring(fe)
+)
+"""
 _DEFAULT_TRANSLATOR_CFG: dict = {
     "enabled": True,
     "target_lang": "auto",
@@ -623,6 +646,8 @@ def _prune_dead_pid_state(
     preload_state: dict,
     translator_hook_sig: dict,
     translator_retry_after: dict,
+    patch_retry_counts: dict | None = None,
+    session_state: dict | None = None,
 ) -> None:
     """Prune exited PIDs from all daemon state dictionaries (patched and unpatched)."""
     dead_patched = set(patched_pids.keys()) - current_pids
@@ -632,9 +657,18 @@ def _prune_dead_pid_state(
         translator_hook_sig.pop(dp, None)
         translator_retry_after.pop(dp, None)
         patch_next_retry_at.pop(dp, None)
+        if patch_retry_counts is not None:
+            patch_retry_counts.pop(dp, None)
+        if session_state is not None:
+            session_state.pop(dp, None)
         log(f"[-] {info.get('exe_name', 'Client')} (PID {dp}) terminated. Resetting monitor state.")
 
-    for state_map in (patch_next_retry_at, preload_state, translator_hook_sig, translator_retry_after):
+    state_maps = [patch_next_retry_at, preload_state, translator_hook_sig, translator_retry_after, _DEFAULT_PATCH_RETRY_COUNTS]
+    if patch_retry_counts is not None:
+        state_maps.append(patch_retry_counts)
+    if session_state is not None:
+        state_maps.append(session_state)
+    for state_map in state_maps:
         for dp in [k for k in state_map.keys() if k not in current_pids]:
             state_map.pop(dp, None)
 
@@ -649,11 +683,13 @@ def _process_pending_client_patches(
     now_mono: float | None = None,
     patch_main_fn=None,
     patch_farm_fn=None,
+    patch_retry_counts: dict | None = None,
 ) -> bool:
     """Non-blocking per-PID patch pass using per-PID next-retry backoff instead of time.sleep."""
     main_patcher = patch_main_fn if patch_main_fn is not None else attempt_patch
     farm_patcher = patch_farm_fn if patch_farm_fn is not None else attempt_farm_eco_patch
     now = time.monotonic() if now_mono is None else float(now_mono)
+    retry_counts = patch_retry_counts if patch_retry_counts is not None else _DEFAULT_PATCH_RETRY_COUNTS
     has_pending = False
 
     for pid, pinfo in current_map.items():
@@ -674,17 +710,121 @@ def _process_pending_client_patches(
             ok, detail = farm_patcher(cd, pid)
         if ok and detail != "BOOTING_WAIT":
             patch_next_retry_at.pop(pid, None)
-            mode_tag = "Master Overhaul v8.0" if role == "main" else "Farm Smart Engine (120/30/15 FPS)"
+            retry_counts.pop(pid, None)
+            mode_tag = "Master Overhaul v8.5" if role == "main" else "Farm Smart Engine (120/30/15 FPS)"
             log(f"[+] {mode_tag} attached to {label} ({exe_name}, PID {pid})")
             log(f"    Mode: {detail}")
             patched_pids[pid] = pinfo
             if role == "main" and not once:
                 preload_state[pid] = {"done": False, "attempts": 0, "next_at": now + 25.0}
         else:
-            cooldown = 2.0 if detail == "BOOTING_WAIT" else 3.0
+            attempt_idx = int(retry_counts.get(pid, 0) or 0)
+            cooldown = _PATCH_BACKOFF_SCHEDULE[min(attempt_idx, len(_PATCH_BACKOFF_SCHEDULE) - 1)]
+            retry_counts[pid] = attempt_idx + 1
             patch_next_retry_at[pid] = now + cooldown
 
     return has_pending
+
+
+def _check_patched_sessions(
+    cd,
+    current_map: dict,
+    patched_pids: dict,
+    patch_next_retry_at: dict,
+    preload_state: dict,
+    translator_hook_sig: dict,
+    translator_retry_after: dict,
+    patch_retry_counts: dict | None = None,
+    session_state: dict | None = None,
+    now_mono: float | None = None,
+    probe_interval_sec: float = _SESSION_HEALTH_PROBE_INTERVAL_SEC,
+) -> list[int]:
+    """Throttled read-only health check (B-07) to invalidate patched PIDs on Lua/account/role reset."""
+    if cd is None or not patched_pids or not hasattr(cd, "frida_eval_lua"):
+        return []
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    sess_map = session_state if session_state is not None else {}
+    invalidated: list[int] = []
+
+    def _invalidate(pid_val: int, pinfo_val: dict, reason_str: str) -> None:
+        patched_pids.pop(pid_val, None)
+        preload_state.pop(pid_val, None)
+        translator_hook_sig.pop(pid_val, None)
+        translator_retry_after.pop(pid_val, None)
+        patch_next_retry_at.pop(pid_val, None)
+        if patch_retry_counts is not None:
+            patch_retry_counts.pop(pid_val, None)
+        sess_map.pop(pid_val, None)
+        invalidated.append(pid_val)
+        lbl = pinfo_val.get("label", pinfo_val.get("exe_name", "Client"))
+        log(f"[!] Session reset detected on {lbl} (PID {pid_val}): {reason_str}. Re-queuing patch.")
+
+    for pid, pinfo in list(patched_pids.items()):
+        cur_info = current_map.get(pid)
+        if cur_info is None:
+            continue
+        role = pinfo.get("role", "farm")
+        if role != cur_info.get("role"):
+            _invalidate(pid, pinfo, "role_changed")
+            continue
+
+        rec = sess_map.setdefault(pid, {})
+        last_probe = float(rec.get("last_probe_at", 0.0) or 0.0)
+        if last_probe > 0.0 and (now - last_probe) < probe_interval_sec:
+            continue
+        rec["last_probe_at"] = now
+
+        if hasattr(cd, "_xlua_loaded") and not cd._xlua_loaded(pid):
+            _invalidate(pid, pinfo, "xlua_unloaded")
+            continue
+
+        try:
+            ok, raw = cd.frida_eval_lua(int(pid), _SESSION_HEALTH_LUA, timeout=3.0, retries=0)
+        except Exception:
+            continue
+        if not ok or not raw:
+            continue
+
+        try:
+            st = json.loads(str(raw))
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(st, dict):
+            continue
+
+        reason = None
+        cur_logged_in = bool(st.get("loggedIn"))
+        cur_uid = str(st.get("uid") or "")
+        cur_scene_id = int(st.get("sceneId") or 0)
+        prev_uid = str(rec.get("uid") or "")
+        prev_logged_in = rec.get("logged_in")
+        prev_scene_id = rec.get("scene_id")
+
+        if st.get("masterPatched") is not True:
+            reason = "lua_reset_or_unpatched"
+        elif role == "farm" and st.get("farmEco") is not True:
+            reason = "farm_eco_reset"
+        elif role == "main" and st.get("farmEco") is True:
+            reason = "farm_to_main_role_mismatch"
+        elif prev_uid and cur_uid and cur_uid != prev_uid:
+            reason = "uid_changed"
+        elif prev_logged_in is True and cur_logged_in is False:
+            reason = "logged_out"
+        elif prev_logged_in is False and cur_logged_in is True:
+            reason = "logged_in_transition"
+        elif prev_scene_id == 0 and cur_scene_id in (1, 2) and not prev_uid:
+            reason = "entered_game_scene"
+
+        if reason:
+            _invalidate(pid, pinfo, reason)
+            continue
+
+        rec["uid"] = cur_uid
+        rec["logged_in"] = cur_logged_in
+        rec["scene_id"] = cur_scene_id
+        rec["server_id"] = int(st.get("serverId") or 0)
+
+    return invalidated
 
 
 def _sync_translator_tick(
@@ -818,6 +958,8 @@ def main():
 
     patched_pids = {}
     patch_next_retry_at = {}
+    patch_retry_counts = {}
+    session_state = {}
     preload_state = {}
     translator_hook_sig = {}
     translator_retry_after = {}
@@ -829,6 +971,8 @@ def main():
     }
     tr_cfg_cache = {}
     idle_since = time.monotonic()
+    last_loop_err_sig = ""
+    last_loop_err_at = 0.0
 
     try:
         while True:
@@ -848,7 +992,22 @@ def main():
                     preload_state,
                     translator_hook_sig,
                     translator_retry_after,
+                    patch_retry_counts=patch_retry_counts,
+                    session_state=session_state,
                 )
+
+                if not once:
+                    _check_patched_sessions(
+                        cd,
+                        current_map,
+                        patched_pids,
+                        patch_next_retry_at,
+                        preload_state,
+                        translator_hook_sig,
+                        translator_retry_after,
+                        patch_retry_counts=patch_retry_counts,
+                        session_state=session_state,
+                    )
 
                 has_pending = _process_pending_client_patches(
                     cd,
@@ -857,6 +1016,7 @@ def main():
                     patch_next_retry_at,
                     preload_state,
                     once=once,
+                    patch_retry_counts=patch_retry_counts,
                 )
 
                 _sync_translator_tick(
@@ -909,7 +1069,18 @@ def main():
                 else:
                     sleep_sec = 5.0 if (time.monotonic() - idle_since) >= 15.0 else 2.5
                 time.sleep(sleep_sec)
-            except Exception:
+            except Exception as exc:
+                now_err = time.monotonic()
+                err_sig = f"{type(exc).__name__}:{exc}"
+                if once or err_sig != last_loop_err_sig or (now_err - last_loop_err_at) >= 30.0:
+                    last_loop_err_sig = err_sig
+                    last_loop_err_at = now_err
+                    tb_frames = " ; ".join(
+                        ln.strip()
+                        for ln in traceback.format_exc().rstrip().splitlines()[:-1]
+                        if ln.strip()
+                    )
+                    log(f"[!] Watcher loop error: {err_sig} | {tb_frames}")
                 if once:
                     break
                 time.sleep(3.0)

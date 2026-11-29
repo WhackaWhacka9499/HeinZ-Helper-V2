@@ -12,7 +12,20 @@ if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
         pass
 
 MASTER_LUA_CODE = r"""
--- Last Z master engine overhaul v8.4 (Live AOI sector reconciliation, zero-ghost HQ/NPC/RSS sync, clean session cache)
+-- Last Z master engine overhaul v8.5 (Eagle-Eye full-map zoom, GPU-instanced HQ/monster proxies, live AOI sector reconciliation)
+if not DataCenter or not SceneManager or not TimerManager or type(TimerManager.GetInstance) ~= "function" or not LuaEntry or not LuaEntry.Player then
+    return "BOOTING_WAIT"
+end
+do
+    local _okTm, _tmInst = pcall(TimerManager.GetInstance, TimerManager)
+    if not _okTm or not _tmInst then
+        return "BOOTING_WAIT"
+    end
+    local _bootUid = tostring(LuaEntry.Player.uid or "")
+    if _bootUid == "" or _bootUid == "0" or _bootUid == "nil" then
+        return "BOOTING_WAIT"
+    end
+end
 
 local function IsNull(o)
     if o == nil then return true end
@@ -139,10 +152,15 @@ _G._MasterAllObjRef = _G._MasterAllObjRef or nil
 _G._MasterNear3DMonsters = _G._MasterNear3DMonsters or {}
 _G._MasterProxyMonsterLabels = _G._MasterProxyMonsterLabels or {}
 _G._MasterProxyMonsters = _G._MasterProxyMonsters or {}
+_G._MasterProxyHQs = _G._MasterProxyHQs or {}
+_G._MasterNear3DHQs = _G._MasterNear3DHQs or {}
+_G._MasterMonsterLevelCache = _G._MasterMonsterLevelCache or {}
 _G._MasterReconcilePass = _G._MasterReconcilePass or nil
 _G._MasterReconcileToken = _G._MasterReconcileToken or 0
 _G._MasterLastResLodCamX = _G._MasterLastResLodCamX or -9999
 _G._MasterLastResLodCamY = _G._MasterLastResLodCamY or -9999
+_G._MasterLastCfgZoom = _G._MasterLastCfgZoom or -9999
+_G._MasterLastScaleZoom = _G._MasterLastScaleZoom or -9999
 
 local _DEFAULT_CACHE_DIR = "./data/cache"
 _G._WorldCacheLoadedOk = _G._WorldCacheLoadedOk or {}
@@ -1273,7 +1291,20 @@ local function GetHysteresisLod(rawLod)
     end
 end
 
+local _camTileCacheFrame = -1
+local _camTileCacheMgr = nil
+local _camTileCacheX, _camTileCacheY = nil, nil
+
+local _camZoomCacheFrame = -1
+local _camZoomCacheVal = nil
+local _camZoomCacheHasCam = false
+
 local function GetActualCameraTilePos(mgr, ws)
+    local timeApi = CS and CS.UnityEngine and CS.UnityEngine.Time
+    local curFrame = timeApi and timeApi.frameCount or nil
+    if curFrame ~= nil and curFrame > 0 and curFrame == _camTileCacheFrame and _camTileCacheMgr == mgr and _camTileCacheX ~= nil and _camTileCacheY ~= nil then
+        return _camTileCacheX, _camTileCacheY
+    end
     local csWorld = CS.SceneManager and CS.SceneManager.World
     if csWorld and not IsNull(csWorld) and SceneUtils and SceneUtils.WorldToTileXZ and ForceChangeScene then
         local ok, wx, wy, wz = pcall(csWorld.GetCurTarget, csWorld)
@@ -1285,6 +1316,12 @@ local function GetActualCameraTilePos(mgr, ws)
             if tx and ty and tx >= 0 and ty >= 0 then
                 _G._lastValidCamX = tx
                 _G._lastValidCamY = ty
+                if curFrame ~= nil and curFrame > 0 then
+                    _camTileCacheFrame = curFrame
+                    _camTileCacheMgr = mgr
+                    _camTileCacheX = tx
+                    _camTileCacheY = ty
+                end
                 return tx, ty
             end
         end
@@ -1301,6 +1338,12 @@ local function GetActualCameraTilePos(mgr, ws)
             if tx and ty and tx >= 0 and ty >= 0 then
                 _G._lastValidCamX = tx
                 _G._lastValidCamY = ty
+                if curFrame ~= nil and curFrame > 0 then
+                    _camTileCacheFrame = curFrame
+                    _camTileCacheMgr = mgr
+                    _camTileCacheX = tx
+                    _camTileCacheY = ty
+                end
                 return tx, ty
             end
         end
@@ -1310,6 +1353,12 @@ local function GetActualCameraTilePos(mgr, ws)
         if tx and ty and tx > 0 and ty > 0 then
             _G._lastValidCamX = tx
             _G._lastValidCamY = ty
+            if curFrame ~= nil and curFrame > 0 then
+                _camTileCacheFrame = curFrame
+                _camTileCacheMgr = mgr
+                _camTileCacheX = tx
+                _camTileCacheY = ty
+            end
             return tx, ty
         end
     end
@@ -1320,6 +1369,78 @@ local function GetActualCameraTilePos(mgr, ws)
         return mgr.reqPos.x, mgr.reqPos.y
     end
     return 500, 500
+end
+
+local function GetCameraZoom(ws, mgr)
+    local timeApi = CS and CS.UnityEngine and CS.UnityEngine.Time
+    local curFrame = timeApi and timeApi.frameCount or nil
+    if curFrame ~= nil and curFrame > 0 and curFrame == _camZoomCacheFrame and _camZoomCacheVal ~= nil then
+        return _camZoomCacheVal, _camZoomCacheHasCam
+    end
+    local z = nil
+    local hasRealCam = false
+    local cam = ws and ws.Camera
+    if cam then
+        if type(cam.GetZoom) == "function" then
+            local okZ, zv = pcall(cam.GetZoom, cam)
+            if okZ and type(zv) == "number" and zv > 0 then z = zv; hasRealCam = true end
+        end
+        if not z and type(cam.GetCamDist) == "function" then
+            local okD, dv = pcall(cam.GetCamDist, cam)
+            if okD and type(dv) == "number" and dv > 0 then z = dv; hasRealCam = true end
+        end
+        if not z and type(cam.GetLodDistance) == "function" then
+            local okL, lv = pcall(cam.GetLodDistance, cam)
+            if okL and type(lv) == "number" and lv > 0 then z = lv; hasRealCam = true end
+        end
+        if not z and type(cam.camZoom) == "number" and cam.camZoom > 0 then
+            z = cam.camZoom; hasRealCam = true
+        elseif not z and cam.touchCamera then
+            local okTcZ, tcZ = pcall(function() return cam.touchCamera.CamZoom or cam.touchCamera.camZoom end)
+            if okTcZ and type(tcZ) == "number" and tcZ > 0 then
+                z = tcZ; hasRealCam = true
+            end
+        end
+    end
+    if not z then
+        local curLod = (mgr and tonumber(mgr.lodLv)) or 4
+        local lodArr = cam and cam.LodArray
+        if type(lodArr) == "table" and tonumber(lodArr[curLod]) then
+            z = tonumber(lodArr[curLod])
+            hasRealCam = (cam ~= nil)
+        else
+            local fallbackLodZoom = { [1]=150, [2]=240, [3]=500, [4]=800, [5]=1200, [6]=2200, [7]=4100, [8]=5000, [9]=6000, [10]=7001 }
+            z = fallbackLodZoom[curLod] or math.max(500, curLod * 650)
+        end
+    end
+    if curFrame ~= nil and curFrame > 0 then
+        _camZoomCacheFrame = curFrame
+        _camZoomCacheVal = z
+        _camZoomCacheHasCam = hasRealCam
+    end
+    return z, hasRealCam
+end
+
+local function ComputeAdaptiveIconScale(baseSize, camZoom)
+    local z = tonumber(camZoom)
+    if type(z) ~= "number" or z ~= z then z = 800 end
+    if z < 150 then
+        z = 150
+    elseif z > 7001 then
+        z = 7001
+    end
+    local mult
+    if z <= 800 then
+        mult = math.max(0.85, (z / 650.0) ^ 0.85)
+    elseif z <= 1200 then
+        mult = 1.19 + (z - 800.0) * (1.80 - 1.19) / 400.0
+    else
+        mult = math.min(14.0, 1.80 + (z - 1200.0) * 0.0013)
+    end
+    local bs = tonumber(baseSize)
+    if type(bs) ~= "number" or bs ~= bs then bs = 1.0 end
+    local s = bs * mult
+    return CS.UnityEngine.Vector3(s, s, 1.0)
 end
 
 local function GetMasterRefCache()
@@ -1499,8 +1620,13 @@ function _G.ApplyLastZWorldMaster()
     end
     pcall(ensureAdjusterReflection, nil)
 
-    local function expandAdjuster(adj)
+    local _expandedAdjusterCache = setmetatable({}, { __mode = "k" })
+
+    local function expandAdjuster(adj, force)
         if not adj or IsNull(adj) then return false end
+        if not force and (_expandedAdjusterCache[adj] or (type(adj) == "table" and adj._masterExpanded == true)) then
+            return true
+        end
         local f = rc.adjSettingsField or ensureAdjusterReflection(adj)
         if not f then return false end
         local arr = f:GetValue(adj)
@@ -1525,11 +1651,12 @@ function _G.ApplyLastZWorldMaster()
                     local tObj = targets[t]
                     if not IsNull(tObj) then
                         local tname = tObj.name
-                        if tname == "ModelGo" or tname == "Model" or tname == "ModelInstance" then
+                        local lowerName = string.lower(tname or "")
+                        if tname == "ModelGo" or tname == "Model" or tname == "ModelInstance" or tname == "PosGo" then
                             llist:Clear()
                             llist:Add(boxedInts[1])
                             llist:Add(boxedInts[2])
-                        elseif tname == "Icon" or tname == "IconHouse" or tname == "IconNormal" or tname == "FarIcon" or tname == "lodSetObj" then
+                        elseif lowerName == "icon" or tname == "IconHouse" or tname == "IconNormal" or tname == "FarIcon" or tname == "lodSetObj" then
                             llist:Clear()
                             for l = 3, 12 do llist:Add(boxedInts[l]) end
                         elseif tname == "NameLabel" or tname == "LevelLabel" or string.find(tname, "Near") or string.find(tname, "ModelHead") or tname == "ModelLabel" or string.find(tname, "Far") or string.find(tname, "IconHead") or tname == "IconLabel" then
@@ -1543,6 +1670,10 @@ function _G.ApplyLastZWorldMaster()
 
         local curLod = GetHysteresisLod((mgr and mgr.lodLv) or 1)
         pcall(adj.UpdateLod, adj, curLod)
+        _expandedAdjusterCache[adj] = true
+        if type(adj) == "table" then
+            adj._masterExpanded = true
+        end
         return true
     end
 
@@ -1551,13 +1682,20 @@ function _G.ApplyLastZWorldMaster()
         WorldPointObject.SetAutoAdjustLod = function(self)
             if old_SetAutoAdjustLod then old_SetAutoAdjustLod(self) end
             if self.adjuster and not IsNull(self.adjuster) then
-                expandAdjuster(self.adjuster)
+                expandAdjuster(self.adjuster, false)
             end
         end
         WorldPointObject.__masterAdjusterHooked = true
     end
 
+    local function _setCullingMode(comp, val)
+        if comp.cullingMode ~= val then
+            comp.cullingMode = val
+        end
+    end
+
     _G._MasterSeenMaterialIds = _G._MasterSeenMaterialIds or {}
+    _G._MasterSeenMaterialIdsPrev = _G._MasterSeenMaterialIdsPrev or {}
     _G._MasterSeenMatCount = _G._MasterSeenMatCount or 0
     local function optimizeInstance(inst)
         if IsNull(inst) then return end
@@ -1569,8 +1707,9 @@ function _G.ApplyLastZWorldMaster()
         if okAnim and animators then
             local cullMode = rc.cullTransform
             for i = 0, animators.Length - 1 do
-                if animators[i].cullingMode ~= cullMode then
-                    animators[i].cullingMode = cullMode
+                local comp = animators[i]
+                if not IsNull(comp) then
+                    pcall(_setCullingMode, comp, cullMode)
                 end
             end
         end
@@ -1578,26 +1717,42 @@ function _G.ApplyLastZWorldMaster()
         if okPart and particles then
             local pPause = rc.particlePause
             for i = 0, particles.Length - 1 do
-                if particles[i].cullingMode ~= pPause then
-                    particles[i].cullingMode = pPause
+                local comp = particles[i]
+                if not IsNull(comp) then
+                    pcall(_setCullingMode, comp, pPause)
                 end
             end
         end
         local okRend, renderers = pcall(inst.GetComponentsInChildren, inst, rc.typeRenderer, true)
         if okRend and renderers then
-            local seenMats = _G._MasterSeenMaterialIds
+            local currMats = _G._MasterSeenMaterialIds
+            local prevMats = _G._MasterSeenMaterialIdsPrev
             for i = 0, renderers.Length - 1 do
                 local sm = renderers[i].sharedMaterial
                 if not IsNull(sm) then
                     local matId = sm.GetInstanceID and sm:GetInstanceID() or nil
-                    if matId == nil or not seenMats[matId] then
+                    local inCurr = (matId ~= nil and currMats[matId] == true)
+                    local inPrev = (matId ~= nil and (not inCurr) and prevMats[matId] == true)
+                    if inPrev then
+                        if (_G._MasterSeenMatCount or 0) >= 2048 then
+                            prevMats = currMats
+                            currMats = {}
+                            _G._MasterSeenMaterialIdsPrev = prevMats
+                            _G._MasterSeenMaterialIds = currMats
+                            _G._MasterSeenMatCount = 0
+                        end
+                        currMats[matId] = true
+                        _G._MasterSeenMatCount = (_G._MasterSeenMatCount or 0) + 1
+                    elseif not inCurr then
                         if matId ~= nil then
-                            if (_G._MasterSeenMatCount or 0) >= 4096 then
-                                seenMats = {}
-                                _G._MasterSeenMaterialIds = seenMats
+                            if (_G._MasterSeenMatCount or 0) >= 2048 then
+                                prevMats = currMats
+                                currMats = {}
+                                _G._MasterSeenMaterialIdsPrev = prevMats
+                                _G._MasterSeenMaterialIds = currMats
                                 _G._MasterSeenMatCount = 0
                             end
-                            seenMats[matId] = true
+                            currMats[matId] = true
                             _G._MasterSeenMatCount = (_G._MasterSeenMatCount or 0) + 1
                         end
                         if not IsNull(sm.shader) then
@@ -1612,6 +1767,219 @@ function _G.ApplyLastZWorldMaster()
                 end
             end
         end
+    end
+
+    -- Raise BuildIconInstanceRenderer LOD_VISIBLE_MAX (7 -> 20) so GPU-instanced icons render up to lodLv=10+
+    local function patchBiirLodCeiling(tbl)
+        if type(tbl) ~= "table" or not debug or not debug.getupvalue or not debug.setupvalue then
+            return 0
+        end
+        local patched = 0
+        for _, mName in ipairs({ "Render", "_AddToBatch" }) do
+            local fn = tbl[mName]
+            if type(fn) == "function" then
+                for uIdx = 1, 20 do
+                    local uName, uVal = debug.getupvalue(fn, uIdx)
+                    if not uName then break end
+                    if uName == "LOD_VISIBLE_MAX" and type(uVal) == "number" and uVal < 12 then
+                        debug.setupvalue(fn, uIdx, 20)
+                        patched = patched + 1
+                    end
+                end
+            end
+        end
+        return patched
+    end
+
+    do
+        local okB, biir = pcall(require, "SlgEngine.DataCenter.WorldPointManager.BuildIconInstanceRenderer")
+        if okB and type(biir) == "table" then
+            patchBiirLodCeiling(biir)
+            if type(_G._class) == "table" and type(_G._class[biir]) == "table" then
+                patchBiirLodCeiling(_G._class[biir])
+            end
+            local bMt = getmetatable(biir)
+            if bMt and type(bMt.__index) == "table" then
+                patchBiirLodCeiling(bMt.__index)
+            end
+        end
+        if mgr and mgr.GetIconRenderer then
+            local okIr, liveIr = pcall(mgr.GetIconRenderer, mgr)
+            if okIr and type(liveIr) == "table" then
+                patchBiirLodCeiling(liveIr)
+                local lMt = getmetatable(liveIr)
+                if lMt and type(lMt.__index) == "table" then
+                    patchBiirLodCeiling(lMt.__index)
+                end
+            end
+        end
+    end
+
+    -- Expand WorldLodManager.maxLodDict & icon templateDict entries up to lod 12 (keeping 3D Model/PosGo at 1..2)
+    do
+        local wlm = DataCenter and DataCenter.WorldLodManager
+        if wlm then
+            if type(wlm.maxLodDict) == "table" then
+                for _, t in ipairs({1001, 1002, 1003, 1004, 1005, 1006, 2001, 2002, 2003, 2008, 3001, 3002, 3003, 5002, 5003, 5004, 5005, 5007, 5008, 5010, 5011, 6000}) do
+                    local curM = tonumber(wlm.maxLodDict[t])
+                    if curM ~= nil and curM < 12 then
+                        wlm.maxLodDict[t] = 12
+                    end
+                end
+            end
+            if type(wlm.templateDict) == "table" then
+                for _, tpl in pairs(wlm.templateDict) do
+                    if type(tpl) == "table" and (tonumber(tpl.lodStart) or 0) >= 3 then
+                        local lp = string.lower(tostring(tpl.path or ""))
+                        if lp == "icon" or lp == "iconhouse" or lp == "iconnormal" or lp == "faricon" then
+                            if (tonumber(tpl.lodEnd) or 0) < 12 then
+                                tpl.lodEnd = 12
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Keep strategic map backdrop (Worldmap_L2_*) and zone boundaries (ZoneRoot) underneath tactical icons
+    local function expandLayerAdjuster(targetGo, curLod)
+        if not targetGo or IsNull(targetGo) then return end
+        local f = rc.adjSettingsField or ensureAdjusterReflection(nil)
+        local lF = rc.adjShowLodsField
+        local boxedInts = rc.boxedInts
+        local function patchAdj(adj)
+            if not adj or IsNull(adj) then return end
+            local fUse = f or ensureAdjusterReflection(adj)
+            local arr = fUse and fUse:GetValue(adj)
+            if not arr or arr.Length == 0 then return end
+            local lFUse = rc.adjShowLodsField or lF
+            if lFUse == nil and arr.GetType then
+                local stype = arr:GetType():GetElementType()
+                if stype then
+                    rc.adjTargetsField = stype:GetField("targets", rc.allFlags) or false
+                    rc.adjShowLodsField = stype:GetField("showLods", rc.allFlags) or false
+                    lFUse = rc.adjShowLodsField
+                end
+            end
+            if lFUse and boxedInts then
+                for si = 0, arr.Length - 1 do
+                    local llist = lFUse:GetValue(arr[si])
+                    if llist then
+                        local has11, has12 = false, false
+                        for j = 0, (llist.Count or 0) - 1 do
+                            local lv = tonumber(llist[j])
+                            if lv == 11 then has11 = true end
+                            if lv == 12 then has12 = true end
+                        end
+                        if not has11 and boxedInts[11] then llist:Add(boxedInts[11]) end
+                        if not has12 and boxedInts[12] then llist:Add(boxedInts[12]) end
+                    end
+                end
+                pcall(adj.UpdateLod, adj, curLod)
+            end
+        end
+        if targetGo.GetComponent then
+            local okC, singleAdj = pcall(targetGo.GetComponent, targetGo, rc.typeAutoAdjustLod)
+            if okC and singleAdj then patchAdj(singleAdj) end
+        end
+        if targetGo.GetComponentsInChildren then
+            local okA, adjs = pcall(targetGo.GetComponentsInChildren, targetGo, rc.typeAutoAdjustLod, true)
+            if okA and adjs then
+                for i = 0, adjs.Length - 1 do
+                    patchAdj(adjs[i])
+                end
+            end
+        end
+    end
+
+    local function stabilizeStrategicMapLayers(force)
+        local curMgr = DataCenter and DataCenter.WorldPointManager
+        if not curMgr or curMgr.isInit ~= true then return false end
+        local bigDone = (_G._MasterBigMapStabilizedMgr == curMgr)
+        local zoneDone = (_G._MasterZoneRootStabilizedMgr == curMgr)
+        if not force and bigDone and zoneDone then
+            return true
+        end
+        local goCls = CS and CS.UnityEngine and CS.UnityEngine.GameObject
+        if not goCls or not goCls.Find then return false end
+        local anyFound = false
+        local bigMapFound = false
+        local zoneRootFound = false
+        local curLod = tonumber(curMgr.lodLv) or 10
+        local function patchOverlayRoot(rootGo, subPrefix, sortOrd, maxQueue)
+            if not rootGo or IsNull(rootGo) then return end
+            anyFound = true
+            expandLayerAdjuster(rootGo, curLod)
+            if not rootGo.GetComponentsInChildren then return end
+            local okR, renderers = pcall(rootGo.GetComponentsInChildren, rootGo, rc.typeRenderer, true)
+            if not okR or not renderers then return end
+            for i = 0, renderers.Length - 1 do
+                local rend = renderers[i]
+                if not IsNull(rend) then
+                    local goName = (rend.gameObject and rend.gameObject.name) or ""
+                    local matchSub = (subPrefix == nil)
+                        or (string.find(goName, subPrefix, 1, true) ~= nil)
+                        or (rend.transform and rend.transform.parent and string.find(rend.transform.parent.name or "", subPrefix, 1, true) ~= nil)
+                    if matchSub then
+                        pcall(function() rend.sortingOrder = sortOrd end)
+                        local mat = rend.sharedMaterial or rend.material
+                        if not IsNull(mat) then
+                            pcall(function()
+                                if (tonumber(mat.renderQueue) or 3000) >= maxQueue then
+                                    mat.renderQueue = maxQueue
+                                end
+                                if mat.HasProperty and mat:HasProperty("_ZWrite") then
+                                    mat:SetInt("_ZWrite", 0)
+                                end
+                            end)
+                        end
+                    end
+                end
+            end
+        end
+        if force or not bigDone then
+            for _, mapName in ipairs({ "WorldBigMap_S4(Clone)/Worldmap_L2_S4", "WorldBigMap_S3(Clone)/Worldmap_L2_S3", "WorldBigMap_S4(Clone)", "WorldBigMap_S3(Clone)", "WorldBigMap_S2(Clone)", "WorldBigMap_S1(Clone)", "WorldBigMap(Clone)" }) do
+                local okF, mapGo = pcall(goCls.Find, mapName)
+                if okF and mapGo and not IsNull(mapGo) then
+                    local prefix = nil
+                    if not string.find(mapName, "/", 1, true) then
+                        prefix = "Worldmap_L2"
+                    end
+                    patchOverlayRoot(mapGo, prefix, -20, 2995)
+                    bigMapFound = true
+                end
+            end
+        end
+        if force or not zoneDone then
+            local okZSub, zoneSubGo = pcall(goCls.Find, "ZoneMapRoot(Clone)/ZoneRoot")
+            if okZSub and zoneSubGo and not IsNull(zoneSubGo) then
+                patchOverlayRoot(zoneSubGo, nil, -10, 2998)
+                zoneRootFound = true
+            end
+            local okZ, zoneGo = pcall(goCls.Find, "ZoneMapRoot(Clone)")
+            if okZ and zoneGo and not IsNull(zoneGo) then
+                local zrTr = zoneGo.transform and zoneGo.transform.Find and zoneGo.transform:Find("ZoneRoot")
+                if zrTr and not IsNull(zrTr) and zrTr.gameObject then
+                    patchOverlayRoot(zrTr.gameObject, nil, -10, 2998)
+                    zoneRootFound = true
+                else
+                    patchOverlayRoot(zoneGo, "ZoneRoot", -10, 2998)
+                    zoneRootFound = true
+                end
+            end
+        end
+        if bigMapFound then
+            _G._MasterBigMapStabilizedMgr = curMgr
+        end
+        if zoneRootFound then
+            _G._MasterZoneRootStabilizedMgr = curMgr
+        end
+        return anyFound
+    end
+    _G._MasterStabilizeStrategicMapLayers = stabilizeStrategicMapLayers
+    if mgr and mgr.isInit == true and (tonumber(mgr.lodLv) or 0) >= 5 then
+        pcall(stabilizeStrategicMapLayers, false)
     end
 
     -- Resource nodes overhaul
@@ -1630,9 +1998,9 @@ function _G.ApplyLastZWorldMaster()
 
     -- Monster GPU-instanced proxy configuration (pType == 4 zoomed-out / distant rendering)
     local MONSTER_LOD_ICON = {
-        ZOMBIE = "Assets/Main/Sprites/LodIcon/monster.png",
-        BOOMER = "Assets/Main/Sprites/LodIcon/G_Sj_iocnboss_1.png",
-        BOSS   = "Assets/Main/Sprites/LodIcon/UIworld_img_boss.png",
+        ZOMBIE = "Assets/Main/Sprites/LodIcon/shachong.png",
+        BOOMER = "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_02.png",
+        BOSS   = "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_03.png",
     }
     local MONSTER_ICON_CFG = {
         offset = CS.UnityEngine.Vector3(0, 1.6, 0),
@@ -1647,6 +2015,47 @@ function _G.ApplyLastZWorldMaster()
         scale  = CS.UnityEngine.Vector3(1.0, 1.0, 1.0),
     }
 
+    -- Far-HQ GPU-instanced proxy configuration (pType == 6 zoomed-out / distant rendering)
+    local HQ_LOD_ICON = {
+        SELF    = "Assets/Main/Sprites/LodIcon/G_chengshisuolue_02.png",
+        ALLY    = "Assets/Main/Sprites/LodIcon/G_chengshisuolue_03.png",
+        ENEMY   = "Assets/Main/Sprites/LodIcon/G_chengshisuolue_05.png",
+        NEUTRAL = "Assets/Main/Sprites/LodIcon/G_chengshisuolue_01.png",
+        SHIELD  = "Assets/Main/Sprites/LodIcon/map_huzhao.png",
+    }
+    local HQ_ICON_CFG = {
+        offset = CS.UnityEngine.Vector3(0, 1.8, 0),
+        scale  = CS.UnityEngine.Vector3(2.6, 2.6, 1.0),
+    }
+    local HQ_SHIELD_CFG = {
+        offset = CS.UnityEngine.Vector3(0, 2.15, 0),
+        scale  = CS.UnityEngine.Vector3(3.2, 3.2, 1.0),
+    }
+    _G._MasterDynamicIconConfigs = {
+        RESOURCE = RESOURCE_ICON_CFG,
+        MONSTER  = MONSTER_ICON_CFG,
+        BOSS     = MONSTER_BOSS_CFG,
+        HQ       = HQ_ICON_CFG,
+        SHIELD   = HQ_SHIELD_CFG,
+    }
+
+    local function RefreshDynamicIconConfigs(camZoom, force)
+        local z = tonumber(camZoom) or GetCameraZoom(SceneManager and SceneManager.World, mgr)
+        if type(z) ~= "number" or z ~= z then z = 800 end
+        if not force and math.abs(z - (_G._MasterLastCfgZoom or -9999)) < 80 then
+            return false
+        end
+        _G._MasterLastCfgZoom = z
+        RESOURCE_ICON_CFG.scale = ComputeAdaptiveIconScale(2.7, z)
+        MONSTER_ICON_CFG.scale  = ComputeAdaptiveIconScale(2.2, z)
+        MONSTER_BOSS_CFG.scale  = ComputeAdaptiveIconScale(3.0, z)
+        HQ_ICON_CFG.scale       = ComputeAdaptiveIconScale(2.6, z)
+        HQ_SHIELD_CFG.scale     = ComputeAdaptiveIconScale(3.2, z)
+        return true
+    end
+    _G._MasterRefreshDynamicIconConfigs = RefreshDynamicIconConfigs
+    pcall(RefreshDynamicIconConfigs, GetCameraZoom(ws, mgr), true)
+
     local _MonsterFallbackBatch = _G._MasterMonsterFallbackBatch
     if not _MonsterFallbackBatch then
         _MonsterFallbackBatch = {
@@ -1660,10 +2069,15 @@ function _G.ApplyLastZWorldMaster()
             hookedCamera = false,
         }
         _G._MasterMonsterFallbackBatch = _MonsterFallbackBatch
+    elseif _MonsterFallbackBatch.mat then
+        pcall(function() _MonsterFallbackBatch.mat.renderQueue = 4002 end)
     end
 
     local function _ensureFallbackAssets()
         local fb = _MonsterFallbackBatch
+        if fb.mat then
+            pcall(function() fb.mat.renderQueue = 4002 end)
+        end
         if fb.mesh and fb.mat then return true end
         local ue = CS and CS.UnityEngine
         if not ue or not ue.Mesh or not ue.Material or not ue.Shader or not ue.Graphics then
@@ -1693,6 +2107,7 @@ function _G.ApplyLastZWorldMaster()
                 if shader then
                     local mat = ue.Material(shader)
                     mat.enableInstancing = true
+                    pcall(function() mat.renderQueue = 4002 end)
                     if ue.Color then
                         pcall(function() mat.color = ue.Color(0.95, 0.35, 0.25, 0.9) end)
                     end
@@ -1863,8 +2278,27 @@ function _G.ApplyLastZWorldMaster()
                 self.iconHandle = iconRenderer:AddIcon(self.cachedWorldPos, path, cfg)
                 self.iconPath = path
             elseif forceAll or self.iconPath ~= path then
-                self.iconHandle = iconRenderer:UpdateIcon(self.iconHandle, self.cachedWorldPos, path, cfg)
+                if forceAll and iconRenderer.RemoveIcon then
+                    pcall(iconRenderer.RemoveIcon, iconRenderer, self.iconHandle)
+                    self.iconHandle = iconRenderer:AddIcon(self.cachedWorldPos, path, cfg)
+                else
+                    self.iconHandle = iconRenderer:UpdateIcon(self.iconHandle, self.cachedWorldPos, path, cfg)
+                end
                 self.iconPath = path
+            end
+            if self.pointIndex and self.iconHandle ~= nil then
+                _G._MasterResInstancedObjs = _G._MasterResInstancedObjs or {}
+                _G._MasterResInstancedObjs[self.pointIndex] = self
+            end
+        end
+        if type(wroi.DestroyInstancedFarIcon) == "function" then
+            local origDestroyFar = wroi._origDestroyInstancedFarIcon or wroi.DestroyInstancedFarIcon
+            wroi._origDestroyInstancedFarIcon = origDestroyFar
+            wroi.DestroyInstancedFarIcon = function(self, ...)
+                if self.pointIndex and _G._MasterResInstancedObjs then
+                    _G._MasterResInstancedObjs[self.pointIndex] = nil
+                end
+                return origDestroyFar(self, ...)
             end
         end
     end
@@ -1936,7 +2370,12 @@ function _G.ApplyLastZWorldMaster()
                 self.iconHandle = iconRenderer:AddIcon(self.cachedWorldPos, path, cfg)
                 self.iconPath = path
             elseif forceAll or self.iconPath ~= path then
-                self.iconHandle = iconRenderer:UpdateIcon(self.iconHandle, self.cachedWorldPos, path, cfg)
+                if forceAll and iconRenderer.RemoveIcon then
+                    pcall(iconRenderer.RemoveIcon, iconRenderer, self.iconHandle)
+                    self.iconHandle = iconRenderer:AddIcon(self.cachedWorldPos, path, cfg)
+                else
+                    self.iconHandle = iconRenderer:UpdateIcon(self.iconHandle, self.cachedWorldPos, path, cfg)
+                end
                 self.iconPath = path
             end
         end
@@ -2020,7 +2459,7 @@ function _G.ApplyLastZWorldMaster()
                     self.adjuster = self.gameObject:GetComponent(rc.typeAutoAdjustLod)
                 end
                 if self.adjuster and not IsNull(self.adjuster) then
-                    expandAdjuster(self.adjuster)
+                    expandAdjuster(self.adjuster, false)
                     self.adjuster:UpdateLod((mgr and mgr.lodLv) or 1)
                 end
                 if info then pcall(self.SetBuildIconColor, self, info) end
@@ -2039,15 +2478,152 @@ function _G.ApplyLastZWorldMaster()
                 end
             end
 
+            local function resolveHqIconPathAndShield(info)
+                local bi = info and info.buildInfo
+                local iconPath = HQ_LOD_ICON.NEUTRAL
+                local ownerUid = ""
+                local aid = ""
+                if bi then
+                    if bi.ownerUid ~= nil then ownerUid = tostring(bi.ownerUid) end
+                    if bi.allianceId ~= nil then aid = tostring(bi.allianceId) end
+                end
+                if ownerUid == "" and info then
+                    if info.ownerUid ~= nil then ownerUid = tostring(info.ownerUid) end
+                    if info.playerInfo and info.playerInfo.uid ~= nil then ownerUid = tostring(info.playerInfo.uid) end
+                end
+                local p = LuaEntry and LuaEntry.Player
+                local myUid = (p and p.uid ~= nil) and tostring(p.uid) or ""
+                local myAid = ""
+                if p and p.allianceId ~= nil and tostring(p.allianceId) ~= "" then
+                    myAid = tostring(p.allianceId)
+                elseif DataCenter and DataCenter.AllianceManager and DataCenter.AllianceManager.GetAllianceId then
+                    local okA, aVal = pcall(DataCenter.AllianceManager.GetAllianceId, DataCenter.AllianceManager)
+                    if okA and aVal ~= nil then myAid = tostring(aVal) end
+                end
+                local resolvedCityType = nil
+                local okHli, hliMod = pcall(require, "SlgEngine.DataCenter.WorldPointManager.HighLodIconUtil")
+                if okHli and hliMod and type(hliMod.ResolveCityLodType) == "function" and info then
+                    local okRt, rt = pcall(hliMod.ResolveCityLodType, info)
+                    if okRt and tonumber(rt) then resolvedCityType = tonumber(rt) end
+                end
+                if (myUid ~= "" and ownerUid == myUid) or resolvedCityType == 1001 then
+                    iconPath = HQ_LOD_ICON.SELF
+                elseif (myAid ~= "" and aid ~= "" and aid == myAid) or resolvedCityType == 1002 then
+                    iconPath = HQ_LOD_ICON.ALLY
+                elseif aid ~= "" then
+                    iconPath = HQ_LOD_ICON.ENEMY
+                else
+                    if p and p.GetSelfServerId then
+                        local okS, valS = pcall(p.GetSelfServerId, p)
+                        if okS and valS ~= nil then
+                            local mySid = tonumber(valS)
+                            local hqSid = bi and tonumber(bi.serverId or 0) or 0
+                            if mySid and hqSid > 0 and mySid ~= hqSid then
+                                iconPath = HQ_LOD_ICON.ENEMY
+                            end
+                        end
+                    end
+                end
+                local protectEnd = (bi and tonumber(bi.protectEndTime or 0)) or 0
+                local hasShield = (protectEnd > 0 and protectEnd > os.time())
+                return iconPath, hasShield
+            end
+
+            local function isPlayerHqPoint(self, info)
+                local pType = (info and (info.pointType or info.PointType)) or self.pointType
+                if pType == 6 then return true end
+                local bi = info and info.buildInfo
+                local bid = bi and (bi.buildId or bi.itemId)
+                return bid == 400000
+            end
+
+            wbo._ClearProxyVisual = function(self)
+                local ir = mgr and mgr.GetIconRenderer and mgr:GetIconRenderer()
+                if self._proxyIconHandle ~= nil then
+                    if ir and ir.RemoveIcon then pcall(ir.RemoveIcon, ir, self._proxyIconHandle) end
+                    self._proxyIconHandle = nil
+                    self._proxyIconPath = nil
+                end
+                if self._proxyShieldHandle ~= nil then
+                    if ir and ir.RemoveIcon then pcall(ir.RemoveIcon, ir, self._proxyShieldHandle) end
+                    self._proxyShieldHandle = nil
+                end
+                if self.pointIndex ~= nil and _G._MasterProxyHQs then
+                    _G._MasterProxyHQs[self.pointIndex] = nil
+                end
+            end
+
+            wbo._EnsureProxyVisual = function(self, info, forceRescale)
+                local pIdx = self.pointIndex
+                if not pIdx or pIdx <= 0 then return end
+                local toggles = _G._MasterToggles
+                if toggles and (toggles.masterEnabled == false or toggles.showHQs == false) then
+                    self:_ClearProxyVisual()
+                    self._isProxyMode = true
+                    return
+                end
+                info = info or (mgr and mgr.GetPointInfo and mgr:GetPointInfo(pIdx))
+                if nil == self.cachedWorldPos and SceneUtils and SceneUtils.TileIndexToWorld and ForceChangeScene then
+                    self.cachedWorldPos = SceneUtils.TileIndexToWorld(pIdx, ForceChangeScene.World)
+                end
+                if nil == self.cachedWorldPos then return end
+                local ir = mgr and mgr.GetIconRenderer and mgr:GetIconRenderer()
+                if not ir or not ir.AddIcon then return end
+
+                local iconPath, hasShield = resolveHqIconPathAndShield(info)
+                if self._proxyIconHandle == nil then
+                    local okAdd, handle = pcall(ir.AddIcon, ir, self.cachedWorldPos, iconPath, HQ_ICON_CFG)
+                    if okAdd and handle ~= nil then
+                        self._proxyIconHandle = handle
+                        self._proxyIconPath = iconPath
+                    end
+                elseif forceRescale then
+                    if ir.RemoveIcon then pcall(ir.RemoveIcon, ir, self._proxyIconHandle) end
+                    self._proxyIconHandle = nil
+                    local okAdd, handle = pcall(ir.AddIcon, ir, self.cachedWorldPos, iconPath, HQ_ICON_CFG)
+                    if okAdd and handle ~= nil then
+                        self._proxyIconHandle = handle
+                        self._proxyIconPath = iconPath
+                    end
+                elseif self._proxyIconPath ~= iconPath and ir.UpdateIcon then
+                    local okUpd, handle = pcall(ir.UpdateIcon, ir, self._proxyIconHandle, self.cachedWorldPos, iconPath, HQ_ICON_CFG)
+                    if okUpd then
+                        if handle ~= nil then self._proxyIconHandle = handle end
+                        self._proxyIconPath = iconPath
+                    end
+                end
+
+                if hasShield then
+                    if self._proxyShieldHandle == nil then
+                        local okSh, shHandle = pcall(ir.AddIcon, ir, self.cachedWorldPos, HQ_LOD_ICON.SHIELD, HQ_SHIELD_CFG)
+                        if okSh and shHandle ~= nil then
+                            self._proxyShieldHandle = shHandle
+                        end
+                    elseif forceRescale then
+                        if ir.RemoveIcon then pcall(ir.RemoveIcon, ir, self._proxyShieldHandle) end
+                        self._proxyShieldHandle = nil
+                        local okSh, shHandle = pcall(ir.AddIcon, ir, self.cachedWorldPos, HQ_LOD_ICON.SHIELD, HQ_SHIELD_CFG)
+                        if okSh and shHandle ~= nil then
+                            self._proxyShieldHandle = shHandle
+                        end
+                    end
+                elseif self._proxyShieldHandle ~= nil then
+                    if ir.RemoveIcon then pcall(ir.RemoveIcon, ir, self._proxyShieldHandle) end
+                    self._proxyShieldHandle = nil
+                end
+
+                self._isProxyMode = true
+                if _G._MasterProxyHQs then _G._MasterProxyHQs[pIdx] = self end
+                if _G._MasterNear3DHQs then _G._MasterNear3DHQs[pIdx] = nil end
+            end
+
             if type(wbo.CreateMain) == "function" then
                 local origCreateMain = wbo._origCreateMain or wbo.CreateMain
                 wbo._origCreateMain = origCreateMain
                 wbo.CreateMain = function(self, info, ...)
                     local curLod = (mgr and mgr.lodLv) or 1
-                    if curLod >= 3 then
-                        return
-                    end
-                    if self.pointIndex then
+                    local isNear = (curLod <= 2)
+                    if isNear and self.pointIndex then
                         local px = self._cachedTileX
                         local py = self._cachedTileY
                         if not px or not py then
@@ -2057,9 +2633,24 @@ function _G.ApplyLastZWorldMaster()
                         end
                         local camX, camY = GetActualCameraTilePos(mgr, SceneManager and SceneManager.World)
                         if math.abs(px - camX) > 110 or math.abs(py - camY) > 110 then
-                            return
+                            isNear = false
                         end
                     end
+                    info = info or (mgr and mgr.GetPointInfo and self.pointIndex and mgr:GetPointInfo(self.pointIndex))
+                    if isNear then
+                        self:_ClearProxyVisual()
+                        self._isProxyMode = false
+                        self._masterMainCreated = true
+                        if self.pointIndex and _G._MasterNear3DHQs then
+                            _G._MasterNear3DHQs[self.pointIndex] = self
+                        end
+                        return origCreateMain(self, info, ...)
+                    end
+                    if isPlayerHqPoint(self, info) then
+                        self:_EnsureProxyVisual(info, false)
+                        return
+                    end
+                    self._masterMainCreated = true
                     return origCreateMain(self, info, ...)
                 end
             end
@@ -2071,9 +2662,12 @@ function _G.ApplyLastZWorldMaster()
             local origSetProtectRenderVisible = wbo.SetProtectRenderVisible
             wbo.SetProtectRenderVisible = function(self, isVisible)
                 local info = mgr and mgr:GetPointInfo(self.pointIndex)
+                if self._isProxyMode and self._EnsureProxyVisual then
+                    pcall(self._EnsureProxyVisual, self, info, false)
+                end
                 local bi = info and info.buildInfo
-                local protectEnd = bi and bi.protectEndTime
-                local hasShield = (protectEnd ~= nil and protectEnd > 0) and (protectEnd > os.time())
+                local protectEnd = tonumber(bi and bi.protectEndTime) or 0
+                local hasShield = (protectEnd > 0) and (protectEnd > os.time())
 
                 if hasShield then
                     if origSetProtectRenderVisible then pcall(origSetProtectRenderVisible, self, true) end
@@ -2112,10 +2706,6 @@ function _G.ApplyLastZWorldMaster()
 
             local function fastBuildLodChange(self, lod)
                 local oldLod = self.lodLv or 0
-                if oldLod == lod then return end
-                self.lodLv = lod
-                if lod >= 3 and oldLod >= 3 then return end
-
                 local px = self._cachedTileX
                 local py = self._cachedTileY
                 if not px or not py then
@@ -2124,9 +2714,47 @@ function _G.ApplyLastZWorldMaster()
                     self._cachedTileY = py
                 end
                 local camX, camY = GetActualCameraTilePos(mgr, SceneManager and SceneManager.World)
-                local wasNear = oldLod <= 2 and math.abs(px - camX) <= 110 and math.abs(py - camY) <= 110
-                local isNear = lod <= 2 and math.abs(px - camX) <= 110 and math.abs(py - camY) <= 110
-                if wasNear == isNear and oldLod >= 3 and lod >= 3 then return end
+                local isNear = (lod <= 2) and math.abs(px - camX) <= 110 and math.abs(py - camY) <= 110
+                local info = mgr and mgr:GetPointInfo(self.pointIndex)
+                local isHq = isPlayerHqPoint(self, info)
+                local shouldProxy = (not isNear) and isHq
+
+                if oldLod == lod and self._isProxyMode ~= nil then
+                    if not isHq then
+                        return
+                    end
+                    if self._isProxyMode == shouldProxy then
+                        if shouldProxy or (self.instance and self._masterMainCreated ~= false) then
+                            return
+                        end
+                    end
+                end
+                self.lodLv = lod
+
+                if shouldProxy then
+                    if self._isProxyMode and oldLod >= 3 and lod >= 3 then
+                        return
+                    end
+                    if self.gameObject and not IsNull(self.gameObject) and self.gameObject.SetActive then
+                        pcall(self.gameObject.SetActive, self.gameObject, false)
+                    end
+                    if self.pointIndex and _G._MasterNear3DHQs then
+                        _G._MasterNear3DHQs[self.pointIndex] = nil
+                    end
+                    self:_EnsureProxyVisual(info, false)
+                    return
+                end
+
+                if self._isProxyMode then
+                    self:_ClearProxyVisual()
+                    self._isProxyMode = false
+                end
+                if isNear and self.pointIndex and _G._MasterNear3DHQs then
+                    _G._MasterNear3DHQs[self.pointIndex] = self
+                end
+                if self.gameObject and not IsNull(self.gameObject) and self.gameObject.SetActive then
+                    pcall(self.gameObject.SetActive, self.gameObject, true)
+                end
 
                 if not self.adjuster and self.gameObject and not IsNull(self.gameObject) then
                     self.adjuster = self.gameObject:GetComponent(typeof(CS.AutoAdjustLod))
@@ -2135,18 +2763,39 @@ function _G.ApplyLastZWorldMaster()
                     self.adjuster:UpdateLod(lod)
                 end
 
-                local info = mgr and mgr:GetPointInfo(self.pointIndex)
                 if info and self.CheckShowEffect then
                     pcall(self.CheckShowEffect, self, info, lod)
                 end
-                if isNear and not self.instance and self.CreateMain then
+                if isNear and self.CreateMain and (not self.instance or not self._masterMainCreated) then
                     pcall(self.CreateMain, self, info)
                 end
             end
+
+            local origWboDestroy = wbo._origDestroy or wbo.Destroy
+            wbo._origDestroy = origWboDestroy
+            wbo.Destroy = function(self, ...)
+                if self._ClearProxyVisual then
+                    pcall(self._ClearProxyVisual, self)
+                end
+                if self.pointIndex ~= nil then
+                    if _G._MasterProxyHQs then _G._MasterProxyHQs[self.pointIndex] = nil end
+                    if _G._MasterNear3DHQs then _G._MasterNear3DHQs[self.pointIndex] = nil end
+                end
+                self._isProxyMode = nil
+                self._masterMainCreated = nil
+                if origWboDestroy then
+                    return origWboDestroy(self, ...)
+                end
+            end
+
             wbo.LodChange = fastBuildLodChange
             local wboMt = getmetatable(wbo)
             if wboMt and type(wboMt.__index) == "table" then
                 wboMt.__index.LodChange = fastBuildLodChange
+                wboMt.__index.CreateMain = wbo.CreateMain
+                wboMt.__index.Destroy = wbo.Destroy
+                wboMt.__index._EnsureProxyVisual = wbo._EnsureProxyVisual
+                wboMt.__index._ClearProxyVisual = wbo._ClearProxyVisual
             end
         end
     end
@@ -2260,9 +2909,40 @@ function _G.ApplyLastZWorldMaster()
             return "PROXY"
         end
 
-        wmo._EnsureProxyVisual = function(self, info)
+        wmo._EnsureProxyVisual = function(self, info, forceRescale)
             local pIdx = self.pointIndex
             if not pIdx or pIdx <= 0 then return end
+            info = info or (mgr and mgr.GetPointInfo and mgr:GetPointInfo(pIdx))
+            local toggles = _G._MasterToggles
+            if toggles then
+                local hiddenByToggle = false
+                if toggles.masterEnabled == false then
+                    local px = self._cachedTileX
+                    local py = self._cachedTileY
+                    if not px or not py then
+                        px, py = FastIndexToXY(pIdx)
+                        self._cachedTileX = px
+                        self._cachedTileY = py
+                    end
+                    local camX, camY = GetActualCameraTilePos(mgr, SceneManager and SceneManager.World)
+                    if math.max(math.abs(px - camX), math.abs(py - camY)) > 48 then
+                        hiddenByToggle = true
+                    end
+                end
+                if not hiddenByToggle then
+                    local tCat = GetMonsterCategory({ pointInfo = info, _parsedExtra = self.monsterInfo })
+                    if (tCat == "BOOMER" or tCat == "BOSS") and toggles.showBoomers == false then
+                        hiddenByToggle = true
+                    elseif tCat == "ZOMBIE" and toggles.showZombies == false then
+                        hiddenByToggle = true
+                    end
+                end
+                if hiddenByToggle then
+                    self:_ClearProxyVisual()
+                    self._isProxyMode = true
+                    return
+                end
+            end
             if _G._MasterProxyMonsters then
                 if self._isProxyMode then
                     _G._MasterProxyMonsters[pIdx] = self
@@ -2270,7 +2950,6 @@ function _G.ApplyLastZWorldMaster()
                     _G._MasterProxyMonsters[pIdx] = nil
                 end
             end
-            info = info or (mgr and mgr.GetPointInfo and mgr:GetPointInfo(pIdx))
             if nil == self.cachedWorldPos and SceneUtils and SceneUtils.TileIndexToWorld and ForceChangeScene then
                 self.cachedWorldPos = SceneUtils.TileIndexToWorld(pIdx, ForceChangeScene.World)
             end
@@ -2294,12 +2973,50 @@ function _G.ApplyLastZWorldMaster()
 
             local ir = mgr and mgr.GetIconRenderer and mgr:GetIconRenderer()
             if ir and ir.AddIcon then
+                local function isIconReadyInRenderer(renderer, handleVal, iconPath)
+                    local atlas = renderer.atlas
+                    local hasAtlas = (type(atlas) == "table")
+                    local hasAtlasHandles = (type(renderer.atlasHandles) == "table")
+                    if handleVal ~= nil and hasAtlasHandles and renderer.atlasHandles[handleVal] ~= nil then
+                        if not hasAtlas or atlas.ready == true then
+                            return true
+                        end
+                    end
+                    local batches = renderer.batches
+                    if type(batches) == "table" then
+                        local batch = batches[iconPath]
+                        return (batch ~= nil and batch.ready == true)
+                    end
+                    if hasAtlas or hasAtlasHandles then
+                        return false
+                    end
+                    return true
+                end
                 if self._proxyIconHandle == nil then
                     local okAdd, handle = pcall(ir.AddIcon, ir, self.cachedWorldPos, path, cfg)
                     if okAdd and handle ~= nil then
                         self._proxyIconHandle = handle
                         self._proxyIconPath = path
-                        _MonsterFallbackBatch.Remove(pIdx)
+                        if isIconReadyInRenderer(ir, handle, path) then
+                            _MonsterFallbackBatch.Remove(pIdx)
+                        else
+                            _MonsterFallbackBatch.Set(pIdx, self.cachedWorldPos, cfg)
+                        end
+                    else
+                        _MonsterFallbackBatch.Set(pIdx, self.cachedWorldPos, cfg)
+                    end
+                elseif forceRescale then
+                    if ir.RemoveIcon then pcall(ir.RemoveIcon, ir, self._proxyIconHandle) end
+                    self._proxyIconHandle = nil
+                    local okAdd, handle = pcall(ir.AddIcon, ir, self.cachedWorldPos, path, cfg)
+                    if okAdd and handle ~= nil then
+                        self._proxyIconHandle = handle
+                        self._proxyIconPath = path
+                        if isIconReadyInRenderer(ir, handle, path) then
+                            _MonsterFallbackBatch.Remove(pIdx)
+                        else
+                            _MonsterFallbackBatch.Set(pIdx, self.cachedWorldPos, cfg)
+                        end
                     else
                         _MonsterFallbackBatch.Set(pIdx, self.cachedWorldPos, cfg)
                     end
@@ -2310,7 +3027,14 @@ function _G.ApplyLastZWorldMaster()
                             self._proxyIconHandle = handle
                         end
                         self._proxyIconPath = path
+                        if isIconReadyInRenderer(ir, self._proxyIconHandle, path) then
+                            _MonsterFallbackBatch.Remove(pIdx)
+                        else
+                            _MonsterFallbackBatch.Set(pIdx, self.cachedWorldPos, cfg)
+                        end
                     end
+                elseif isIconReadyInRenderer(ir, self._proxyIconHandle, self._proxyIconPath or path) then
+                    _MonsterFallbackBatch.Remove(pIdx)
                 end
             else
                 _MonsterFallbackBatch.Set(pIdx, self.cachedWorldPos, cfg)
@@ -2319,11 +3043,23 @@ function _G.ApplyLastZWorldMaster()
             local curLod = (mgr and mgr.lodLv) or 1
             local lr = mgr and mgr.GetLabelRenderer and mgr:GetLabelRenderer()
             if curLod <= 4 and mi and mi.monsterId then
-                local mtm = DataCenter and DataCenter.MonsterTemplateManager
-                if mtm and mtm.GetTableValue then
-                    local okLv, lvVal = pcall(mtm.GetTableValue, mtm, mi.monsterId, "level")
-                    if okLv and lvVal ~= nil then
-                        self.monsterLevel = tonumber(lvVal) or self.monsterLevel or 1
+                local mId = mi.monsterId
+                local cachedLv = _G._MasterMonsterLevelCache and _G._MasterMonsterLevelCache[mId]
+                if cachedLv ~= nil then
+                    self.monsterLevel = cachedLv
+                else
+                    local mtm = DataCenter and DataCenter.MonsterTemplateManager
+                    if mtm and mtm.GetTableValue then
+                        local okLv, lvVal = pcall(mtm.GetTableValue, mtm, mId, "level")
+                        if okLv and lvVal ~= nil then
+                            local numLv = tonumber(lvVal)
+                            if numLv then
+                                if _G._MasterMonsterLevelCache then
+                                    _G._MasterMonsterLevelCache[mId] = numLv
+                                end
+                                self.monsterLevel = numLv
+                            end
+                        end
                     end
                 end
                 local lvNum = tonumber(self.monsterLevel or 1) or 1
@@ -2589,8 +3325,8 @@ function _G.ApplyLastZWorldMaster()
 
     -- Preserve click-to-inspect/attack on GPU-instanced proxied monsters
     local ok_wim, wim = pcall(require, "Scene.WorldScene.SubModule.WorldInputManager")
-    if ok_wim and wim and not wim.__masterClickHooked then
-        wim.__masterClickHooked = true
+    if ok_wim and wim and wim.__masterClickHooked ~= "v8.5b" then
+        wim.__masterClickHooked = "v8.5b"
         local _resolvedInClick = nil
         local _lastInputClickArg1 = nil
         local _lastInputClickArg2 = nil
@@ -2631,6 +3367,14 @@ function _G.ApplyLastZWorldMaster()
             local obj = curMgr.allObj and curMgr.allObj[mainIdx]
             if obj and obj._isProxyMode then
                 return mainIdx, obj
+            end
+            local proxyHq = _G._MasterProxyHQs and _G._MasterProxyHQs[mainIdx]
+            if proxyHq then
+                return mainIdx, proxyHq
+            end
+            local proxyMon = _G._MasterProxyMonsters and _G._MasterProxyMonsters[mainIdx]
+            if proxyMon then
+                return mainIdx, proxyMon
             end
             return nil
         end
@@ -2700,12 +3444,33 @@ function _G.ApplyLastZWorldMaster()
             end
         end
 
+        if type(wim.GetHighLodIconCity) == "function" then
+            local origGetHighCity = wim._origGetHighLodIconCity or wim.GetHighLodIconCity
+            wim._origGetHighLodIconCity = origGetHighCity
+            wim.GetHighLodIconCity = function(self, posOrIdx, ...)
+                local okOrig, idx = pcall(origGetHighCity, self, posOrIdx, ...)
+                if okOrig and idx ~= nil and idx ~= 0 then
+                    return idx
+                end
+                local proxyIdx, proxyObj = resolveProxyMonsterClick(posOrIdx)
+                if proxyIdx and (
+                    (_G._MasterProxyHQs and _G._MasterProxyHQs[proxyIdx] ~= nil)
+                    or (proxyObj and ((proxyObj._class_type and proxyObj._class_type.__cname) == "WorldBuildObject" or proxyObj.pointType == 6))
+                ) then
+                    _resolvedInClick = proxyIdx
+                    return proxyIdx
+                end
+                if okOrig then return idx end
+                return nil
+            end
+        end
+
         if type(wim.GetInstancedBuildingClickIndex) == "function" then
             local origGetIdx = wim._origGetInstancedBuildingClickIndex or wim.GetInstancedBuildingClickIndex
             wim._origGetInstancedBuildingClickIndex = origGetIdx
             wim.GetInstancedBuildingClickIndex = function(self, posOrIdx, ...)
-                local idx = origGetIdx(self, posOrIdx, ...)
-                if idx ~= nil and idx ~= 0 then
+                local okOrig, idx = pcall(origGetIdx, self, posOrIdx, ...)
+                if okOrig and idx ~= nil and idx ~= 0 then
                     return idx
                 end
                 local proxyIdx = resolveProxyMonsterClick(posOrIdx)
@@ -2713,7 +3478,8 @@ function _G.ApplyLastZWorldMaster()
                     _resolvedInClick = proxyIdx
                     return proxyIdx
                 end
-                return idx
+                if okOrig then return idx end
+                return nil
             end
         end
 
@@ -2726,6 +3492,16 @@ function _G.ApplyLastZWorldMaster()
                 local wasResolvedByGetIdx = (_resolvedInClick ~= nil)
                 _resolvedInClick = nil
                 if not okCall then
+                    if type(optTileIdx) == "number" then
+                        local proxyIdx = resolveProxyMonsterClick(optTileIdx)
+                        if proxyIdx then
+                            local okClick, clickRes = invokeUIOnClickWorld(proxyIdx)
+                            if okClick and clickRes ~= nil then
+                                return clickRes
+                            end
+                            return okClick
+                        end
+                    end
                     error(res)
                 end
                 if (res == nil or res == false) and not wasResolvedByGetIdx then
@@ -2905,15 +3681,15 @@ function _G.ApplyLastZWorldMaster()
     local _oorCamX, _oorCamY = 500, 500
     mgr.IsOutOfRange2 = function(self, x, y, minX, maxX, minY, maxY)
         if x and y then
+            local f = CS and CS.UnityEngine and CS.UnityEngine.Time and CS.UnityEngine.Time.frameCount or -2
+            if f ~= _oorFrame then
+                _oorFrame = f
+                _oorCamX, _oorCamY = GetActualCameraTilePos(self, SceneManager and SceneManager.World)
+            end
             local tw = TileCountX or 1000
             local pIdx = y * tw + x + 1
             local entry = self.allViewPoints and self.allViewPoints[pIdx]
             if entry then
-                local f = CS and CS.UnityEngine and CS.UnityEngine.Time and CS.UnityEngine.Time.frameCount or -2
-                if f ~= _oorFrame then
-                    _oorFrame = f
-                    _oorCamX, _oorCamY = GetActualCameraTilePos(self, SceneManager and SceneManager.World)
-                end
                 return not ShouldBuildPointNow(self, pIdx, entry, _oorCamX, _oorCamY, false)
             end
         end
@@ -3107,6 +3883,18 @@ function _G.ApplyLastZWorldMaster()
         _G._MasterNear3DMonsters = {}
         _G._MasterProxyMonsterLabels = {}
         _G._MasterProxyMonsters = {}
+        _G._MasterProxyHQs = {}
+        _G._MasterNear3DHQs = {}
+        _G._MasterResInstancedObjs = {}
+        _G._MasterBigMapStabilizedMgr = nil
+        _G._MasterZoneRootStabilizedMgr = nil
+        _G._MasterLastScaleZoom = -9999
+        _G._MasterLastCfgZoom = -9999
+        _camTileCacheFrame = -1
+        _camTileCacheMgr = nil
+        _camTileCacheX, _camTileCacheY = nil, nil
+        _camZoomCacheFrame = -1
+        _camZoomCacheVal = nil
         if not targetMgr then return end
         if targetMgr.GetIconRenderer then
             local okIr, ir = pcall(targetMgr.GetIconRenderer, targetMgr)
@@ -3135,6 +3923,13 @@ function _G.ApplyLastZWorldMaster()
             _G._MasterObjCount = 0
             _G._MasterAllObjRef = nil
             _G._MasterProxyMonsters = {}
+            _G._MasterProxyHQs = {}
+            _G._MasterNear3DHQs = {}
+            _G._MasterBigMapStabilizedMgr = nil
+        _G._MasterZoneRootStabilizedMgr = nil
+            _camTileCacheFrame = -1
+            _camTileCacheMgr = nil
+            _camZoomCacheFrame = -1
             _G._MasterStreamReset = true
             _G._MasterWorldCacheEpoch = (os.time() * 1000) + math.random(100, 999)
             return ret
@@ -3178,6 +3973,8 @@ function _G.ApplyLastZWorldMaster()
             _G._MasterObjCount = 0
             _G._MasterAllObjRef = nil
             _G._MasterProxyMonsters = {}
+            _G._MasterProxyHQs = {}
+            _G._MasterNear3DHQs = {}
             _G._MasterStreamReset = true
             return ret
         end
@@ -3214,6 +4011,12 @@ function _G.ApplyLastZWorldMaster()
                 if pointIndex ~= nil and _G._MasterProxyMonsters then
                     _G._MasterProxyMonsters[pointIndex] = nil
                 end
+                if pointIndex ~= nil and _G._MasterProxyHQs then
+                    _G._MasterProxyHQs[pointIndex] = nil
+                end
+                if pointIndex ~= nil and _G._MasterNear3DHQs then
+                    _G._MasterNear3DHQs[pointIndex] = nil
+                end
                 local ret = origDestroyObject(self, pointIndex, ...)
                 if prevObj ~= nil and (self.allObj == nil or self.allObj[pointIndex] == nil) then
                     _G._MasterObjCount = math.max(0, (_G._MasterObjCount or 1) - 1)
@@ -3225,6 +4028,12 @@ function _G.ApplyLastZWorldMaster()
         local origStartUp = proto._origStartUpV8 or proto.StartUp
         proto._origStartUpV8 = origStartUp
         proto.StartUp = function(self, ...)
+            _camTileCacheFrame = -1
+            _camTileCacheMgr = nil
+            _camZoomCacheFrame = -1
+            _G._MasterBigMapStabilizedMgr = nil
+        _G._MasterZoneRootStabilizedMgr = nil
+            _G._MasterLastScaleZoom = -9999
             local res = origStartUp and origStartUp(self, ...) or nil
             -- Vanilla StartUp resets aoiReconcileEnabled to false; re-assert live AOI reconciliation immediately.
             self.aoiReconcileEnabled = true
@@ -3456,7 +4265,7 @@ function _G.ApplyLastZWorldMaster()
     local origRemovePointInfo = mgr._origRemovePointInfo
     if origRemovePointInfo then
         mgr.RemovePointInfo = function(self, pointIndex, forceRemove, isOutOfView)
-            if forceRemove == true and isOutOfView ~= true then
+            if (forceRemove == true or forceRemove == nil) and isOutOfView ~= true then
                 local sid = ResolveCacheServerId(nil, self)
                 local numKey = tonumber(pointIndex)
                 local key = numKey or pointIndex
@@ -3513,10 +4322,79 @@ function _G.ApplyLastZWorldMaster()
         mgr._origOnLodChangedV8 = origOnLodChanged
         mgr.OnLodChanged = function(self, lod, ...)
             local r = origOnLodChanged(self, lod, ...)
+            _camTileCacheFrame = -1
+            _camZoomCacheFrame = -1
             _G._MasterLodDirty = true
             _G._MasterReconcilePass = nil
+            local curWsNow = SceneManager and SceneManager.World
+            local camZoomNow, hasRealCamNow = GetCameraZoom(curWsNow, self)
+            local cfgScaled = false
+            if hasRealCamNow then
+                cfgScaled = RefreshDynamicIconConfigs(camZoomNow, false)
+            end
+            if type(lod) == "number" and lod >= 5 then
+                pcall(stabilizeStrategicMapLayers, false)
+            end
             local startClk = os.clock()
             local budgetHit = false
+            if hasRealCamNow and (cfgScaled or math.abs(camZoomNow - (_G._MasterLastScaleZoom or -9999)) >= 120) then
+                local allScaled = true
+                local scOps = 0
+                if _G._MasterProxyHQs then
+                    for pIdx, hqObj in pairs(_G._MasterProxyHQs) do
+                        if hqObj and hqObj._isProxyMode and hqObj._EnsureProxyVisual then
+                            local info = self.GetPointInfo and self:GetPointInfo(pIdx)
+                            pcall(hqObj._EnsureProxyVisual, hqObj, info, true)
+                        end
+                        scOps = scOps + 1
+                        if (scOps % 24 == 0) and (os.clock() - startClk) >= 0.0020 then
+                            allScaled = false
+                            budgetHit = true
+                            break
+                        end
+                    end
+                end
+                if allScaled and _G._MasterProxyMonsters then
+                    for pIdx, mObj in pairs(_G._MasterProxyMonsters) do
+                        if mObj and mObj._isProxyMode and mObj._EnsureProxyVisual then
+                            local info = self.GetPointInfo and self:GetPointInfo(pIdx)
+                            pcall(mObj._EnsureProxyVisual, mObj, info, true)
+                        end
+                        scOps = scOps + 1
+                        if (scOps % 24 == 0) and (os.clock() - startClk) >= 0.0020 then
+                            allScaled = false
+                            budgetHit = true
+                            break
+                        end
+                    end
+                end
+                if allScaled and _G._MasterResInstancedObjs then
+                    for pIdx, rObj in pairs(_G._MasterResInstancedObjs) do
+                        if rObj and rObj.iconHandle ~= nil and rObj.RefreshInstancedFarIcon then
+                            local info = self.GetPointInfo and self:GetPointInfo(pIdx)
+                            if info then pcall(rObj.RefreshInstancedFarIcon, rObj, info, true) end
+                        end
+                        scOps = scOps + 1
+                        if (scOps % 24 == 0) and (os.clock() - startClk) >= 0.0020 then
+                            allScaled = false
+                            budgetHit = true
+                            break
+                        end
+                    end
+                end
+                local fb = _G._MasterMonsterFallbackBatch
+                local dynCfgs = _G._MasterDynamicIconConfigs
+                if fb and fb.count > 0 and dynCfgs and dynCfgs.MONSTER and dynCfgs.MONSTER.scale then
+                    local newSc = dynCfgs.MONSTER.scale
+                    for _, ent in pairs(fb.entries) do
+                        ent.scale = newSc
+                    end
+                    fb.dirty = true
+                end
+                if allScaled then
+                    _G._MasterLastScaleZoom = camZoomNow
+                end
+            end
             if type(lod) == "number" and lod >= 3 and _G._MasterNear3DMonsters then
                 local countDemoted = 0
                 for pIdx, mObj in pairs(_G._MasterNear3DMonsters) do
@@ -3528,6 +4406,21 @@ function _G.ApplyLastZWorldMaster()
                     end
                     countDemoted = countDemoted + 1
                     if (countDemoted % 8 == 0) and (os.clock() - startClk) >= 0.0020 then
+                        budgetHit = true
+                        break
+                    end
+                end
+            end
+            if (not budgetHit) and type(lod) == "number" and lod >= 3 and _G._MasterNear3DHQs then
+                local countHqDemoted = 0
+                for pIdx, hqObj in pairs(_G._MasterNear3DHQs) do
+                    if hqObj and hqObj.LodChange then
+                        pcall(hqObj.LodChange, hqObj, lod)
+                    else
+                        _G._MasterNear3DHQs[pIdx] = nil
+                    end
+                    countHqDemoted = countHqDemoted + 1
+                    if (countHqDemoted % 8 == 0) and (os.clock() - startClk) >= 0.0020 then
                         budgetHit = true
                         break
                     end
@@ -3763,11 +4656,29 @@ function _G.ApplyLastZWorldMaster()
         if obj._ApplyMonsterLodState then
             local info = (vp and vp.pointInfo) or (curMgr.GetPointInfo and curMgr:GetPointInfo(obj.pointIndex))
             pcall(obj._ApplyMonsterLodState, obj, info)
-        elseif cname == "WorldResObjectInstanced" and obj._ApplyInstancedLodState then
+        elseif obj._ApplyInstancedLodState then
             local info = (vp and vp.pointInfo) or (curMgr.GetPointInfo and curMgr:GetPointInfo(obj.pointIndex))
             if info then pcall(obj._ApplyInstancedLodState, obj, info, false) end
+        elseif obj._EnsureProxyVisual and (obj._isProxyMode or cname == "WorldBuildObject") then
+            local info = (vp and vp.pointInfo) or (curMgr.GetPointInfo and curMgr:GetPointInfo(obj.pointIndex))
+            local shouldShow = true
+            if vp ~= nil then
+                shouldShow = _G.ShouldBuildPointNow(curMgr, k, vp, camX, camY, false)
+            end
+            if obj._isProxyMode then
+                if shouldShow then
+                    pcall(obj._EnsureProxyVisual, obj, info, false)
+                elseif obj._ClearProxyVisual then
+                    pcall(obj._ClearProxyVisual, obj)
+                end
+            elseif obj.gameObject and not IsNull(obj.gameObject) and obj.gameObject.activeSelf ~= shouldShow then
+                obj.gameObject:SetActive(shouldShow)
+            end
         elseif obj.gameObject and not IsNull(obj.gameObject) then
-            local shouldShow = (vp ~= nil) and _G.ShouldBuildPointNow(curMgr, k, vp, camX, camY, false) or true
+            local shouldShow = true
+            if vp ~= nil then
+                shouldShow = _G.ShouldBuildPointNow(curMgr, k, vp, camX, camY, false)
+            end
             if obj.gameObject.activeSelf ~= shouldShow then
                 obj.gameObject:SetActive(shouldShow)
             end
@@ -3782,26 +4693,29 @@ function _G.ApplyLastZWorldMaster()
         if curMgr and curMgr.isInit == true and curMgr.allObj then
             local camX, camY = GetActualCameraTilePos(curMgr, curWs)
             local objTbl = curMgr.allObj
-            local nextK, nextV = next(objTbl, nil)
+            local keys = {}
+            for k in pairs(objTbl) do
+                keys[#keys + 1] = k
+            end
+            local totalKeys = #keys
+            local idx = 1
             local function _toggleSlice()
                 if _G._MasterToggleSweepToken ~= tok then return end
                 if DataCenter and DataCenter.WorldPointManager ~= curMgr or curMgr.isInit ~= true then return end
                 local startClk = os.clock()
                 local processed = 0
-                while nextK ~= nil do
-                    local curK, curObj = nextK, nextV
-                    local okN, nk, nv = pcall(next, objTbl, curK)
-                    if okN then
-                        nextK, nextV = nk, nv
-                    else
-                        nextK, nextV = nil, nil
+                while idx <= totalKeys do
+                    local curK = keys[idx]
+                    idx = idx + 1
+                    local curObj = objTbl[curK]
+                    if curObj ~= nil then
+                        _applyToggleEntry(curMgr, curK, curObj, camX, camY)
                     end
-                    _applyToggleEntry(curMgr, curK, curObj, camX, camY)
                     processed = processed + 1
-                    if nextK ~= nil and (processed % 16 == 0) and (os.clock() - startClk) >= 0.0025 then
+                    if idx <= totalKeys and (processed % 64 == 0) and (os.clock() - startClk) >= 0.006 then
                         local tm = TimerManager and TimerManager:GetInstance()
                         if tm and tm.DelayInvoke then
-                            tm:DelayInvoke(_toggleSlice, 0.02)
+                            tm:DelayInvoke(_toggleSlice, 0.01)
                             return
                         end
                     end
@@ -3840,17 +4754,33 @@ function _G.ApplyLastZWorldMaster()
                     if _G._MasterNear3DMonsters then _G._MasterNear3DMonsters[curK] = nil end
                     if _G._MasterProxyMonsterLabels then _G._MasterProxyMonsterLabels[curK] = nil end
                     if _G._MasterProxyMonsters then _G._MasterProxyMonsters[curK] = nil end
+                    if _G._MasterProxyHQs then _G._MasterProxyHQs[curK] = nil end
+                    if _G._MasterNear3DHQs then _G._MasterNear3DHQs[curK] = nil end
                     _G._MasterObjCount = math.max(0, (_G._MasterObjCount or 1) - 1)
                 else
-                    if curObj.adjuster and not IsNull(curObj.adjuster) then
-                        expandAdjuster(curObj.adjuster)
+                    if not curObj._masterExpanded and curObj.adjuster and not IsNull(curObj.adjuster) then
+                        if expandAdjuster(curObj.adjuster, false) then
+                            curObj._masterExpanded = true
+                        end
                     end
                     local info = mgr.GetPointInfo and mgr:GetPointInfo(curObj.pointIndex)
                     if cname == "WorldBuildObject" and info then
-                        if curObj.SetBuildIconColor then pcall(curObj.SetBuildIconColor, curObj, info) end
-                        local bi = info.buildInfo
-                        if bi and bi.protectEndTime and (bi.protectEndTime > nowSec) and curObj.SetProtectRenderVisible then
-                            pcall(curObj.SetProtectRenderVisible, curObj, true)
+                        if curObj._isProxyMode and curObj._EnsureProxyVisual then
+                            pcall(curObj._EnsureProxyVisual, curObj, info, false)
+                        else
+                            if curObj.pointIndex and _G._MasterNear3DHQs then
+                                _G._MasterNear3DHQs[curObj.pointIndex] = curObj
+                            end
+                            local curLodNow = (mgr and mgr.lodLv) or 1
+                            if curLodNow >= 3 and curObj.LodChange then
+                                pcall(curObj.LodChange, curObj, curLodNow)
+                            else
+                                if curObj.SetBuildIconColor then pcall(curObj.SetBuildIconColor, curObj, info) end
+                                local bi = info.buildInfo
+                                if bi and bi.protectEndTime and (bi.protectEndTime > nowSec) and curObj.SetProtectRenderVisible then
+                                    pcall(curObj.SetProtectRenderVisible, curObj, true)
+                                end
+                            end
                         end
                     elseif cname == "WorldMonsterObject" then
                         if curObj._ApplyMonsterLodState then
@@ -3895,6 +4825,9 @@ function _G.ApplyLastZWorldMaster()
     end
 
     mgr._masterAppliedForThisWorldSession = true
+    _G._MasterAppliedForThisWorldSession = true
+    _G._MasterReady = true
+    _G._MasterPatchVersion = "v8.5"
     _G._ForceStreamRescan = true
     pcall(_G.RefreshMasterOverlayUI)
 
@@ -3979,6 +4912,18 @@ function _G.ResetAndResyncLiveWorldMap(serverId)
     _G._MasterDirtyBuckets = {}
     _G._MasterViewPointCount = 0
     _G._MasterObjCount = 0
+    _G._MasterProxyHQs = {}
+    _G._MasterNear3DHQs = {}
+    _G._MasterResInstancedObjs = {}
+    _G._MasterBigMapStabilizedMgr = nil
+    _G._MasterZoneRootStabilizedMgr = nil
+    _G._MasterLastScaleZoom = -9999
+    _G._MasterLastCfgZoom = -9999
+    _camTileCacheFrame = -1
+    _camTileCacheMgr = nil
+    _camTileCacheX, _camTileCacheY = nil, nil
+    _camZoomCacheFrame = -1
+    _camZoomCacheVal = nil
     _G._MasterLiveSessionId = tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))
     _G._MasterWorldCacheEpoch = (os.time() * 1000) + math.random(100, 999)
     _G._MasterPendingAoiBoxes = {}
@@ -4331,10 +5276,7 @@ function _G.TriggerFullMapLoad(forceRestart)
     )
 end
 
--- Scene transitions, hotkey poller and heartbeat
-if not DataCenter or not SceneManager or not TimerManager then
-    return "BOOTING_WAIT"
-end
+-- Scene transitions, hotkey poller and heartbeat (boot readiness verified at top of MASTER_LUA_CODE)
 
 local sm = SceneManager
 if sm and not sm._masterAutoWorldHooked then
@@ -4538,7 +5480,7 @@ if TimerManager then
     local lastLodCamX, lastLodCamY = -9999, -9999
     local lastResLodReconcile = -1
 
-    local function _reconcileMonsterAndResourceLods(curMgr, camX, camY, curLod, streamStart)
+    local function _reconcileMonsterAndResourceLods(curMgr, camX, camY, curLod, streamStart, camZoom, scaleDirty)
         local resNeedNow = (curLod ~= lastResLodReconcile)
             or (math.abs(camX - (_G._MasterLastResLodCamX or -9999)) >= 6)
             or (math.abs(camY - (_G._MasterLastResLodCamY or -9999)) >= 6)
@@ -4549,6 +5491,7 @@ if TimerManager then
             or math.abs(camX - pass.camX) >= 4
             or math.abs(camY - pass.camY) >= 4
             or (resNeedNow and not pass.resNeedUpdate)
+            or (scaleDirty and not pass.scaleDirty)
         then
             local tok = (_G._MasterReconcileToken or 0) + 1
             _G._MasterReconcileToken = tok
@@ -4557,6 +5500,13 @@ if TimerManager then
             if nearMap then
                 for pIdx in pairs(nearMap) do
                     evictKeys[#evictKeys + 1] = pIdx
+                end
+            end
+            local evictHqKeys = {}
+            local nearHqMap = _G._MasterNear3DHQs
+            if nearHqMap then
+                for pIdx in pairs(nearHqMap) do
+                    evictHqKeys[#evictHqKeys + 1] = pIdx
                 end
             end
             local labelKeys = {}
@@ -4570,6 +5520,24 @@ if TimerManager then
                 for pIdx, mObj in pairs(_G._MasterProxyMonsters) do
                     if mObj and mObj._isProxyMode and mObj._proxyLabelHandle == nil then
                         restoreKeys[#restoreKeys + 1] = pIdx
+                    end
+                end
+            end
+            local rescaleMonKeys, rescaleHqKeys, rescaleResKeys = {}, {}, {}
+            if scaleDirty then
+                if _G._MasterProxyMonsters then
+                    for pIdx in pairs(_G._MasterProxyMonsters) do
+                        rescaleMonKeys[#rescaleMonKeys + 1] = pIdx
+                    end
+                end
+                if _G._MasterProxyHQs then
+                    for pIdx in pairs(_G._MasterProxyHQs) do
+                        rescaleHqKeys[#rescaleHqKeys + 1] = pIdx
+                    end
+                end
+                if _G._MasterResInstancedObjs then
+                    for pIdx in pairs(_G._MasterResInstancedObjs) do
+                        rescaleResKeys[#rescaleResKeys + 1] = pIdx
                     end
                 end
             end
@@ -4604,15 +5572,25 @@ if TimerManager then
                 lod = curLod,
                 camX = camX,
                 camY = camY,
+                camZoom = camZoom,
+                scaleDirty = scaleDirty == true,
                 token = tok,
                 phase = "EVICT",
                 resNeedUpdate = resNeedNow,
                 evictKeys = evictKeys,
                 evictIdx = 1,
+                evictHqKeys = evictHqKeys,
+                evictHqIdx = 1,
                 labelKeys = labelKeys,
                 labelIdx = 1,
                 restoreKeys = restoreKeys,
                 restoreIdx = 1,
+                rescaleMonKeys = rescaleMonKeys,
+                rescaleMonIdx = 1,
+                rescaleHqKeys = rescaleHqKeys,
+                rescaleHqIdx = 1,
+                rescaleResKeys = rescaleResKeys,
+                rescaleResIdx = 1,
                 buckets = buckets,
                 bucketIdx = 1,
                 curBucketKeys = nil,
@@ -4646,6 +5624,31 @@ if TimerManager then
                 end
                 demoteOps = demoteOps + 1
                 if pass.evictIdx <= #pass.evictKeys and (demoteOps % 16 == 0) and (os.clock() - streamStart) >= 0.0025 then
+                    _G._MasterLodDirty = true
+                    return false
+                end
+            end
+            local nearHqMap = _G._MasterNear3DHQs
+            while pass.evictHqIdx <= #pass.evictHqKeys do
+                local pIdx = pass.evictHqKeys[pass.evictHqIdx]
+                pass.evictHqIdx = pass.evictHqIdx + 1
+                local hqObj = nearHqMap and nearHqMap[pIdx]
+                if hqObj and hqObj.LodChange then
+                    local px = hqObj._cachedTileX
+                    local py = hqObj._cachedTileY
+                    if not px or not py then
+                        px, py = FastIndexToXY(pIdx)
+                        hqObj._cachedTileX = px
+                        hqObj._cachedTileY = py
+                    end
+                    if pass.lod >= 3 or math.abs(px - pass.camX) > 115 or math.abs(py - pass.camY) > 115 then
+                        pcall(hqObj.LodChange, hqObj, pass.lod)
+                    end
+                elseif nearHqMap then
+                    nearHqMap[pIdx] = nil
+                end
+                demoteOps = demoteOps + 1
+                if pass.evictHqIdx <= #pass.evictHqKeys and (demoteOps % 16 == 0) and (os.clock() - streamStart) >= 0.0025 then
                     _G._MasterLodDirty = true
                     return false
                 end
@@ -4721,7 +5724,7 @@ if TimerManager then
                                         local info = (type(v) == "table" and v.pointInfo) or (curMgr.GetPointInfo and curMgr:GetPointInfo(k))
                                         if info then pcall(obj._ApplyInstancedLodState, obj, info, false) end
                                     end
-                                elseif obj.CreateMain and not obj.instance then
+                                elseif obj.CreateMain and (obj._isProxyMode or not obj.instance) then
                                     local px = obj._cachedTileX or (type(v) == "table" and v._px)
                                     local py = obj._cachedTileY or (type(v) == "table" and v._py)
                                     if not px or not py then
@@ -4730,7 +5733,7 @@ if TimerManager then
                                         obj._cachedTileY = py
                                     end
                                     if math.abs(px - pass.camX) <= 110 and math.abs(py - pass.camY) <= 110 then
-                                        if obj.LodChange and (obj.lodLv or 0) ~= pass.lod then
+                                        if obj.LodChange and (obj._isProxyMode or (obj.lodLv or 0) ~= pass.lod) then
                                             pcall(obj.LodChange, obj, pass.lod)
                                         elseif obj.CreateMain then
                                             local info = (type(v) == "table" and v.pointInfo) or (curMgr.GetPointInfo and curMgr:GetPointInfo(k))
@@ -4806,6 +5809,82 @@ if TimerManager then
                     end
                 end
             end
+            pass.phase = "RESCALE"
+        end
+
+        if pass.phase == "RESCALE" and pass.scaleDirty then
+            local allObj = curMgr.allObj
+            local rescaleOps = 0
+            local proxyHqs = _G._MasterProxyHQs
+            while pass.rescaleHqIdx <= #pass.rescaleHqKeys do
+                local pIdx = pass.rescaleHqKeys[pass.rescaleHqIdx]
+                pass.rescaleHqIdx = pass.rescaleHqIdx + 1
+                local hqObj = proxyHqs and proxyHqs[pIdx]
+                if hqObj and hqObj._isProxyMode and hqObj._EnsureProxyVisual then
+                    if allObj and allObj[pIdx] ~= hqObj then
+                        if proxyHqs then proxyHqs[pIdx] = nil end
+                    else
+                        local vp = curMgr.allViewPoints and curMgr.allViewPoints[pIdx]
+                        local info = (vp and vp.pointInfo) or (curMgr.GetPointInfo and curMgr:GetPointInfo(pIdx))
+                        pcall(hqObj._EnsureProxyVisual, hqObj, info, true)
+                    end
+                end
+                rescaleOps = rescaleOps + 1
+                if (rescaleOps % 64 == 0) and (os.clock() - streamStart) >= 0.006 then
+                    _G._MasterLodDirty = true
+                    return false
+                end
+            end
+            local proxyMons = _G._MasterProxyMonsters
+            while pass.rescaleMonIdx <= #pass.rescaleMonKeys do
+                local pIdx = pass.rescaleMonKeys[pass.rescaleMonIdx]
+                pass.rescaleMonIdx = pass.rescaleMonIdx + 1
+                local mObj = proxyMons and proxyMons[pIdx]
+                if mObj and mObj._isProxyMode and mObj._EnsureProxyVisual then
+                    if allObj and allObj[pIdx] ~= mObj then
+                        if proxyMons then proxyMons[pIdx] = nil end
+                    else
+                        local vp = curMgr.allViewPoints and curMgr.allViewPoints[pIdx]
+                        local info = (vp and vp.pointInfo) or (curMgr.GetPointInfo and curMgr:GetPointInfo(pIdx))
+                        pcall(mObj._EnsureProxyVisual, mObj, info, true)
+                    end
+                end
+                rescaleOps = rescaleOps + 1
+                if (rescaleOps % 64 == 0) and (os.clock() - streamStart) >= 0.006 then
+                    _G._MasterLodDirty = true
+                    return false
+                end
+            end
+            local resObjs = _G._MasterResInstancedObjs
+            while pass.rescaleResIdx <= #pass.rescaleResKeys do
+                local pIdx = pass.rescaleResKeys[pass.rescaleResIdx]
+                pass.rescaleResIdx = pass.rescaleResIdx + 1
+                local rObj = resObjs and resObjs[pIdx]
+                if rObj and rObj.iconHandle ~= nil and rObj.RefreshInstancedFarIcon then
+                    if allObj and allObj[pIdx] ~= rObj then
+                        if resObjs then resObjs[pIdx] = nil end
+                    else
+                        local vp = curMgr.allViewPoints and curMgr.allViewPoints[pIdx]
+                        local info = (vp and vp.pointInfo) or (curMgr.GetPointInfo and curMgr:GetPointInfo(pIdx))
+                        if info then pcall(rObj.RefreshInstancedFarIcon, rObj, info, true) end
+                    end
+                end
+                rescaleOps = rescaleOps + 1
+                if (rescaleOps % 64 == 0) and (os.clock() - streamStart) >= 0.006 then
+                    _G._MasterLodDirty = true
+                    return false
+                end
+            end
+            local fb = _G._MasterMonsterFallbackBatch
+            local dynCfgs = _G._MasterDynamicIconConfigs
+            if fb and fb.count > 0 and dynCfgs and dynCfgs.MONSTER and dynCfgs.MONSTER.scale then
+                local newSc = dynCfgs.MONSTER.scale
+                for _, ent in pairs(fb.entries) do
+                    ent.scale = newSc
+                end
+                fb.dirty = true
+            end
+            _G._MasterLastScaleZoom = pass.camZoom
         end
         _G._MasterReconcilePass = nil
         return true
@@ -4821,6 +5900,8 @@ if TimerManager then
         end
 
         local streamStart = os.clock()
+        _camTileCacheFrame = -1
+        _camZoomCacheFrame = -1
         SyncSpatialGridIfReplaced(curMgr)
         if _G._MasterStreamReset then
             _G._MasterStreamReset = false
@@ -4833,11 +5914,18 @@ if TimerManager then
             lastResLodReconcile = -1
             _G._MasterLastResLodCamX = -9999
             _G._MasterLastResLodCamY = -9999
+            _G._MasterLastScaleZoom = -9999
             _G._MasterReconcilePass = nil
             streamHasMoreWork = false
         end
         local camX, camY = GetActualCameraTilePos(curMgr, curWs)
         local curLod = (curMgr and curMgr.lodLv) or 1
+        local camZoom, hasRealCam = GetCameraZoom(curWs, curMgr)
+        local cfgChanged = false
+        if hasRealCam and _G._MasterRefreshDynamicIconConfigs then
+            cfgChanged = _G._MasterRefreshDynamicIconConfigs(camZoom, false) == true
+        end
+        local scaleDirty = hasRealCam and (cfgChanged or (math.abs(camZoom - (_G._MasterLastScaleZoom or -9999)) >= 120))
         local camBx = math.floor(camX / BUCKET_SIZE)
         local camBy = math.floor(camY / BUCKET_SIZE)
         local moved = (math.abs(camX - lastStreamCamX) >= 6 or math.abs(camY - lastStreamCamY) >= 6)
@@ -4854,9 +5942,10 @@ if TimerManager then
             or (_G._MasterLodDirty == true)
             or (math.abs(camX - lastLodCamX) >= 4 or math.abs(camY - lastLodCamY) >= 4)
             or resMoved
+            or scaleDirty
         if lodChanged then
             _G._MasterLodDirty = false
-            local lodDone = _reconcileMonsterAndResourceLods(curMgr, camX, camY, curLod, streamStart)
+            local lodDone = _reconcileMonsterAndResourceLods(curMgr, camX, camY, curLod, streamStart, camZoom, scaleDirty)
             if lodDone then
                 lastLodReconcile = curLod
                 lastLodCamX = camX
@@ -5507,6 +6596,10 @@ do
     end
     tmPre:DelayInvoke(tryAutoPreload, 1.0)
 end
+
+_G._MasterAppliedForThisWorldSession = true
+_G._MasterReady = true
+_G._MasterPatchVersion = "v8.5"
 
 return _FORCE_FULL_LOAD and "SUCCESS_FULL_MAP_LOAD_SCHEDULED_V8" or "SUCCESS_SCHEDULED_MAIN_THREAD_V8"
 """

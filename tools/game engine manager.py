@@ -1150,6 +1150,7 @@ def download_or_update_engine(
     range_sem = threading.Semaphore(max_ranged_files)
     session_pool_size = max(32, eff_workers + (max_ranged_files * eff_range_streams))
     cdn_session = _create_cdn_session(pool_size=session_pool_size)
+    dl_start_ts = time.monotonic()
 
     def _add_progress_bytes(delta: int, rel_path: str) -> None:
         nonlocal done_bytes
@@ -1549,6 +1550,7 @@ def _ensure_dir_junction_or_copy(src_dir: Path, dst_dir: Path, force_resync: boo
             ["cmd", "/c", "mklink", "/j", str(dst_dir), str(src_resolved)],
             capture_output=True,
             text=True,
+            timeout=15,
             **_hidden_subproc_kwargs(),
         )
         if res.returncode == 0 and dst_dir.exists():

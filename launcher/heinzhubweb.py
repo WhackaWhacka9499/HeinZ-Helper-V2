@@ -983,6 +983,7 @@ def _resolve_map_data_dir() -> str:
     return os.path.abspath(str(cur_data_dir))
 
 
+_WORLD_CACHE_SIG_LOCK = threading.RLock()
 _WORLD_CACHE_SIG_MEMO: dict[str, tuple[float, str]] = {}
 
 
@@ -990,9 +991,10 @@ def _get_world_map_cache_sig(max_age_sec: float = 1.2) -> str:
     """Fast throttled stat signature of world_map_cache*.json so Map Rip auto-refreshes live."""
     data_dir = _resolve_map_data_dir()
     now_mono = time.monotonic()
-    cached = _WORLD_CACHE_SIG_MEMO.get(data_dir)
-    if cached is not None and (now_mono - cached[0]) < max_age_sec:
-        return cached[1]
+    with _WORLD_CACHE_SIG_LOCK:
+        cached = _WORLD_CACHE_SIG_MEMO.get(data_dir)
+        if cached is not None and (now_mono - cached[0]) < max_age_sec:
+            return cached[1]
     cache_dir = os.path.join(data_dir, "cache")
     parts: list[str] = []
     try:
@@ -1007,9 +1009,10 @@ def _get_world_map_cache_sig(max_age_sec: float = 1.2) -> str:
     except OSError:
         pass
     sig = "|".join(parts)
-    if len(_WORLD_CACHE_SIG_MEMO) > 8:
-        _WORLD_CACHE_SIG_MEMO.clear()
-    _WORLD_CACHE_SIG_MEMO[data_dir] = (now_mono, sig)
+    with _WORLD_CACHE_SIG_LOCK:
+        if len(_WORLD_CACHE_SIG_MEMO) > 8:
+            _WORLD_CACHE_SIG_MEMO.clear()
+        _WORLD_CACHE_SIG_MEMO[data_dir] = (now_mono, sig)
     return sig
 
 
@@ -1665,11 +1668,33 @@ def _get_world_map_index(data_dir: str, dedup_by_uid: bool = True, cache_file: s
     seasonal_list = [item[1] for item in seasonal_best.values()]
     hqs_by_uid = {hq["uid"]: hq for hq in dedup_hqs}
     hqs_by_server: dict[int, list[dict[str, Any]]] = {}
+    live_hq_by_coord: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
     for hq in hqs_list:
-        hqs_by_server.setdefault(int(hq.get("server_id") or 0), []).append(hq)
+        hs = _safe_int(hq.get("server_id"), 0)
+        hqs_by_server.setdefault(hs, []).append(hq)
+        hx = _safe_int(hq.get("x"), -1)
+        hy = _safe_int(hq.get("y"), -1)
+        if hx >= 0 and hy >= 0:
+            live_hq_by_coord.setdefault((hs, hx, hy), []).append(hq)
     rss_by_server: dict[int, list[dict[str, Any]]] = {}
+    live_rss_by_coord: dict[tuple[int, int, int], dict[str, Any]] = {}
     for r in rss_list:
-        rss_by_server.setdefault(int(r.get("server_id") or 0), []).append(r)
+        rs = _safe_int(r.get("server_id"), 0)
+        rss_by_server.setdefault(rs, []).append(r)
+        rx = _safe_int(r.get("x"), -1)
+        ry = _safe_int(r.get("y"), -1)
+        if rx >= 0 and ry >= 0:
+            live_rss_by_coord[(rs, rx, ry)] = r
+    live_hqs_by_srv_uid: dict[tuple[int, str], dict[str, Any]] = {
+        (_safe_int(h.get("server_id"), 0), str(h.get("uid") or "")): h
+        for h in dedup_hqs
+        if h.get("uid")
+    }
+    live_rss_by_uid: dict[str, dict[str, Any]] = {
+        str(r["uid"]): r
+        for r in rss_list
+        if r.get("uid")
+    }
 
     result = {
         "_index_seq": index_seq,
@@ -1688,6 +1713,10 @@ def _get_world_map_index(data_dir: str, dedup_by_uid: bool = True, cache_file: s
         "rss_by_server": rss_by_server,
         "seasonal": seasonal_list,
         "hqs_by_uid": hqs_by_uid,
+        "_live_hq_by_coord": live_hq_by_coord,
+        "_live_rss_by_coord": live_rss_by_coord,
+        "_live_hqs_by_srv_uid": live_hqs_by_srv_uid,
+        "_live_rss_by_uid": live_rss_by_uid,
         "servers": sorted(servers_set),
         "roster_matched_count": sum(1 for hq in dedup_hqs if hq["known_power"]),
         "point_type_counts": dict(point_type_counts),
@@ -2525,6 +2554,9 @@ class HubBackend:
         self._active_actions: set[str] = set()
         self._last_env_pid: int | None = None
         self._last_env_ts = 0.0
+        self._target_gen: int = 0
+        self._poll_wake = threading.Event()
+        self._poll_err_ts: float = 0.0
         self._live_sync_ts: dict[str, float] = {}
         self._world_season_live_cache: dict[str, tuple[float, int | None, dict[str, Any]]] = {}
         self._hotkey_thread: threading.Thread | None = None
@@ -2766,7 +2798,8 @@ class HubBackend:
         if "in-game tip" in probe.lower() or "popped modal" in probe.lower() or "server error" in probe.lower():
             detected_tip = True
 
-        fps_val = getattr(self, "current_fps", None)
+        with self._lock:
+            fps_val = getattr(self, "current_fps", None)
         fps_tag = f"[FPS: {fps_val}] " if (fps_val and norm_kind not in ("detail", "stage")) else ""
         # Avoid redundant "[DETAIL] [DETAIL] ..." in log file & console
         tag_prefix = f"[{norm_cat}] "
@@ -2984,6 +3017,12 @@ class HubBackend:
         if wake_ev is not None:
             try:
                 wake_ev.set()
+            except Exception:
+                pass
+        poll_ev = getattr(self, "_poll_wake", None)
+        if poll_ev is not None:
+            try:
+                poll_ev.set()
             except Exception:
                 pass
         tid = getattr(self, "_hotkey_thread_id", None)
@@ -3324,20 +3363,22 @@ class HubBackend:
                             ad_role["auto_tech_always_on"] = at_on
                             ad_role.setdefault("auto_tech_interval_seconds", at_int)
 
-                if multi_client_bot is not None and hasattr(multi_client_bot, "save_config"):
-                    multi_client_bot.save_config(cfg)
-                else:
-                    _atomic_write_json(cfg_path, cfg)
-                if multi_client_bot is not None:
-                    cfg_cache = getattr(multi_client_bot, "_CONFIG_CACHE", None)
-                    cfg_lock = getattr(multi_client_bot, "_CONFIG_LOCK", None)
-                    if isinstance(cfg_cache, dict):
-                        if cfg_lock is not None:
-                            with cfg_lock:
+                snap_lock = getattr(self, "_config_snap_lock", None) or self._lock
+                with snap_lock:
+                    if multi_client_bot is not None and hasattr(multi_client_bot, "save_config"):
+                        multi_client_bot.save_config(cfg)
+                    else:
+                        _atomic_write_json(cfg_path, cfg)
+                    if multi_client_bot is not None:
+                        cfg_cache = getattr(multi_client_bot, "_CONFIG_CACHE", None)
+                        cfg_lock = getattr(multi_client_bot, "_CONFIG_LOCK", None)
+                        if isinstance(cfg_cache, dict):
+                            if cfg_lock is not None:
+                                with cfg_lock:
+                                    cfg_cache.clear()
+                            else:
                                 cfg_cache.clear()
-                        else:
-                            cfg_cache.clear()
-                self._config_snapshot_cache = None
+                    self._invalidate_config_snapshot_cache()
         except Exception as exc:
             self.log(f"[Always-On Daemon] Failed to persist toggle state: {exc}", "warn")
 
@@ -4495,17 +4536,21 @@ class HubBackend:
                 self._active_actions.discard(k)
 
     def _subprocess_env(self) -> dict[str, str]:
-        env = os.environ.copy()
+        with self._lock:
+            env = os.environ.copy()
+            tgt_pid = getattr(self, "target_pid", None)
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
-        if self.target_pid:
-            env["LASTZ_TARGET_PID"] = str(self.target_pid)
+        if tgt_pid:
+            env["LASTZ_TARGET_PID"] = str(tgt_pid)
         else:
             env.pop("LASTZ_TARGET_PID", None)
         return env
 
     def _pid_args(self) -> list[str]:
-        return ["--pid", str(self.target_pid)] if self.target_pid else []
+        with self._lock:
+            tgt_pid = getattr(self, "target_pid", None)
+        return ["--pid", str(tgt_pid)] if tgt_pid else []
 
     def _subproc_run(self, args: list[str], timeout: int = 20, env: dict[str, str] | None = None):
         if env is None:
@@ -5149,6 +5194,9 @@ class HubBackend:
     def _poll_loop(self) -> None:
         loop_idx = 0
         while self.is_monitoring:
+            wake_ev = getattr(self, "_poll_wake", None)
+            if wake_ev is not None:
+                wake_ev.clear()
             try:
                 with self._lock:
                     refresh_all_pids = [int(c["pid"]) for c in self.running_clients] if (loop_idx % 5 == 0) else None
@@ -5176,50 +5224,60 @@ class HubBackend:
 
                 if active_proc is not None:
                     pid = int(active_proc["pid"])
-                    with self._lock:
-                        self.target_pid = pid
-                        live = dict(self._live_info_by_pid.get(pid) or {})
-                    os.environ["LASTZ_TARGET_PID"] = str(pid)
                     disp_name = self._client_display_name(active_proc)
-                    smooth_fps = live.get("smoothFps") or live.get("fps") or 0
-                    fps_cap = live.get("fpsCap") or 0
-                    if smooth_fps > 0:
-                        self.current_fps = smooth_fps
-                        fps_display = f"{smooth_fps} FPS" if (fps_cap <= 0 or fps_cap == smooth_fps) else f"{smooth_fps} FPS (Cap: {fps_cap})"
-                    else:
-                        fps_display = "180 FPS: Locked"
+                    now = time.time()
                     with self._lock:
+                        prev_pid = self.target_pid
+                        self.target_pid = pid
+                        if prev_pid != pid:
+                            self._target_gen = int(getattr(self, "_target_gen", 0)) + 1
+                        os.environ["LASTZ_TARGET_PID"] = str(pid)
+                        live = dict(self._live_info_by_pid.get(pid) or {})
+                        smooth_fps = live.get("smoothFps") or live.get("fps") or 0
+                        fps_cap = live.get("fpsCap") or 0
+                        if smooth_fps > 0:
+                            self.current_fps = smooth_fps
+                            fps_display = f"{smooth_fps} FPS" if (fps_cap <= 0 or fps_cap == smooth_fps) else f"{smooth_fps} FPS (Cap: {fps_cap})"
+                        else:
+                            self.current_fps = None
+                            fps_display = "180 FPS: Locked"
                         self.is_online = True
                         self.status_text = f"{len(running)} Online • {disp_name} (PID {pid})"
                         self.fps_text = fps_display
+                        env_gen = int(getattr(self, "_target_gen", 0))
+                        need_env = (pid != getattr(self, "_last_env_pid", None)) or ((now - float(getattr(self, "_last_env_ts", 0.0))) >= 25.0)
                     if loop_idx % 5 == 0 and live.get("loggedIn"):
                         sc_id = live.get("sceneId", 0)
                         sc_name = "City" if sc_id == 1 else ("World" if sc_id == 2 else f"Scene {sc_id}")
                         p_power = live.get("power", 0)
                         p_stamina = live.get("stamina", 0)
                         self.log(f"Diagnostic Heartbeat: {disp_name} | Scene: {sc_name} | Power: {p_power:,} | Stamina: {p_stamina:.0f}", "info")
-                    now = time.time()
-                    if pid != self._last_env_pid or (now - self._last_env_ts) >= 25.0:
+                    if need_env:
                         try:
                             env = detect_environment(pid)
-                            self._last_env_pid = pid
-                            self._last_env_ts = now
-                            if isinstance(env, dict):
-                                pname = str(env.get("playerName") or "").strip()
-                                puid = str(env.get("playerUid") or "").strip()
-                                with self._lock:
-                                    self.env.update(env)
-                                    if pname:
-                                        self._live_info_by_pid.setdefault(pid, {}).update({"loggedIn": True, "name": pname, "uid": puid})
-                                        if puid:
-                                            self._uid_name_cache[puid] = pname
-                                    self._update_dropdown_values(self.running_clients)
+                            with self._lock:
+                                if self.target_pid == pid and int(getattr(self, "_target_gen", 0)) == env_gen:
+                                    self._last_env_pid = pid
+                                    self._last_env_ts = time.time()
+                                    if isinstance(env, dict):
+                                        pname = str(env.get("playerName") or "").strip()
+                                        puid = str(env.get("playerUid") or "").strip()
+                                        self.env.update(env)
+                                        if pname:
+                                            self._live_info_by_pid.setdefault(pid, {}).update({"loggedIn": True, "name": pname, "uid": puid})
+                                            if puid:
+                                                self._uid_name_cache[puid] = pname
+                                        self._update_dropdown_values(self.running_clients)
                         except Exception:
                             pass
                 else:
-                    os.environ.pop("LASTZ_TARGET_PID", None)
                     with self._lock:
+                        prev_pid = self.target_pid
                         self.target_pid = None
+                        if prev_pid is not None:
+                            self._target_gen = int(getattr(self, "_target_gen", 0)) + 1
+                        self.current_fps = None
+                        os.environ.pop("LASTZ_TARGET_PID", None)
                         self.is_online = False
                         self.status_text = "No Client Running"
                         self.fps_text = "Offline"
@@ -5243,10 +5301,23 @@ class HubBackend:
                     if loop_idx % 12 == 0:
                         self._refresh_setup_status()
                     self._refresh_fleet_state(status_data=bot_status)
-            except Exception:
-                pass
+            except Exception as exc:
+                now_err = time.monotonic()
+                if now_err - float(getattr(self, "_poll_err_ts", 0.0)) >= 60.0:
+                    self._poll_err_ts = now_err
+                    try:
+                        self.log(f"Monitor poll warning: {exc}", "warn")
+                    except Exception:
+                        pass
             loop_idx += 1
-            time.sleep(3.0 if self.is_online else 5.0)
+            if not self.is_monitoring:
+                break
+            with self._lock:
+                wait_sec = 3.0 if self.is_online else 5.0
+            if wake_ev is not None:
+                wake_ev.wait(timeout=wait_sec)
+            else:
+                time.sleep(wait_sec)
 
     def ensure_daemon_running(self) -> None:
         if not self.is_monitoring:
@@ -5291,6 +5362,11 @@ class HubBackend:
         "research_queue", "radar_events", "free_recruits", "garage_upgrades", "hero_progression",
         "daily_tasks_complete", "seasonal_dailies",
     )
+
+    def _invalidate_config_snapshot_cache(self) -> None:
+        snap_lock = getattr(self, "_config_snap_lock", None) or self._lock
+        with snap_lock:
+            self._config_snapshot_cache = None
 
     def _build_config_snapshot(
         self,
@@ -7802,6 +7878,7 @@ class HubBackend:
         known_setup_ver: int | None = None,
     ) -> dict[str, Any]:
         cfg_ver, cfg_snap = self._build_config_snapshot(known_cfg_ver=known_cfg_ver)
+        world_cache_sig = _get_world_map_cache_sig()
         with self._lock:
             self._recompute_always_on_state_locked()
             cur_epoch = int(getattr(self, "_log_epoch", 0))
@@ -7854,7 +7931,7 @@ class HubBackend:
                 "fleet": fleet_copy,
                 "setup_ver": setup_ver,
                 "finder_status": dict(self.finder_status),
-                "world_cache_sig": _get_world_map_cache_sig(),
+                "world_cache_sig": world_cache_sig,
                 "logs": logs_payload,
                 "logs_delta": since_log_id is not None,
                 "logs_reset": logs_reset,
@@ -7892,6 +7969,12 @@ class HubBackend:
                 self.selected_client_pid = None
                 self.selected_client_label = None
                 self.selected_dropdown = "Auto"
+                self._target_gen = int(getattr(self, "_target_gen", 0)) + 1
+                self._last_env_ts = 0.0
+                self._last_env_pid = None
+            wake_ev = getattr(self, "_poll_wake", None)
+            if wake_ev is not None:
+                wake_ev.set()
             self.log("Target client set to Auto (prefers Main).", "info")
             return {"ok": True}
         if c.startswith("Launch: "):
@@ -7922,7 +8005,12 @@ class HubBackend:
                     self.target_pid = picked_pid
                     os.environ["LASTZ_TARGET_PID"] = str(picked_pid)
             self.selected_dropdown = c
-        self._last_env_ts = 0.0
+            self._target_gen = int(getattr(self, "_target_gen", 0)) + 1
+            self._last_env_ts = 0.0
+            self._last_env_pid = None
+        wake_ev = getattr(self, "_poll_wake", None)
+        if wake_ev is not None:
+            wake_ev.set()
         self.log(f"Target client switched to {choice}.", "info")
         return {"ok": True}
 
@@ -7967,8 +8055,10 @@ class HubBackend:
                 if "auto_launch_mode" in payload:
                     cfg["auto_launch_mode"] = str(payload["auto_launch_mode"]).strip().lower() or "eco"
 
-                multi_client_bot.save_config(cfg)
-                self._config_snapshot_cache = None
+                snap_lock = getattr(self, "_config_snap_lock", None) or self._lock
+                with snap_lock:
+                    multi_client_bot.save_config(cfg)
+                    self._invalidate_config_snapshot_cache()
             if not payload.get("quiet", False):
                 self.log(f"Saved {role_target.capitalize()} automation settings.", "ok")
             return {"ok": True}
@@ -7988,8 +8078,10 @@ class HubBackend:
                     for section, vals in (rules_payload or {}).items():
                         if isinstance(vals, dict):
                             rc.setdefault(section, {}).update(vals)
-                multi_client_bot.save_config(cur)
-                self._config_snapshot_cache = None
+                snap_lock = getattr(self, "_config_snap_lock", None) or self._lock
+                with snap_lock:
+                    multi_client_bot.save_config(cur)
+                    self._invalidate_config_snapshot_cache()
             self.log("Saved all Event & Bot Rules.", "ok")
             return {"ok": True}
         except Exception as exc:
@@ -8428,14 +8520,16 @@ class HubBackend:
                 env_srv = env_srv or _safe_int(det.get("serverId"), 0)
 
         if puid:
-            hq = (index.get("hqs_by_uid") or {}).get(puid)
-            if isinstance(hq, dict):
+            with _MAP_INDEX_LOCK:
+                hq = (index.get("hqs_by_uid") or {}).get(puid)
+                hq_snap = dict(hq) if isinstance(hq, dict) else None
+            if isinstance(hq_snap, dict):
                 return {
-                    "x": int(hq["x"]),
-                    "y": int(hq["y"]),
-                    "server_id": int(hq.get("server_id") or env_srv or 0),
+                    "x": int(hq_snap["x"]),
+                    "y": int(hq_snap["y"]),
+                    "server_id": int(hq_snap.get("server_id") or env_srv or 0),
                     "source": "player_hq",
-                    "label": str(hq.get("name") or "Player HQ"),
+                    "label": str(hq_snap.get("name") or "Player HQ"),
                 }
         center = gsize // 2
         return {"x": center, "y": center, "server_id": env_srv, "source": "map_center", "label": f"Map Center ({center}, {center})"}
@@ -8593,66 +8687,6 @@ class HubBackend:
         updated_uids: set[str] = {h["uid"] for h in hq_updates} | {r["uid"] for r in rss_updates}
         evicted_uids_set: set[str] = set()
 
-        def _evict_hq_from_index(idx_obj: dict[str, Any], target_rec: dict[str, Any]) -> bool:
-            t_uid = str(target_rec.get("uid") or "").strip()
-            t_srv = _safe_int(target_rec.get("server_id"), 0)
-            removed_any = False
-            hqs_by_uid = idx_obj.get("hqs_by_uid")
-            if isinstance(hqs_by_uid, dict) and hqs_by_uid.get(t_uid) is target_rec:
-                hqs_by_uid.pop(t_uid, None)
-                removed_any = True
-            srv_uid_map = idx_obj.get("_live_hqs_by_srv_uid")
-            if isinstance(srv_uid_map, dict) and srv_uid_map.get((t_srv, t_uid)) is target_rec:
-                srv_uid_map.pop((t_srv, t_uid), None)
-            dedup_hqs = idx_obj.get("dedup_hqs")
-            if isinstance(dedup_hqs, list):
-                try:
-                    dedup_hqs.remove(target_rec)
-                    removed_any = True
-                except ValueError:
-                    pass
-            hqs_list = idx_obj.get("hqs")
-            if isinstance(hqs_list, list) and hqs_list is not dedup_hqs:
-                try:
-                    hqs_list.remove(target_rec)
-                    removed_any = True
-                except ValueError:
-                    pass
-            hqs_by_srv = idx_obj.get("hqs_by_server")
-            if isinstance(hqs_by_srv, dict):
-                bucket = hqs_by_srv.get(t_srv)
-                if isinstance(bucket, list):
-                    try:
-                        bucket.remove(target_rec)
-                        removed_any = True
-                    except ValueError:
-                        pass
-            return removed_any
-
-        def _evict_rss_from_index(idx_obj: dict[str, Any], rss_uid: str) -> bool:
-            rss_list = idx_obj.get("rss")
-            rss_map = idx_obj.get("_live_rss_by_uid")
-            if not isinstance(rss_map, dict) and isinstance(rss_list, list):
-                rss_map = {r.get("uid"): r for r in rss_list if isinstance(r, dict) and r.get("uid")}
-                idx_obj["_live_rss_by_uid"] = rss_map
-            target_r = rss_map.pop(rss_uid, None) if isinstance(rss_map, dict) else None
-            if target_r is None:
-                return False
-            if isinstance(rss_list, list):
-                try:
-                    rss_list.remove(target_r)
-                except ValueError:
-                    pass
-            rss_by_srv = idx_obj.get("rss_by_server")
-            if isinstance(rss_by_srv, dict):
-                rb = rss_by_srv.get(_safe_int(target_r.get("server_id"), 0))
-                if isinstance(rb, list):
-                    try:
-                        rb.remove(target_r)
-                    except ValueError:
-                        pass
-            return True
-
         for rem in rem_list:
             if not isinstance(rem, dict):
                 continue
@@ -8683,47 +8717,139 @@ class HubBackend:
                             if isinstance(h, dict) and h.get("uid")
                         }
                         idx_obj["_live_hqs_by_srv_uid"] = srv_uid_map
+                    hq_by_coord = idx_obj.get("_live_hq_by_coord")
+                    if not isinstance(hq_by_coord, dict):
+                        hq_by_coord = {}
+                        src_hq_init = hqs_list if isinstance(hqs_list, list) else (dedup_hqs if isinstance(dedup_hqs, list) else [])
+                        for h in src_hq_init:
+                            if not isinstance(h, dict):
+                                continue
+                            hs = _safe_int(h.get("server_id"), 0)
+                            hx_i = _safe_int(h.get("x"), -1)
+                            hy_i = _safe_int(h.get("y"), -1)
+                            if hx_i >= 0 and hy_i >= 0:
+                                hq_by_coord.setdefault((hs, hx_i, hy_i), []).append(h)
+                        idx_obj["_live_hq_by_coord"] = hq_by_coord
+                    rss_map = idx_obj.get("_live_rss_by_uid")
+                    if not isinstance(rss_map, dict) and isinstance(rss_list, list):
+                        rss_map = {str(r.get("uid")): r for r in rss_list if isinstance(r, dict) and r.get("uid")}
+                        idx_obj["_live_rss_by_uid"] = rss_map
+                    rss_by_coord = idx_obj.get("_live_rss_by_coord")
+                    if not isinstance(rss_by_coord, dict):
+                        rss_by_coord = {}
+                        if isinstance(rss_list, list):
+                            for r in rss_list:
+                                if not isinstance(r, dict):
+                                    continue
+                                rs = _safe_int(r.get("server_id"), 0)
+                                rx_i = _safe_int(r.get("x"), -1)
+                                ry_i = _safe_int(r.get("y"), -1)
+                                if rx_i >= 0 and ry_i >= 0:
+                                    rss_by_coord[(rs, rx_i, ry_i)] = r
+                        idx_obj["_live_rss_by_coord"] = rss_by_coord
+
+                    evicted_hq_obj_ids: set[int] = set()
+                    affected_hq_srvs: set[int] = set()
+                    evicted_rss_obj_ids: set[int] = set()
+                    affected_rss_srvs: set[int] = set()
+
+                    def _evict_hq_from_index(target_rec: dict[str, Any]) -> bool:
+                        t_uid = str(target_rec.get("uid") or "").strip()
+                        t_srv = _safe_int(target_rec.get("server_id"), 0)
+                        t_x = _safe_int(target_rec.get("x"), -1)
+                        t_y = _safe_int(target_rec.get("y"), -1)
+                        removed_any = False
+                        if isinstance(hqs_by_uid, dict) and hqs_by_uid.get(t_uid) is target_rec:
+                            hqs_by_uid.pop(t_uid, None)
+                            removed_any = True
+                        if isinstance(srv_uid_map, dict) and srv_uid_map.get((t_srv, t_uid)) is target_rec:
+                            srv_uid_map.pop((t_srv, t_uid), None)
+                            removed_any = True
+                        if t_x >= 0 and t_y >= 0:
+                            cell = hq_by_coord.get((t_srv, t_x, t_y))
+                            if cell is not None:
+                                prev_len = len(cell)
+                                cell[:] = [h for h in cell if h is not target_rec]
+                                if len(cell) != prev_len:
+                                    removed_any = True
+                                if not cell:
+                                    hq_by_coord.pop((t_srv, t_x, t_y), None)
+                        obj_id = id(target_rec)
+                        if obj_id not in evicted_hq_obj_ids:
+                            evicted_hq_obj_ids.add(obj_id)
+                            affected_hq_srvs.add(t_srv)
+                            removed_any = True
+                        return removed_any
+
+                    def _evict_rss_from_index(rss_uid: str) -> bool:
+                        target_r = rss_map.pop(rss_uid, None) if isinstance(rss_map, dict) else None
+                        if target_r is None:
+                            return False
+                        r_srv = _safe_int(target_r.get("server_id"), 0)
+                        r_x = _safe_int(target_r.get("x"), -1)
+                        r_y = _safe_int(target_r.get("y"), -1)
+                        if r_x >= 0 and r_y >= 0 and rss_by_coord.get((r_srv, r_x, r_y)) is target_r:
+                            rss_by_coord.pop((r_srv, r_x, r_y), None)
+                        obj_id = id(target_r)
+                        if obj_id not in evicted_rss_obj_ids:
+                            evicted_rss_obj_ids.add(obj_id)
+                            affected_rss_srvs.add(r_srv)
+                        return True
 
                     for hrec in hq_updates:
                         u = hrec["uid"]
                         s = hrec["server_id"]
                         hx = int(hrec["x"])
                         hy = int(hrec["y"])
-                        # Evict any OTHER HQ on the same server overlapping this 2x2 footprint (|dx|<=1, |dy|<=1)
-                        if isinstance(hqs_by_srv, dict):
-                            srv_bucket = list(hqs_by_srv.get(s) or [])
-                            for other in srv_bucket:
-                                if not isinstance(other, dict):
+                        # O(1) spatial check: evict any OTHER HQ on the same server overlapping this 2x2 footprint
+                        for dx in (-1, 0, 1):
+                            for dy in (-1, 0, 1):
+                                cell = hq_by_coord.get((s, hx + dx, hy + dy))
+                                if not cell:
                                     continue
-                                o_uid = str(other.get("uid") or "")
-                                if o_uid == u:
-                                    continue
-                                ox = _safe_int(other.get("x"), -99)
-                                oy = _safe_int(other.get("y"), -99)
-                                if abs(ox - hx) <= 1 and abs(oy - hy) <= 1:
-                                    if _evict_hq_from_index(idx_obj, other):
+                                for other in list(cell):
+                                    if not isinstance(other, dict):
+                                        continue
+                                    o_uid = str(other.get("uid") or "")
+                                    if o_uid == u:
+                                        continue
+                                    if _evict_hq_from_index(other):
                                         if o_uid and o_uid not in updated_uids:
                                             evicted_uids_set.add(o_uid)
                                         changed = True
-                        # Evict any RSS node sitting inside this HQ's (hx..hx+1, hy..hy+1) footprint
-                        if isinstance(rss_by_srv, dict):
-                            for r_other in list(rss_by_srv.get(s) or []):
+                        # O(1) spatial check: evict any RSS node sitting inside this HQ's (hx..hx+1, hy..hy+1) footprint
+                        for dx in (0, 1):
+                            for dy in (0, 1):
+                                r_other = rss_by_coord.get((s, hx + dx, hy + dy))
                                 if not isinstance(r_other, dict):
                                     continue
-                                r_x = _safe_int(r_other.get("x"), -99)
-                                r_y = _safe_int(r_other.get("y"), -99)
-                                if hx <= r_x <= hx + 1 and hy <= r_y <= hy + 1:
-                                    r_u = str(r_other.get("uid") or "")
-                                    if r_u and _evict_rss_from_index(idx_obj, r_u):
-                                        if r_u not in updated_uids:
-                                            evicted_uids_set.add(r_u)
-                                        changed = True
+                                r_u = str(r_other.get("uid") or "")
+                                if r_u and _evict_rss_from_index(r_u):
+                                    if r_u not in updated_uids:
+                                        evicted_uids_set.add(r_u)
+                                    changed = True
                         if isinstance(hqs_by_uid, dict):
                             prev = (srv_uid_map.get((s, u)) if isinstance(srv_uid_map, dict) else None) or hqs_by_uid.get(u)
                             if isinstance(prev, dict):
                                 old_srv = _safe_int(prev.get("server_id"), 0)
+                                old_x = _safe_int(prev.get("x"), -1)
+                                old_y = _safe_int(prev.get("y"), -1)
                                 prev.update(hrec)
                                 prev.pop("_search_hay", None)
+                                if (old_srv, old_x, old_y) != (s, hx, hy):
+                                    if old_x >= 0 and old_y >= 0:
+                                        old_cell = hq_by_coord.get((old_srv, old_x, old_y))
+                                        if old_cell is not None:
+                                            old_cell[:] = [h for h in old_cell if h is not prev]
+                                            if not old_cell:
+                                                hq_by_coord.pop((old_srv, old_x, old_y), None)
+                                    new_cell = hq_by_coord.setdefault((s, hx, hy), [])
+                                    if not any(h is prev for h in new_cell):
+                                        new_cell.append(prev)
+                                else:
+                                    cur_cell = hq_by_coord.setdefault((s, hx, hy), [])
+                                    if not any(h is prev for h in cur_cell):
+                                        cur_cell.append(prev)
                                 if isinstance(srv_uid_map, dict):
                                     if old_srv != s:
                                         srv_uid_map.pop((old_srv, u), None)
@@ -8731,10 +8857,7 @@ class HubBackend:
                                 if old_srv != s and isinstance(hqs_by_srv, dict):
                                     old_b = hqs_by_srv.get(old_srv)
                                     if isinstance(old_b, list):
-                                        try:
-                                            old_b.remove(prev)
-                                        except ValueError:
-                                            pass
+                                        hqs_by_srv[old_srv] = [h for h in old_b if h is not prev]
                                     hqs_by_srv.setdefault(s, []).append(prev)
                                 hqs_by_uid[u] = prev
                             else:
@@ -8742,6 +8865,7 @@ class HubBackend:
                                 hqs_by_uid[u] = copy_h
                                 if isinstance(srv_uid_map, dict):
                                     srv_uid_map[(s, u)] = copy_h
+                                hq_by_coord.setdefault((s, hx, hy), []).append(copy_h)
                                 if isinstance(dedup_hqs, list):
                                     dedup_hqs.append(copy_h)
                                 if isinstance(hqs_list, list) and hqs_list is not dedup_hqs:
@@ -8751,21 +8875,37 @@ class HubBackend:
                             changed = True
 
                     if rss_updates and isinstance(rss_list, list):
-                        rss_map = idx_obj.get("_live_rss_by_uid")
                         if not isinstance(rss_map, dict):
-                            rss_map = {r.get("uid"): r for r in rss_list if isinstance(r, dict) and r.get("uid")}
+                            rss_map = {str(r.get("uid")): r for r in rss_list if isinstance(r, dict) and r.get("uid")}
                             idx_obj["_live_rss_by_uid"] = rss_map
                         for rrec in rss_updates:
                             ru = rrec["uid"]
+                            rs = int(rrec["server_id"])
+                            rx_r = int(rrec["x"])
+                            ry_r = int(rrec["y"])
                             prev_r = rss_map.get(ru)
                             if isinstance(prev_r, dict):
+                                old_rs = _safe_int(prev_r.get("server_id"), 0)
+                                old_rx = _safe_int(prev_r.get("x"), -1)
+                                old_ry = _safe_int(prev_r.get("y"), -1)
                                 prev_r.update(rrec)
+                                prev_r.pop("_search_hay", None)
+                                if (old_rs, old_rx, old_ry) != (rs, rx_r, ry_r):
+                                    if old_rx >= 0 and old_ry >= 0 and rss_by_coord.get((old_rs, old_rx, old_ry)) is prev_r:
+                                        rss_by_coord.pop((old_rs, old_rx, old_ry), None)
+                                    if old_rs != rs and isinstance(rss_by_srv, dict):
+                                        old_rb = rss_by_srv.get(old_rs)
+                                        if isinstance(old_rb, list):
+                                            rss_by_srv[old_rs] = [r for r in old_rb if r is not prev_r]
+                                        rss_by_srv.setdefault(rs, []).append(prev_r)
+                                rss_by_coord[(rs, rx_r, ry_r)] = prev_r
                             else:
                                 copy_r = dict(rrec)
                                 rss_map[ru] = copy_r
                                 rss_list.append(copy_r)
+                                rss_by_coord[(rs, rx_r, ry_r)] = copy_r
                                 if isinstance(rss_by_srv, dict):
-                                    rss_by_srv.setdefault(copy_r["server_id"], []).append(copy_r)
+                                    rss_by_srv.setdefault(rs, []).append(copy_r)
                             changed = True
 
                     for rem in rem_list:
@@ -8779,7 +8919,7 @@ class HubBackend:
                         ry = _safe_int(rem.get("y"), -1)
                         if ruid and ruid not in updated_uids:
                             if ruid.startswith("rss:"):
-                                if _evict_rss_from_index(idx_obj, ruid):
+                                if _evict_rss_from_index(ruid):
                                     changed = True
                             else:
                                 target_h = None
@@ -8789,32 +8929,47 @@ class HubBackend:
                                     cand = hqs_by_uid.get(ruid)
                                     if isinstance(cand, dict) and (rsrv <= 0 or _safe_int(cand.get("server_id"), 0) == rsrv):
                                         target_h = cand
-                                if target_h is not None and _evict_hq_from_index(idx_obj, target_h):
+                                if target_h is not None and _evict_hq_from_index(target_h):
                                     changed = True
                         if rx >= 0 and ry >= 0 and rsrv > 0:
-                            if isinstance(hqs_by_srv, dict):
-                                for h_at in list(hqs_by_srv.get(rsrv) or []):
+                            cell_h = hq_by_coord.get((rsrv, rx, ry))
+                            if cell_h:
+                                for h_at in list(cell_h):
                                     if not isinstance(h_at, dict):
                                         continue
                                     h_u = str(h_at.get("uid") or "")
                                     if h_u in updated_uids:
                                         continue
-                                    if _safe_int(h_at.get("x"), -1) == rx and _safe_int(h_at.get("y"), -1) == ry:
-                                        if _evict_hq_from_index(idx_obj, h_at):
-                                            if h_u:
-                                                evicted_uids_set.add(h_u)
-                                            changed = True
-                            if isinstance(rss_by_srv, dict):
-                                for r_at in list(rss_by_srv.get(rsrv) or []):
-                                    if not isinstance(r_at, dict):
-                                        continue
-                                    r_u = str(r_at.get("uid") or "")
-                                    if r_u in updated_uids:
-                                        continue
-                                    if _safe_int(r_at.get("x"), -1) == rx and _safe_int(r_at.get("y"), -1) == ry:
-                                        if r_u and _evict_rss_from_index(idx_obj, r_u):
-                                            evicted_uids_set.add(r_u)
-                                            changed = True
+                                    if _evict_hq_from_index(h_at):
+                                        if h_u:
+                                            evicted_uids_set.add(h_u)
+                                        changed = True
+                            r_at = rss_by_coord.get((rsrv, rx, ry))
+                            if isinstance(r_at, dict):
+                                r_u = str(r_at.get("uid") or "")
+                                if r_u and r_u not in updated_uids:
+                                    if _evict_rss_from_index(r_u):
+                                        evicted_uids_set.add(r_u)
+                                        changed = True
+
+                    if evicted_hq_obj_ids:
+                        if isinstance(dedup_hqs, list):
+                            dedup_hqs[:] = [h for h in dedup_hqs if id(h) not in evicted_hq_obj_ids]
+                        if isinstance(hqs_list, list) and hqs_list is not dedup_hqs:
+                            hqs_list[:] = [h for h in hqs_list if id(h) not in evicted_hq_obj_ids]
+                        if isinstance(hqs_by_srv, dict):
+                            for esrv in affected_hq_srvs:
+                                eb = hqs_by_srv.get(esrv)
+                                if isinstance(eb, list):
+                                    hqs_by_srv[esrv] = [h for h in eb if id(h) not in evicted_hq_obj_ids]
+                    if evicted_rss_obj_ids:
+                        if isinstance(rss_list, list):
+                            rss_list[:] = [r for r in rss_list if id(r) not in evicted_rss_obj_ids]
+                        if isinstance(rss_by_srv, dict):
+                            for esrv in affected_rss_srvs:
+                                eb = rss_by_srv.get(esrv)
+                                if isinstance(eb, list):
+                                    rss_by_srv[esrv] = [r for r in eb if id(r) not in evicted_rss_obj_ids]
 
                     if changed:
                         if isinstance(dedup_hqs, list):
@@ -8826,9 +8981,10 @@ class HubBackend:
             out_removed_uids.extend(sorted(evicted_uids_set - updated_uids))
         return radar_out
 
-    def get_live_map_delta(self, since_seq: int = 0) -> dict[str, Any]:
+    def get_live_map_delta(self, since_seq: int = 0, sweep_cursor: str = "") -> dict[str, Any]:
         """Read-only sub-millisecond live camera, self-HQ, and AOI world point stream for Interactive Map."""
         seq_in = max(0, _safe_int(since_seq, 0))
+        safe_cursor = re.sub(r"[^0-9:\-]", "", str(sweep_cursor or ""))
         empty_res = {
             "ok": True,
             "live": False,
@@ -8838,6 +8994,8 @@ class HubBackend:
             "removed_uids": [],
             "world_cache_epoch": 0,
             "session_id": "",
+            "has_more": False,
+            "next_cursor": "",
         }
         if client_discovery is None:
             return empty_res
@@ -8999,38 +9157,102 @@ if type(remRing) == 'table' then
     end
   end
 end
+local sweepMore = false
+local nextCursor = ''
+local reqCursor = '{safe_cursor}'
+if sinceSeq == 0 and reqCursor == '' then
+  _G._HzUiSweepPending = false
+  _G._HzUiSweepCursor = nil
+end
 if inWorld and camX and camY and #pts < 220 then
   local prevCx = tonumber(_G._HzUiLastSweepCamX or -9999)
   local prevCy = tonumber(_G._HzUiLastSweepCamY or -9999)
-  if sinceSeq == 0 or math.abs(camX - prevCx) >= 12 or math.abs(camY - prevCy) >= 12 then
-    _G._HzUiLastSweepCamX = camX
-    _G._HzUiLastSweepCamY = camY
+  local pending = (_G._HzUiSweepPending == true)
+  local anchX = tonumber(_G._HzUiSweepAnchorX or camX)
+  local anchY = tonumber(_G._HzUiSweepAnchorY or camY)
+  local movedFromPrev = (math.abs(camX - prevCx) >= 12 or math.abs(camY - prevCy) >= 12)
+  local movedFromAnch = (math.abs(camX - anchX) >= 12 or math.abs(camY - anchY) >= 12)
+  local startNew = (sinceSeq == 0 and reqCursor == '') or (not pending and movedFromPrev) or (pending and movedFromAnch)
+  if startNew or pending or reqCursor ~= '' then
+    if startNew then
+      anchX = camX
+      anchY = camY
+      _G._HzUiSweepAnchorX = anchX
+      _G._HzUiSweepAnchorY = anchY
+      _G._HzUiSweepPending = false
+      _G._HzUiSweepCursor = nil
+    end
+    local curBx, curBy, curK = -1, -1, -1
+    if not startNew and reqCursor ~= '' then
+      local c1, c2, c3 = reqCursor:match('^(%-?%d+):(%-?%d+):(%-?%d+)$')
+      if c1 and c2 and c3 then
+        curBx = tonumber(c1) or -1
+        curBy = tonumber(c2) or -1
+        curK = tonumber(c3) or -1
+      end
+    elseif not startNew and pending and type(_G._HzUiSweepCursor) == 'table' then
+      curBx = tonumber(_G._HzUiSweepCursor.bx) or -1
+      curBy = tonumber(_G._HzUiSweepCursor.by) or -1
+      curK = tonumber(_G._HzUiSweepCursor.k) or -1
+    end
     local grid = _G._MasterSpatialGrid
     if type(grid) == 'table' then
-      local bx0 = math.max(0, math.floor((camX - 75) / 50))
-      local bx1 = math.min(32, math.floor((camX + 75) / 50))
-      local by0 = math.max(0, math.floor((camY - 75) / 50))
-      local by1 = math.min(32, math.floor((camY + 75) / 50))
+      local bx0 = math.max(0, math.floor((anchX - 75) / 50))
+      local bx1 = math.min(32, math.floor((anchX + 75) / 50))
+      local by0 = math.max(0, math.floor((anchY - 75) / 50))
+      local by1 = math.min(32, math.floor((anchY + 75) / 50))
+      local finishedAll = true
       for bx = bx0, bx1 do
-        for by = by0, by1 do
-          local bucket = grid[by * 4096 + bx]
-          if type(bucket) == 'table' then
-            for k, entry in pairs(bucket) do
-              if type(entry) == 'table' and entry.pointInfo then
-                local eSess = entry._liveSessionId or entry.pointInfo._liveSessionId
-                if liveSess == '' or eSess == nil or eSess == liveSess then
-                  packPt(k, entry.pointInfo, sid)
+        if bx >= curBx then
+          for by = by0, by1 do
+            if not (bx == curBx and by < curBy) then
+              local bucket = grid[by * 4096 + bx]
+              if type(bucket) == 'table' then
+                local minK = (bx == curBx and by == curBy) and curK or -1
+                local bkeys = {{}}
+                for k, entry in pairs(bucket) do
+                  local kn = tonumber(k)
+                  if kn and kn > minK and type(entry) == 'table' and entry.pointInfo then
+                    bkeys[#bkeys + 1] = kn
+                  end
                 end
-                if #pts >= 220 then break end
+                table.sort(bkeys)
+                for i = 1, #bkeys do
+                  local kn = bkeys[i]
+                  local entry = bucket[kn] or bucket[tostring(kn)]
+                  if type(entry) == 'table' and entry.pointInfo then
+                    local eSess = entry._liveSessionId or entry.pointInfo._liveSessionId
+                    if liveSess == '' or eSess == nil or eSess == liveSess then
+                      packPt(kn, entry.pointInfo, sid)
+                    end
+                    if #pts >= 220 then
+                      sweepMore = true
+                      finishedAll = false
+                      _G._HzUiSweepPending = true
+                      _G._HzUiSweepCursor = {{ bx = bx, by = by, k = kn }}
+                      nextCursor = tostring(bx) .. ':' .. tostring(by) .. ':' .. tostring(kn)
+                      break
+                    end
+                  end
+                end
               end
+              if sweepMore then break end
             end
           end
-          if #pts >= 220 then break end
         end
-        if #pts >= 220 then break end
+        if sweepMore then break end
+      end
+      if finishedAll then
+        _G._HzUiSweepPending = false
+        _G._HzUiSweepCursor = nil
+        _G._HzUiLastSweepCamX = anchX
+        _G._HzUiLastSweepCamY = anchY
       end
     end
   end
+elseif inWorld and camX and camY and _G._HzUiSweepPending == true and type(_G._HzUiSweepCursor) == 'table' then
+  sweepMore = true
+  nextCursor = tostring(_G._HzUiSweepCursor.bx or 0) .. ':' .. tostring(_G._HzUiSweepCursor.by or 0) .. ':' .. tostring(_G._HzUiSweepCursor.k or 0)
 end
 return rjson.encode({{
   ok = true, srv = sid, in_world = inWorld,
@@ -9038,7 +9260,8 @@ return rjson.encode({{
   hq_x = hqX, hq_y = hqY, p_uid = pUid, p_name = pName,
   latest_seq = latestSeq, pts = pts, removed = removed,
   session_id = liveSess, world_cache_epoch = cacheEpoch,
-  last_save_ts = lastSaveTs, cached_hq_total = cachedHqTotal
+  last_save_ts = lastSaveTs, cached_hq_total = cachedHqTotal,
+  sweep_more = sweepMore, next_cursor = nextCursor
 }})
 """
         try:
@@ -9063,6 +9286,7 @@ return rjson.encode({{
         cached_hq_total = _safe_int(parsed.get("cached_hq_total"), 0)
 
         cache_reset = False
+        abs_data_dir = os.path.abspath(data_dir)
         epoch_map = getattr(self, "_live_map_epoch_by_client", None)
         if not isinstance(epoch_map, dict):
             epoch_map = {}
@@ -9075,15 +9299,33 @@ return rjson.encode({{
             with _MAP_INDEX_LOCK:
                 _WORLD_MAP_INDEX_CACHE.clear()
         elif live_epoch > 0:
-            epoch_sec = live_epoch / 1000.0 if live_epoch > 10_000_000_000 else float(live_epoch)
             with _MAP_INDEX_LOCK:
-                stale_disk = any(
-                    isinstance(v, dict) and float(v.get("newest_mtime") or 0.0) < epoch_sec
-                    for v in _WORLD_MAP_INDEX_CACHE.values()
-                )
-                if stale_disk and last_save_ts >= int(epoch_sec):
-                    _WORLD_MAP_INDEX_CACHE.clear()
-                    cache_reset = True
+                has_cached_entries = bool(_WORLD_MAP_INDEX_CACHE)
+            if has_cached_entries:
+                disk_newest_mtime = 0.0
+                cache_dir = os.path.join(abs_data_dir, "cache")
+                try:
+                    if os.path.isdir(cache_dir):
+                        with os.scandir(cache_dir) as it:
+                            for entry in it:
+                                nm = entry.name
+                                if nm.startswith("world_map_cache") and nm.endswith(".json") and entry.is_file():
+                                    st_m = float(entry.stat().st_mtime)
+                                    if st_m > disk_newest_mtime:
+                                        disk_newest_mtime = st_m
+                except OSError:
+                    disk_newest_mtime = 0.0
+                if disk_newest_mtime > 0.0:
+                    with _MAP_INDEX_LOCK:
+                        stale_keys = [
+                            k
+                            for k, v in _WORLD_MAP_INDEX_CACHE.items()
+                            if isinstance(v, dict)
+                            and ((isinstance(k, tuple) and k and k[0] == abs_data_dir) or k == abs_data_dir)
+                            and disk_newest_mtime > float(v.get("newest_mtime") or 0.0) + 1e-6
+                        ]
+                        for k in stale_keys:
+                            _WORLD_MAP_INDEX_CACHE.pop(k, None)
         if live_session_id or live_epoch > 0:
             epoch_map[client_key] = cur_epoch_sig
 
@@ -9136,6 +9378,8 @@ return rjson.encode({{
             "session_id": live_session_id,
             "cached_hq_total": cached_hq_total,
             "cache_reset": cache_reset,
+            "has_more": bool(parsed.get("sweep_more")),
+            "next_cursor": str(parsed.get("next_cursor") or ""),
         }
 
     def trigger_full_map_load(self) -> dict[str, Any]:
@@ -9149,13 +9393,16 @@ return rjson.encode({{
         data_dir = _resolve_map_data_dir()
         index = _get_world_map_index(data_dir, dedup_by_uid=True)
         now_ts = time.time()
-        cache_meta = self._build_cache_meta(index, now_ts)
+        with _MAP_INDEX_LOCK:
+            cache_meta = self._build_cache_meta(index, now_ts)
+            dedup_hqs: list[dict[str, Any]] = list(index.get("dedup_hqs") or [])
+            rss_list: list[dict[str, Any]] = list(index.get("rss") or [])
+            idx_seq = index.get("_index_seq")
+            servers_snap = list(index.get("servers") or [])
+            roster_matched_cnt = int(index.get("roster_matched_count") or 0)
         world_season = self._detect_world_season(index=index)
         grid_size = _safe_int(world_season.get("grid_size"), 1000)
         origin = self._resolve_map_origin(index, grid_size=grid_size)
-
-        dedup_hqs: list[dict[str, Any]] = index.get("dedup_hqs") or []
-        rss_list: list[dict[str, Any]] = index.get("rss") or []
 
         unshielded_hqs = 0
         shielded_hqs = 0
@@ -9204,7 +9451,7 @@ return rjson.encode({{
             min_members=5,
             origin_x=origin["x"],
             origin_y=origin["y"],
-            index_seq=index.get("_index_seq"),
+            index_seq=idx_seq,
         )
 
         top_alliances = [
@@ -9229,9 +9476,9 @@ return rjson.encode({{
                 "rss_lv6_unoccupied": rss_lv6_unocc,
                 "rss_special_nodes": rss_special,
                 "clusters_count": len(clusters),
-                "roster_matched_count": int(index.get("roster_matched_count") or 0),
+                "roster_matched_count": roster_matched_cnt,
             },
-            "servers": list(index.get("servers") or []),
+            "servers": servers_snap,
             "alliances": top_alliances,
             "top_clusters": clusters[:10],
             "player_origin": origin,
@@ -9269,8 +9516,12 @@ return rjson.encode({{
         clamped_min_members = max(2, 5 if min_members is None else _safe_int(min_members, 5))
         srv_val = max(0, 0 if server_id is None else _safe_int(server_id, 0))
         hq_val = max(1, 1 if min_hq is None else _safe_int(min_hq, 1))
+        with _MAP_INDEX_LOCK:
+            dedup_hqs_snap = list(index.get("dedup_hqs") or [])
+            idx_seq = index.get("_index_seq")
+            cache_meta_snap = self._build_cache_meta(index, now_ts)
         clusters = _compute_alliance_clusters(
-            index.get("dedup_hqs") or [],
+            dedup_hqs_snap,
             now_ts=now_ts,
             cluster_radius=clamped_radius,
             min_members=clamped_min_members,
@@ -9280,7 +9531,7 @@ return rjson.encode({{
             search=str(search or ""),
             origin_x=origin["x"],
             origin_y=origin["y"],
-            index_seq=index.get("_index_seq"),
+            index_seq=idx_seq,
         )
         return {
             "ok": True,
@@ -9289,7 +9540,7 @@ return rjson.encode({{
             "cluster_radius": clamped_radius,
             "min_members": clamped_min_members,
             "origin": origin,
-            "cache_meta": self._build_cache_meta(index, now_ts),
+            "cache_meta": cache_meta_snap,
         }
 
     def query_map_rip_targets(self, filters: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -9368,11 +9619,42 @@ return rjson.encode({{
         matched_hqs: list[tuple[int, dict[str, Any], bool, int, int]] = []
         unshielded_hq_count = 0
         skip_hq_scan = (mode == "rss")
-        hq_source = (
-            (index.get("hqs_by_server") or {}).get(server_id, [])
-            if (server_id > 0 and isinstance(index.get("hqs_by_server"), dict))
-            else (index.get("hqs") or [])
+        skip_rss_for_hq_filters = (
+            mode in ("hqs", "unshielded")
+            or (
+                mode != "rss"
+                and (
+                    bool(alliance_q)
+                    or known_power_only
+                    or min_power > 0
+                    or shield_state == "shielded"
+                )
+            )
         )
+        need_clusters = bool(include_clusters or mode in ("clusters", "all"))
+        with _MAP_INDEX_LOCK:
+            hq_source = (
+                list(
+                    (index.get("hqs_by_server") or {}).get(server_id, [])
+                    if (server_id > 0 and isinstance(index.get("hqs_by_server"), dict))
+                    else (index.get("hqs") or [])
+                )
+                if not skip_hq_scan
+                else []
+            )
+            rss_source = (
+                list(
+                    (index.get("rss_by_server") or {}).get(server_id, [])
+                    if (server_id > 0 and isinstance(index.get("rss_by_server"), dict))
+                    else (index.get("rss") or [])
+                )
+                if not skip_rss_for_hq_filters
+                else []
+            )
+            dedup_hqs_snap = list(index.get("dedup_hqs") or []) if need_clusters else []
+            idx_seq = index.get("_index_seq")
+            cache_meta_snap = self._build_cache_meta(index, now_ts)
+            servers_snap = list(index.get("servers") or [])
         max_dist_sq = max_distance * max_distance if max_distance > 0 else 0.0
         if not skip_hq_scan:
             for hq in hq_source:
@@ -9424,24 +9706,7 @@ return rjson.encode({{
                 matched_hqs.append((0, hq, is_shielded, pe, dist_sq))
 
         matched_rss: list[tuple[int, dict[str, Any], bool, int, int]] = []
-        skip_rss_for_hq_filters = (
-            mode in ("hqs", "unshielded")
-            or (
-                mode != "rss"
-                and (
-                    bool(alliance_q)
-                    or known_power_only
-                    or min_power > 0
-                    or shield_state == "shielded"
-                )
-            )
-        )
         if not skip_rss_for_hq_filters:
-            rss_source = (
-                (index.get("rss_by_server") or {}).get(server_id, [])
-                if (server_id > 0 and isinstance(index.get("rss_by_server"), dict))
-                else (index.get("rss") or [])
-            )
             for r in rss_source:
                 sid = int(r.get("server_id") or 0)
                 if server_id > 0 and sid != server_id:
@@ -9471,9 +9736,9 @@ return rjson.encode({{
 
                 matched_rss.append((1, r, False, 0, dist_sq))
 
-        if include_clusters or mode in ("clusters", "all"):
+        if need_clusters:
             clusters = _compute_alliance_clusters(
-                index.get("dedup_hqs") or [],
+                dedup_hqs_snap,
                 now_ts=now_ts,
                 cluster_radius=cluster_radius,
                 min_members=min_members,
@@ -9484,7 +9749,7 @@ return rjson.encode({{
                 alliance=alliance_q,
                 origin_x=ox,
                 origin_y=oy,
-                index_seq=index.get("_index_seq"),
+                index_seq=idx_seq,
             )
             if max_distance > 0:
                 clusters = [c for c in clusters if c.get("distance") is None or c["distance"] <= max_distance]
@@ -9632,8 +9897,8 @@ return rjson.encode({{
             "radar_truncated": radar_truncated,
             "clusters": clusters,
             "origin": origin,
-            "cache_meta": self._build_cache_meta(index, now_ts),
-            "servers": list(index.get("servers") or []),
+            "cache_meta": cache_meta_snap,
+            "servers": servers_snap,
         }
 
     def search_map_players(
@@ -9675,11 +9940,12 @@ return rjson.encode({{
             if 0 <= cx <= max_coord and 0 <= cy <= max_coord:
                 coord_xy = (cx, cy)
 
-        hqs: list[dict[str, Any]] = (
-            (index.get("hqs_by_server") or {}).get(srv_filter, [])
-            if (srv_filter > 0 and isinstance(index.get("hqs_by_server"), dict))
-            else (index.get("dedup_hqs") or index.get("hqs") or [])
-        )
+        with _MAP_INDEX_LOCK:
+            hqs: list[dict[str, Any]] = list(
+                (index.get("hqs_by_server") or {}).get(srv_filter, [])
+                if (srv_filter > 0 and isinstance(index.get("hqs_by_server"), dict))
+                else (index.get("dedup_hqs") or index.get("hqs") or [])
+            )
 
         # Strip optional leading/trailing brackets so "[WARG] Hay" matches smoothly
         q_clean = q.replace("[", "").replace("]", "").strip()
@@ -9821,7 +10087,10 @@ return rjson.encode({{
         data_dir = _resolve_map_data_dir()
         index = _get_world_map_index(data_dir, dedup_by_uid=True)
         now_ts = time.time()
-        cache_meta = self._build_cache_meta(index, now_ts)
+        with _MAP_INDEX_LOCK:
+            cache_meta = self._build_cache_meta(index, now_ts)
+            hqs_by_uid: dict[str, dict[str, Any]] = dict(index.get("hqs_by_uid") or {})
+            dedup_hqs: list[dict[str, Any]] = list(index.get("dedup_hqs") or [])
         origin = self._resolve_map_origin(index)
         ox, oy = int(origin["x"]), int(origin["y"])
 
@@ -9830,9 +10099,6 @@ return rjson.encode({{
         pinned_players: dict[str, dict[str, Any]] = wl["players"]
         pinned_alliances: list[str] = wl["alliances"]
         pinned_al_low = {a.lower() for a in pinned_alliances}
-
-        hqs_by_uid: dict[str, dict[str, Any]] = index.get("hqs_by_uid") or {}
-        dedup_hqs: list[dict[str, Any]] = index.get("dedup_hqs") or []
 
         combined: dict[str, dict[str, Any]] = {}
         sources: dict[str, set[str]] = {}
@@ -10083,8 +10349,10 @@ return rjson.encode({{
                 with self._lock:
                     cfg = multi_client_bot.load_config()
                     cfg["ui_language"] = code
-                    multi_client_bot.save_config(cfg)
-                    self._config_snapshot_cache = None
+                    snap_lock = getattr(self, "_config_snap_lock", None) or self._lock
+                    with snap_lock:
+                        multi_client_bot.save_config(cfg)
+                        self._invalidate_config_snapshot_cache()
                 saved = True
             except Exception:
                 pass
@@ -11104,14 +11372,19 @@ return rjson.encode({{
         prefs = self._read_heinz_login_prefs()
         with self._lock:
             cur_mode = str((self._heinz_auth_session or {}).get("mode") or "")
+        has_dpapi_token = False
         if av is not None and cur_mode != "guest":
             try:
-                if av.has_dpapi_secret("communityz", "bearer_token"):
-                    self.get_heinz_auth_status(verify_remote=True)
+                has_dpapi_token = bool(av.has_dpapi_secret("communityz", "bearer_token"))
+                if has_dpapi_token and bool(check_remote):
+                    res_auth = self.get_heinz_auth_status(verify_remote=True)
+                    if isinstance(res_auth, dict) and "has_dpapi_token" in res_auth:
+                        has_dpapi_token = bool(res_auth["has_dpapi_token"])
             except Exception:
                 pass
         with self._lock:
             auth_copy = dict(getattr(self, "_heinz_auth_session", {"signed_in": False, "mode": "", "identifier": ""}))
+        auth_copy["has_dpapi_token"] = has_dpapi_token
         auth_copy["remember"] = bool(prefs.get("remember", True))
         auth_copy["remembered_identifier"] = str(prefs.get("identifier") or "")
         auth_copy["communityz_url"] = self._resolve_communityz_api_url()
@@ -12514,7 +12787,9 @@ return rjson.encode({{
                     "color": col,
                 }
 
-        st_num = int(state_id or (self.env or {}).get("serverId") or 694)
+        with self._lock:
+            env_srv = (self.env or {}).get("serverId")
+        st_num = int(state_id or env_srv or 694)
         roster_candidates = [
             os.path.join(HEINZ_DATA_DIR, "json cache", "bracket data", f"state_{st_num}", "top10_alliance_rosters.json"),
             os.path.join(DATA_DIR, "json cache", "bracket data", f"state_{st_num}", "top10_alliance_rosters.json"),
@@ -13326,8 +13601,10 @@ return rjson.encode({{
                         main_t["hero_progression"] = bool(raw["auto_run"])
                     elif rk == "farm":
                         farm_t["hero_progression"] = bool(raw["auto_run"])
-                multi_client_bot.save_config(cur)
-                self._config_snapshot_cache = None
+                snap_lock = getattr(self, "_config_snap_lock", None) or self._lock
+                with snap_lock:
+                    multi_client_bot.save_config(cur)
+                    self._invalidate_config_snapshot_cache()
                 auto_run_main = bool(main_t.get("hero_progression", False))
                 auto_run_farm = bool(farm_t.get("hero_progression", True))
             self.log("Saved Hero Progression rules.", "ok")
@@ -14036,8 +14313,10 @@ return rjson.encode({{
                     cfg.setdefault("enabled_tasks", {})["seasonal_dailies"] = val
                 if val and isinstance(cfg.get("enabled_tasks"), dict):
                     cfg["enabled_tasks"]["seasonal_dailies"] = True
-                multi_client_bot.save_config(cfg)
-                self._config_snapshot_cache = None
+                snap_lock = getattr(self, "_config_snap_lock", None) or self._lock
+                with snap_lock:
+                    multi_client_bot.save_config(cfg)
+                    self._invalidate_config_snapshot_cache()
                 flags = {
                     "enabled": bool(main_t.get("seasonal_dailies", True) or farm_t.get("seasonal_dailies", True)),
                     "main_enabled": bool(main_t.get("seasonal_dailies", True)),
@@ -14450,7 +14729,8 @@ return rjson.encode({{
             self._open_named_file("unshielded_targets.xlsx")
             return {"ok": True}
         if action_id == "open_active_migration":
-            s = self.env.get("serverId", 694)
+            with self._lock:
+                s = self.env.get("serverId", 694)
             perfect_path = os.path.join(BRACKET_DIR, f"State {s} Migration.xlsx")
             master_path = os.path.join(SCRATCH_DIR, f"State_{s}_Top_10_Alliances_Migration_Master.xlsx")
             if os.path.exists(perfect_path):
@@ -14463,7 +14743,8 @@ return rjson.encode({{
                 self._open_bracket_folder()
             return {"ok": True}
         if action_id == "export_top10":
-            s = self.env.get("serverId", 694)
+            with self._lock:
+                s = self.env.get("serverId", 694)
             for cand in (
                 os.path.join(BRACKET_DIR, f"State {s} Migration.xlsx"),
                 os.path.join(SCRATCH_DIR, f"State_{s}_Top_10_Alliances_Migration_Master.xlsx"),
@@ -14476,7 +14757,9 @@ return rjson.encode({{
             self.log("Top 10 Alliances Excel workbook not found.", "warn")
             return {"ok": False}
         if action_id == "open_selected_bracket_state":
-            sel = str(p.get("state") or f"State {self.env.get('serverId', 694)}")
+            with self._lock:
+                env_srv = self.env.get("serverId", 694)
+            sel = str(p.get("state") or f"State {env_srv}")
             target_name = f"{sel} Migration.xlsx"
             target_path = os.path.join(BRACKET_DIR, target_name)
             if os.path.exists(target_path):
@@ -14747,7 +15030,9 @@ return rjson.encode({{
                         )
                         self.ensure_daemon_running()
                         self._exec_bg_action("scan_fleet", {})
-                        if self.target_pid:
+                        with self._lock:
+                            has_tgt = bool(self.target_pid)
+                        if has_tgt:
                             self._exec_bg_action("apply_engine", {})
                     else:
                         self.log(f"Setup error: {info.get('error', 'Unknown error')}", "err")
@@ -14979,7 +15264,8 @@ return rjson.encode({{
                     scope = str(p.get("scope") or "All Running")
                     target_arg = "all"
                     if scope == "Selected Client":
-                        target_arg = self.selected_client_label or (str(self.target_pid) if self.target_pid else "all")
+                        with self._lock:
+                            target_arg = self.selected_client_label or (str(self.target_pid) if self.target_pid else "all")
                     elif scope == "Main Only":
                         target_arg = "Main"
                     elif scope == "Farms Only":
@@ -15028,7 +15314,9 @@ return rjson.encode({{
                 if not task_name:
                     return
                 dry_run = bool(p.get("dry_run", False))
-                target = str(p.get("target") or self.selected_client_label or (str(self.target_pid) if self.target_pid else "all"))
+                with self._lock:
+                    default_target = self.selected_client_label or (str(self.target_pid) if self.target_pid else "all")
+                target = str(p.get("target") or default_target)
                 hp_locks: list[str] | None = None
                 if task_name == "hero_progression":
                     hp_locks = self._begin_hero_progression_lock(self._resolve_hero_progression_pids(target))
@@ -15237,12 +15525,14 @@ return rjson.encode({{
                 if not self._begin_action("sync_google_bracket"):
                     return
                 try:
-                    live_refresh = bool(self.running_clients)
+                    with self._lock:
+                        live_refresh = bool(self.running_clients)
+                        tgt_pid = self.target_pid
                     extra = ["--states", "all"]
                     if live_refresh:
                         extra.append("--refresh-live")
-                        if self.target_pid:
-                            extra.extend(["--pid", str(self.target_pid)])
+                        if tgt_pid:
+                            extra.extend(["--pid", str(tgt_pid)])
                     self.log("Syncing all 16 Google Drive Bracket spreadsheets...", "info")
                     res = self._run_tool("sync bracket drive sheets.py", extra, timeout=480)
                     self.log(f"Google Sync: {res.stdout.strip() or res.stderr.strip() or 'Done'}", "ok" if res.returncode == 0 else "err")

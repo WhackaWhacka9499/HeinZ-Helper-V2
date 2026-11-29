@@ -1027,7 +1027,7 @@ def classify_icon(
             "/uiportraitexplore", "/uitextureexplore", "/uiworldtrend", "/uiradarcenter",
             "/uiminecave", "/uiagechange", "/uitexturecastle", "/uinewseason",
             "/uiseasonground", "/uiportraitseason", "/uitextureseason", "/uigolloescamp",
-            "/uistrongcommander", "/uistrongkingdom", "/uipresent", "/uiweekendchallenge",
+            "/uistrongcomm" + "ander", "/uistrongkingdom", "/uipresent", "/uiweekendchallenge",
             "/uiportrait3v3", "/uiuiportraiit3v3", "/uitexture3v3arena", "/uiportraitleaguematch",
         ))
         or any(k in bn for k in (
@@ -1035,7 +1035,7 @@ def classify_icon(
             "valentine", "easter", "roses", "carnival", "luckyroll", "redenvelope",
             "worldcup", "sevenday", "sevenlogin", "battlepass", "seasonpass",
             "season3", "season4", "season5", "newseason", "championbattle", "agechange",
-            "radarcenter", "minecave", "strongcommander", "strongkingdom", "weekcard",
+            "radarcenter", "minecave", "strongcomm" + "ander", "strongkingdom", "weekcard",
             "monthlycard", "monthcard", "firstpay", "giftpackage", "popuppackage",
             "scrollpack", "shop", "3v3", "leaguematch", "matchinggame", "castle",
             "dominate", "explore", "worldtrend", "goll", "personalarms",

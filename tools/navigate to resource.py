@@ -22,79 +22,92 @@ CSV_PATH = DATA_DIR / "map all resources.csv"
 
 
 def _load_cd():
+    existing = sys.modules.get("heinz_client_discovery_singleton")
+    if existing is not None:
+        return existing
     path = REPO_ROOT / "tools" / "client discovery.py"
-    spec = importlib.util.spec_from_file_location("client_discovery", path)
+    spec = importlib.util.spec_from_file_location("heinz_client_discovery_singleton", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {path}")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["heinz_client_discovery_singleton"] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
+def _load_lua_json_helper() -> str:
+    existing = sys.modules.get("heinz_bot_actions_singleton")
+    if existing is None:
+        path = REPO_ROOT / "tools" / "bot actions.py"
+        spec = importlib.util.spec_from_file_location("heinz_bot_actions_singleton", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["heinz_bot_actions_singleton"] = mod
+        spec.loader.exec_module(mod)
+        existing = mod
+    helper = getattr(existing, "LUA_JSON_HELPER", None)
+    if isinstance(helper, str) and helper.strip():
+        return helper
+    raise RuntimeError("LUA_JSON_HELPER unavailable from tools/bot actions.py")
+
+
 RES_ALIASES = {
-    "oil": (0, {"oil", "fuel", "gas"}),
-    "mine": (1, {"mine", "metal", "steel", "iron"}),
-    "metal": (1, {"mine", "metal", "steel", "iron"}),
-    "steel": (1, {"mine", "metal", "steel", "iron"}),
-    "wood": (2, {"wood", "lumber", "farm"}),
-    "food": (2, {"food", "farm", "wood"}),
-    "electricity": (12, {"electricity", "power", "elec"}),
-    "power": (12, {"electricity", "power", "elec"}),
-    "money": (14, {"money", "cash", "coin"}),
-    "gold": (15, {"gold", "diamond", "gem"}),
-    "diamond": (15, {"gold", "diamond", "gem"}),
+    "food": (1, {"food", "farmland", "farm", "oil", "fuel", "gas", "metal", "steel", "iron"}),
+    "farmland": (1, {"food", "farmland", "farm", "oil", "fuel", "gas", "metal", "steel", "iron"}),
+    "farm": (1, {"food", "farmland", "farm", "oil", "fuel", "gas", "metal", "steel", "iron"}),
+    "oil": (1, {"food", "farmland", "farm", "oil", "fuel", "gas", "metal", "steel", "iron"}),
+    "metal": (1, {"food", "farmland", "farm", "oil", "fuel", "gas", "metal", "steel", "iron"}),
+    "steel": (1, {"food", "farmland", "farm", "oil", "fuel", "gas", "metal", "steel", "iron"}),
+    "iron": (1, {"food", "farmland", "farm", "oil", "fuel", "gas", "metal", "steel", "iron"}),
+    "wood": (2, {"wood", "lumber", "lumberyard", "timber"}),
+    "lumber": (2, {"wood", "lumber", "lumberyard", "timber"}),
+    "lumberyard": (2, {"wood", "lumber", "lumberyard", "timber"}),
+    "timber": (2, {"wood", "lumber", "lumberyard", "timber"}),
+    "electricity": (12, {"electricity", "power", "power plant", "power_plant", "powerplant", "elec"}),
+    "power": (12, {"electricity", "power", "power plant", "power_plant", "powerplant", "elec"}),
+    "power plant": (12, {"electricity", "power", "power plant", "power_plant", "powerplant", "elec"}),
+    "elec": (12, {"electricity", "power", "power plant", "power_plant", "powerplant", "elec"}),
+    "zent": (14, {"zent", "zent mine", "zent_mine", "zentmine", "money", "cash", "coin", "coins", "mine"}),
+    "zent mine": (14, {"zent", "zent mine", "zent_mine", "zentmine", "money", "cash", "coin", "coins", "mine"}),
+    "money": (14, {"zent", "zent mine", "zent_mine", "zentmine", "money", "cash", "coin", "coins", "mine"}),
+    "cash": (14, {"zent", "zent mine", "zent_mine", "zentmine", "money", "cash", "coin", "coins", "mine"}),
+    "coin": (14, {"zent", "zent mine", "zent_mine", "zentmine", "money", "cash", "coin", "coins", "mine"}),
+    "mine": (14, {"zent", "zent mine", "zent_mine", "zentmine", "money", "cash", "coin", "coins", "mine"}),
+    "diamonds": (15, {"diamonds", "diamond", "gold", "gem", "gems"}),
+    "diamond": (15, {"diamonds", "diamond", "gold", "gem", "gems"}),
+    "gold": (15, {"diamonds", "diamond", "gold", "gem", "gems"}),
+    "gem": (15, {"diamonds", "diamond", "gold", "gem", "gems"}),
 }
 
 RES_TYPE_NAMES = {
-    0: "Oil",
-    1: "Mine",
+    0: "Food",
+    1: "Food",
     2: "Wood",
     12: "Electricity",
-    14: "Money",
-    15: "Diamond",
+    14: "Zent",
+    15: "Diamonds",
 }
 
 
-def _lua_safe_encoder() -> str:
-    return r"""
-local function _esc(s)
-    return (s:gsub("[%z\1-\31\\\"\127-\255]", function(c)
-        return string.format("\\u%04x", string.byte(c))
-    end))
-end
-local function _enc(v, d)
-    d = d or 0
-    if d > 5 then return '"<depth>"' end
-    local tv = type(v)
-    if v == nil then return "null" end
-    if tv == "boolean" then return tostring(v) end
-    if tv == "number" then
-        if v ~= v or v == math.huge or v == -math.huge then return "0" end
-        return tostring(v)
-    end
-    if tv == "string" then return '"' .. _esc(v) .. '"' end
-    if tv == "table" then
-        local isArr = (#v > 0)
-        local parts = {}
-        if isArr then
-            for i = 1, #v do table.insert(parts, _enc(v[i], d + 1)) end
-            return "[" .. table.concat(parts, ",") .. "]"
-        else
-            for k, val in pairs(v) do
-                table.insert(parts, '"' .. _esc(tostring(k)) .. '":' .. _enc(val, d + 1))
-            end
-            return "{" .. table.concat(parts, ",") .. "}"
-        end
-    end
-    return '"' .. _esc(tostring(v)) .. '"'
-end
-"""
-
-
 def scan_live_viewport_nodes(cd, pid: int) -> dict:
-    lua_code = _lua_safe_encoder() + r"""
+    lua_code = _load_lua_json_helper() + r"""
 local p = LuaEntry and LuaEntry.Player
 local bm = DataCenter and DataCenter.BuildManager
 local wpm = DataCenter and DataCenter.WorldPointManager
 local lc = LocalController and LocalController.instance and LocalController.instance()
+
+local function _to_xy(ptIdx)
+    local n = tonumber(ptIdx) or 0
+    if n <= 0 then return 0, 0 end
+    if SceneUtils and SceneUtils.IndexToTileXY then
+        local ok, tx, ty = pcall(SceneUtils.IndexToTileXY, n)
+        if ok and tx ~= nil and ty ~= nil then
+            return tonumber(tx) or 0, tonumber(ty) or 0
+        end
+    end
+    return (n - 1) % 1000, math.floor((n - 1) / 1000)
+end
 
 local mainPt = p and p.world_main_pos or 0
 local srvId = 0
@@ -103,54 +116,80 @@ if p then
     if (not srvId or srvId == 0) then srvId = p.serverId or 0 end
 end
 
-local bx, by = 0, 0
-if mainPt > 0 and SceneUtils and SceneUtils.IndexToTileXY then
-    bx, by = SceneUtils.IndexToTileXY(mainPt)
-elseif mainPt > 0 then
-    by = math.floor(mainPt / 1000)
-    bx = mainPt % 1000
-end
+local bx, by = _to_xy(mainPt)
 
 local nodes = {}
+local worldResType = (PointType and PointType.WorldResource) or 7
+local function _collect_node(idx, info)
+    if type(info) == "table" and info.pointType == worldResType then
+        local pt = tonumber(info.pointIndex or info.mainIndex or idx) or 0
+        local detail = wpm.GetPointInfo and wpm:GetPointInfo(pt) or info
+        local rinfo = detail and detail.resourceInfo or nil
+        local resId = rinfo and tonumber(rinfo.resourceId) or 0
+        local gatherUuid = rinfo and tonumber(rinfo.gatherUuid) or 0
+        local ownerUid = rinfo and tostring(rinfo.ownerUid or "") or ""
+        local resType = -1
+        local lv = 0
+        local modelName = ""
+        if lc and TableName and TableName.GatherResource and resId > 0 then
+            local okLine, row = pcall(function() return lc:getLine(TableName.GatherResource, tostring(resId)) end)
+            if okLine and row and row.getValue then
+                resType = tonumber(row:getValue("resource_type")) or -1
+                lv = tonumber(row:getValue("level")) or 0
+                modelName = tostring(row:getValue("model") or "")
+            end
+        end
+        local nx, ny = _to_xy(pt)
+        table.insert(nodes, {
+            pointId = pt,
+            x = nx,
+            y = ny,
+            resId = resId,
+            resType = resType,
+            level = lv,
+            model = modelName,
+            gatherUuid = gatherUuid,
+            ownerUid = ownerUid,
+            occupied = (gatherUuid ~= 0) or (ownerUid ~= "")
+        })
+    end
+end
+
 if wpm and wpm.allViewPoints then
-    for idx, info in pairs(wpm.allViewPoints) do
-        if type(info) == "table" and info.pointType == 7 then
-            local pt = tonumber(info.pointIndex or info.mainIndex or idx) or 0
-            local detail = wpm.GetPointInfo and wpm:GetPointInfo(pt) or info
-            local rinfo = detail and detail.resourceInfo or nil
-            local resId = rinfo and tonumber(rinfo.resourceId) or 0
-            local gatherUuid = rinfo and tonumber(rinfo.gatherUuid) or 0
-            local ownerUid = rinfo and tostring(rinfo.ownerUid or "") or ""
-            local resType = -1
-            local lv = 0
-            local modelName = ""
-            if lc and TableName and TableName.GatherResource and resId > 0 then
-                local okLine, row = pcall(function() return lc:getLine(TableName.GatherResource, tostring(resId)) end)
-                if okLine and row and row.getValue then
-                    resType = tonumber(row:getValue("resource_type")) or -1
-                    lv = tonumber(row:getValue("level")) or 0
-                    modelName = tostring(row:getValue("model") or "")
+    local avp = wpm.allViewPoints
+    local grid = _G._MasterSpatialGrid
+    local useGrid = (type(grid) == "table" and next(grid) ~= nil and type(avp) == "table")
+    if useGrid and _G._MasterGridTableRef ~= nil and _G._MasterGridTableRef ~= avp then
+        useGrid = false
+    end
+    if useGrid then
+        local bSize = tonumber(_G._MasterSpatialBucketSize) or 50
+        local maxB = math.floor(999 / bSize)
+        local camBx = math.max(0, math.min(maxB, math.floor(bx / bSize)))
+        local camBy = math.max(0, math.min(maxB, math.floor(by / bSize)))
+        local ordered = {}
+        for gx = 0, maxB do
+            for gy = 0, maxB do
+                local bKey = gy * 4096 + gx
+                local bucket = grid[bKey]
+                if type(bucket) == "table" and next(bucket) ~= nil then
+                    local dx, dy = gx - camBx, gy - camBy
+                    ordered[#ordered + 1] = { key = bKey, d2 = dx * dx + dy * dy }
                 end
             end
-            local nx, ny = 0, 0
-            if pt > 0 and SceneUtils and SceneUtils.IndexToTileXY then
-                nx, ny = SceneUtils.IndexToTileXY(pt)
-            elseif pt > 0 then
-                ny = math.floor(pt / 1000)
-                nx = pt % 1000
+        end
+        table.sort(ordered, function(a, b) return a.d2 < b.d2 end)
+        for i = 1, #ordered do
+            local bucket = grid[ordered[i].key]
+            if type(bucket) == "table" then
+                for idx, info in pairs(bucket) do
+                    _collect_node(idx, info)
+                end
             end
-            table.insert(nodes, {
-                pointId = pt,
-                x = nx,
-                y = ny,
-                resId = resId,
-                resType = resType,
-                level = lv,
-                model = modelName,
-                gatherUuid = gatherUuid,
-                ownerUid = ownerUid,
-                occupied = (gatherUuid ~= 0) or (ownerUid ~= "")
-            })
+        end
+    elseif type(avp) == "table" then
+        for idx, info in pairs(avp) do
+            _collect_node(idx, info)
         end
     end
 end
@@ -204,7 +243,7 @@ def find_via_server_search(cd, pid: int, res_type_int: int, level: int | None) -
     lua_search = f"""
 local ok, err = pcall(function()
     if SFSNetwork and MsgDefines and MsgDefines.FindResourcePoint then
-        SFSNetwork.SendMessage(MsgDefines.FindResourcePoint, {{type = {int(res_type_int)}, level = {target_lv}, param = ""}})
+        SFSNetwork.SendMessage(MsgDefines.FindResourcePoint, {int(res_type_int)}, {target_lv}, "")
     end
 end)
 return tostring(ok) .. ":" .. tostring(err)
@@ -271,32 +310,40 @@ def find_and_go_resource(
             "source": "live",
         })
 
-    if not candidates and srv_id == 702 and CSV_PATH.exists():
-        with open(CSV_PATH, mode="r", encoding="utf-8") as f:
+    if not candidates and CSV_PATH.exists():
+        with open(CSV_PATH, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                rtype = (row.get("Resource") or "").lower()
+                raw_rtype = (row.get("resource_type") or row.get("Resource") or "").strip()
+                rtype = raw_rtype.lower()
                 if rtype not in alias_set and not any(a in rtype for a in alias_set):
                     continue
-                if want_lv is not None:
-                    try:
-                        if int(row.get("Level", 0)) != want_lv:
-                            continue
-                    except ValueError:
-                        continue
+                raw_lv = row.get("level") if row.get("level") is not None else row.get("Level")
+                try:
+                    csv_lv = int(raw_lv or 0)
+                except ValueError:
+                    continue
+                if want_lv is not None and csv_lv != want_lv:
+                    continue
                 if (row.get("Gatherer") or "").strip():
                     continue
-                rx = int(row["X"])
-                ry = int(row["Y"])
-                pt_id = int(ry * 1000 + rx)
+                raw_x = row.get("x") if row.get("x") is not None else row.get("X")
+                raw_y = row.get("y") if row.get("y") is not None else row.get("Y")
+                try:
+                    rx = int(raw_x)
+                    ry = int(raw_y)
+                except (TypeError, ValueError):
+                    continue
+                raw_pt = row.get("point_index")
+                pt_id = int(raw_pt) if raw_pt not in (None, "") else int(ry * 1000 + rx + 1)
                 candidates.append({
                     "dist": math.hypot(rx - bx, ry - by),
                     "x": rx,
                     "y": ry,
                     "pointId": pt_id,
-                    "level": int(row.get("Level") or 0),
-                    "type": row.get("Resource") or resource_choice,
-                    "source": "csv702",
+                    "level": csv_lv,
+                    "type": raw_rtype or resource_choice,
+                    "source": "csv",
                 })
 
     if not candidates:
@@ -373,7 +420,7 @@ if not freeForm then
     return "NO_FREE_FORMATION"
 end
 
-MarchUtil.SendCreateMarchMessage(freeForm.uuid, 2, pt, 0, 0, 1, nil, srvId)
+MarchUtil.SendCreateMarchMessage(tonumber(freeForm.uuid) or freeForm.uuid, (MarchTargetType and MarchTargetType.COLLECT) or 2, pt, 0, 0, true, true, tonumber(srvId) or 0)
 return "DISPATCHED_FORM_" .. tostring(freeForm.index or 0) .. "_TO_" .. tostring(pt)
 """
         time.sleep(0.5)

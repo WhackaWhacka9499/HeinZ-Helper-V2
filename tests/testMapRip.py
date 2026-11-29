@@ -1164,6 +1164,22 @@ class TestMapRipUiContracts(unittest.TestCase):
         self.assertIn("catch (err)", snap_src)
         self.assertNotIn("Number(snapBtn.dataset.x || 0)", html)
 
+    def test_b01_live_map_delta_has_shield_filter_and_reshield_eviction(self) -> None:
+        """B-01/B-10: _pollLiveMapDelta uses !pt.has_shield (never pt.shielded), evicts re-shielded HQs, and refreshes shield_left_sec/distance."""
+        html = (PROJECT_ROOT / "launcher" / "web" / "index.html").read_text(encoding="utf-8")
+        m_poll = re.search(r"async function _pollLiveMapDelta\b.*?\n\}", html, flags=re.S)
+        self.assertIsNotNone(m_poll)
+        poll_src = m_poll.group(0)
+        self.assertNotIn("pt.shielded", poll_src)
+        self.assertNotIn("upd.shielded", poll_src)
+        self.assertIn("!pt.has_shield", poll_src)
+        self.assertIn("violatesShield", poll_src)
+        self.assertIn("rowViolatesShield", poll_src)
+        self.assertIn("obj.shield_left_sec", poll_src)
+        self.assertIn("obj.distance", poll_src)
+        self.assertIn("refreshMergedFields(pts[idx])", poll_src)
+        self.assertIn("refreshMergedFields(row)", poll_src)
+
 
 if __name__ == "__main__":
     unittest.main()

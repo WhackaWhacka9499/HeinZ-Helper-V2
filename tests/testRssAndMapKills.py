@@ -801,6 +801,63 @@ class TestRssAndMapKillsMegamindContracts(unittest.TestCase):
         self.assertEqual(limit["status"], "physical_limit")
         self.assertEqual(limit["stop_reason"], "out_of_stamina")
 
+    def test_bot_mine_melee_canonical_resource_ids_1_2_12_14_15(self) -> None:
+        """bot mine melee.py maps canonical IDs 1=Food, 2=Wood, 12=Electricity, 14=Zent, 15=Diamonds and respects Lupa dry-run priority order."""
+        mm_path = PROJECT_ROOT / "tools" / "bot mine melee.py"
+        spec = importlib.util.spec_from_file_location("test_bot_mine_melee_ids_mod", str(mm_path))
+        assert spec is not None and spec.loader is not None
+        mm_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mm_mod)
+
+        expected_aliases = {
+            "1": "Food",
+            "2": "Wood",
+            "12": "Electricity",
+            "14": "Zent",
+            "15": "Diamonds",
+        }
+        for key, expected in expected_aliases.items():
+            self.assertEqual(mm_mod._FALLBACK_RES_ALIASES.get(key), expected)
+
+        self.assertEqual(
+            mm_mod._normalize_prio_list(["14", "12", "2", "15", "1"]),
+            ["Zent", "Electricity", "Wood", "Diamonds", "Food"],
+        )
+
+        # Lupa dry-run priority order check across Electricity (12) vs Diamonds (15) vs Wood (2)
+        cd = _LupaWorldMockCD()
+        cd.add_resource_point(451611, 308)  # Lv8 Diamonds (id 15)
+        cd.add_resource_point(451612, 508)  # Lv8 Electricity (id 12)
+        cd.add_resource_point(451613, 408)  # Lv8 Wood (id 2)
+        cd.lua.execute(
+            """
+            _G._testState.freeFormations = 1
+            _G._testState.unlockFormations = 1
+            _G._testState.formations = { { uuid = '10001', index = 1, state = 0, soldiers = 1000 } }
+            """
+        )
+        res = mm_mod.action_mine_melee_refresh(
+            cd,
+            99011,
+            dry_run=True,
+            reserve_formations=0,
+            cfg={
+                "mine_melee_refresh": {
+                    "resource_priority": ["12", "14", "15", "2", "1"],
+                    "min_level": 1,
+                    "max_level": 15,
+                    "max_distance": 150.0,
+                    "prefer_alliance_mine": False,
+                }
+            },
+            context={},
+        )
+        self.assertTrue(res.get("ok"), f"action_mine_melee_refresh failed: {res}")
+        would_disp = res.get("would_dispatch") or []
+        self.assertEqual(len(would_disp), 1)
+        self.assertEqual(would_disp[0]["pointId"], 451612)
+        self.assertEqual(would_disp[0]["resourceType"], "Electricity")
+
 
 # =============================================================================
 # Layer 2: lupa-Backed Lua Behavioral Tests

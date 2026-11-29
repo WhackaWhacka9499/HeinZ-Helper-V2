@@ -33,260 +33,101 @@ _MODULE_LOAD_LOCK = threading.Lock()
 _CD_SINGLETON_NAME = "heinz_client_discovery_singleton"
 _BA_SINGLETON_NAME = "heinz_bot_actions_singleton"
 
-LUA_JSON_HELPER = r"""
-local function _esc(s)
-  return '"' .. tostring(s):gsub('[%z\1-\31\\"\127]', function(c)
-    return string.format('\\u%04x', c:byte())
-  end) .. '"'
-end
-local _rjson = package and package.loaded and package.loaded.rapidjson
-local _rjsonEmptyMode = 0
-local _rjsonArrFn = nil
-local _rjsonArrMt = { __jsontype = 'array' }
-local _rjsonEmptyObjMode = 0
-local _rjsonObjFn = nil
-local _rjsonObjMt = { __jsontype = 'object' }
-local _RJSON_ABORT = {}
-if _rjson and type(_rjson.encode) == 'function' then
-  local okP, resP = pcall(_rjson.encode, {})
-  if okP and resP == '[]' then
-    _rjsonEmptyMode = 1
-  else
-    if type(_rjson.array) == 'function' then
-      local okA, arrVal = pcall(_rjson.array)
-      if okA and arrVal ~= nil then
-        local okAE, resAE = pcall(_rjson.encode, arrVal)
-        if okAE and resAE == '[]' then
-          _rjsonEmptyMode = 2
-          _rjsonArrFn = _rjson.array
-        end
-      end
-      if _rjsonEmptyMode == 0 then
-        local okA2, arrVal2 = pcall(_rjson.array, {})
-        if okA2 and arrVal2 ~= nil then
-          local okAE2, resAE2 = pcall(_rjson.encode, arrVal2)
-          if okAE2 and resAE2 == '[]' then
-            _rjsonEmptyMode = 2
-            _rjsonArrFn = function() return _rjson.array({}) end
-          end
-        end
-      end
-    end
-    if _rjsonEmptyMode == 0 then
-      local okM, resM = pcall(_rjson.encode, setmetatable({}, _rjsonArrMt))
-      if okM and resM == '[]' then
-        _rjsonEmptyMode = 3
-      end
-    end
-  end
-  if okP and resP == '{}' then
-    _rjsonEmptyObjMode = 1
-  else
-    if type(_rjson.object) == 'function' then
-      local okO, objVal = pcall(_rjson.object)
-      if okO and objVal ~= nil then
-        local okOE, resOE = pcall(_rjson.encode, objVal)
-        if okOE and resOE == '{}' then
-          _rjsonEmptyObjMode = 2
-          _rjsonObjFn = _rjson.object
-        end
-      end
-      if _rjsonEmptyObjMode == 0 then
-        local okO2, objVal2 = pcall(_rjson.object, {})
-        if okO2 and objVal2 ~= nil then
-          local okOE2, resOE2 = pcall(_rjson.encode, objVal2)
-          if okOE2 and resOE2 == '{}' then
-            _rjsonEmptyObjMode = 2
-            _rjsonObjFn = function() return _rjson.object({}) end
-          end
-        end
-      end
-    end
-    if _rjsonEmptyObjMode == 0 then
-      local okOM, resOM = pcall(_rjson.encode, setmetatable({}, _rjsonObjMt))
-      if okOM and resOM == '{}' then
-        _rjsonEmptyObjMode = 3
-      end
-    end
-  end
-end
-local function _jdict(t)
-  t = type(t) == 'table' and t or {}
-  if getmetatable(t) == nil then
-    setmetatable(t, _rjsonObjMt)
-  end
-  return t
-end
-local function _jarr(t)
-  t = type(t) == 'table' and t or {}
-  if getmetatable(t) == nil then
-    setmetatable(t, _rjsonArrMt)
-  end
-  return t
-end
-local function _safe_tostring(v)
-  local ok, s = pcall(tostring, v)
-  if ok then return s end
-  return '<' .. type(v) .. '>'
-end
-local function _collect_pairs(v)
-  local ks, vs, n = {}, {}, 0
-  for k, val in pairs(v) do
-    n = n + 1
-    ks[n] = k
-    vs[n] = val
-  end
-  return ks, vs, n
-end
-local function _sanitize_json(v, d)
-  d = d or 0
-  local t = type(v)
-  if t == 'nil' or t == 'boolean' or t == 'string' then
-    return v
-  elseif t == 'number' then
-    if v ~= v or v == math.huge or v == -math.huge then return nil end
-    return v
-  elseif t == 'table' then
-    if d > 6 then return '<depth>' end
-    local mt = getmetatable(v)
-    local jt = (type(mt) == 'table' and mt.__jsontype) or nil
-    local isArr, maxI, cnt = (jt ~= 'object'), 0, 0
-    for k, _ in pairs(v) do
-      cnt = cnt + 1
-      if isArr then
-        if type(k) ~= 'number' or k < 1 or math.floor(k) ~= k then
-          isArr = false
-        elseif k > maxI then
-          maxI = k
-        end
-      end
-    end
-    if cnt == 0 then
-      if jt == 'object' then
-        if _rjsonEmptyObjMode == 1 then return {} end
-        if _rjsonEmptyObjMode == 2 then return _rjsonObjFn() end
-        if _rjsonEmptyObjMode == 3 then return setmetatable({}, _rjsonObjMt) end
-        return _RJSON_ABORT
-      end
-      if _rjsonEmptyMode == 1 then return {} end
-      if _rjsonEmptyMode == 2 then return _rjsonArrFn() end
-      if _rjsonEmptyMode == 3 then return setmetatable({}, _rjsonArrMt) end
-      return _RJSON_ABORT
-    end
-    local outTbl = {}
-    if isArr and maxI == cnt then
-      for i = 1, cnt do
-        local sv = _sanitize_json(v[i], d + 1)
-        if sv == _RJSON_ABORT then return _RJSON_ABORT end
-        if sv == nil then
-          if _rjson and _rjson.null ~= nil then
-            outTbl[i] = _rjson.null
-          else
-            return _RJSON_ABORT
-          end
-        else
-          outTbl[i] = sv
-        end
-      end
-    else
-      for k, val in pairs(v) do
-        local sv = _sanitize_json(val, d + 1)
-        if sv == _RJSON_ABORT then return _RJSON_ABORT end
-        if sv ~= nil then
-          outTbl[_safe_tostring(k)] = sv
-        end
-      end
-      if next(outTbl) == nil then
-        if _rjsonEmptyObjMode == 1 then return {} end
-        if _rjsonEmptyObjMode == 2 then return _rjsonObjFn() end
-        if _rjsonEmptyObjMode == 3 then return setmetatable({}, _rjsonObjMt) end
-        return _RJSON_ABORT
-      end
-    end
-    return outTbl
-  end
-  return _safe_tostring(v)
-end
-local function _enc_lua(v, d)
-  d = d or 0
-  local t = type(v)
-  if t == 'nil' then
-    return 'null'
-  elseif t == 'boolean' then
-    return tostring(v)
-  elseif t == 'number' then
-    if v ~= v or v == math.huge or v == -math.huge then return 'null' end
-    return tostring(v)
-  elseif t == 'string' then
-    return _esc(v)
-  elseif t == 'table' then
-    if d > 6 then return '"<depth>"' end
-    local mt = getmetatable(v)
-    local jt = (type(mt) == 'table' and mt.__jsontype) or nil
-    if mt ~= nil and jt ~= 'object' and jt ~= 'array' then
-      local okC, ks, vs, n = pcall(_collect_pairs, v)
-      if not okC then return '{}' end
-      local isArr, maxI = true, 0
-      for i = 1, n do
-        local k = ks[i]
-        if type(k) ~= 'number' or k < 1 or math.floor(k) ~= k then
-          isArr = false
-          break
-        end
-        if k > maxI then maxI = k end
-      end
-      local p = {}
-      if isArr and maxI == n then
-        for i = 1, n do p[i] = _enc_lua(vs[i], d + 1) end
-        return '[' .. table.concat(p, ',') .. ']'
-      else
-        for i = 1, n do
-          p[i] = _esc(_safe_tostring(ks[i])) .. ':' .. _enc_lua(vs[i], d + 1)
-        end
-        return '{' .. table.concat(p, ',') .. '}'
-      end
-    end
-    local isArr, maxI, cnt = (jt ~= 'object'), 0, 0
-    for k, _ in pairs(v) do
-      cnt = cnt + 1
-      if isArr then
-        if type(k) ~= 'number' or k < 1 or math.floor(k) ~= k then
-          isArr = false
-        elseif k > maxI then
-          maxI = k
-        end
-      end
-    end
-    if cnt == 0 and jt == 'object' then
-      return '{}'
-    end
-    local p = {}
-    if isArr and maxI == cnt then
-      for i = 1, cnt do p[i] = _enc_lua(v[i], d + 1) end
-      return '[' .. table.concat(p, ',') .. ']'
-    else
-      for k, val in pairs(v) do
-        table.insert(p, _esc(k) .. ':' .. _enc_lua(val, d + 1))
-      end
-      return '{' .. table.concat(p, ',') .. '}'
-    end
-  end
-  return _esc(_safe_tostring(v))
-end
-local function _enc(v, d)
-  d = d or 0
-  if d == 0 and type(v) == 'table' and _rjson and type(_rjson.encode) == 'function' and next(v) ~= nil then
-    local okS, clean = pcall(_sanitize_json, v, 0)
-    if okS and clean ~= _RJSON_ABORT then
-      local okRj, encoded = pcall(_rjson.encode, clean)
-      if okRj and type(encoded) == 'string' then
-        return encoded
-      end
-    end
-  end
-  return _enc_lua(v, d)
-end
-"""
+
+def _load_bot_actions_module() -> Any | None:
+    existing = sys.modules.get(_BA_SINGLETON_NAME)
+    if existing is not None:
+        return existing
+    ba_path = TOOLS_DIR / "bot actions.py"
+    if not ba_path.is_file():
+        return None
+    with _MODULE_LOAD_LOCK:
+        existing = sys.modules.get(_BA_SINGLETON_NAME)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(_BA_SINGLETON_NAME, str(ba_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[_BA_SINGLETON_NAME] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(_BA_SINGLETON_NAME, None)
+            raise
+        return mod
+
+
+def _load_lua_json_helper() -> str:
+    ba_mod = _load_bot_actions_module()
+    helper = getattr(ba_mod, "LUA_JSON_HELPER", None) if ba_mod is not None else None
+    if isinstance(helper, str) and helper.strip():
+        return helper
+    raise RuntimeError("Could not load LUA_JSON_HELPER from tools/bot actions.py")
+
+
+_CANONICAL_DEFAULT_PRIO: tuple[str, ...] = ("Diamonds", "Electricity", "Zent", "Wood", "Food")
+_FALLBACK_RES_ALIASES: dict[str, str] = {
+    "diamonds": "Diamonds",
+    "diamond": "Diamonds",
+    "gold": "Diamonds",
+    "gem": "Diamonds",
+    "gems": "Diamonds",
+    "15": "Diamonds",
+    "electricity": "Electricity",
+    "power": "Electricity",
+    "power plant": "Electricity",
+    "power_plant": "Electricity",
+    "powerplant": "Electricity",
+    "elec": "Electricity",
+    "12": "Electricity",
+    "zent": "Zent",
+    "zent mine": "Zent",
+    "zent_mine": "Zent",
+    "zentmine": "Zent",
+    "money": "Zent",
+    "cash": "Zent",
+    "coin": "Zent",
+    "coins": "Zent",
+    "mine": "Zent",
+    "14": "Zent",
+    "wood": "Wood",
+    "lumber": "Wood",
+    "lumberyard": "Wood",
+    "timber": "Wood",
+    "2": "Wood",
+    "food": "Food",
+    "farmland": "Food",
+    "farm": "Food",
+    "metal": "Food",
+    "oil": "Food",
+    "steel": "Food",
+    "iron": "Food",
+    "1": "Food",
+    "0": "Food",
+}
+
+
+def _normalize_prio_list(raw_prio: Any) -> list[str]:
+    ba_mod = _load_bot_actions_module()
+    norm_fn = getattr(ba_mod, "normalize_rss_resource_name", None) if ba_mod is not None else None
+    items = list(raw_prio) if isinstance(raw_prio, (list, tuple)) else []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        canon = ""
+        if callable(norm_fn):
+            canon = str(norm_fn(item) or "")
+        else:
+            key = str(item or "").strip().lower()
+            canon = _FALLBACK_RES_ALIASES.get(key, "")
+        if canon and canon not in seen:
+            seen.add(canon)
+            out.append(canon)
+    return out or list(_CANONICAL_DEFAULT_PRIO)
+
+
+LUA_JSON_HELPER = _load_lua_json_helper()
 
 LUA_MINE_MELEE_HELPERS = LUA_JSON_HELPER + r"""
 local function _safe_call(fn, default)
@@ -397,6 +238,59 @@ local function _dist(p1, p2)
   local x2, y2 = _to_xy(p2)
   local dx, dy = x1 - x2, y1 - y2
   return math.sqrt(dx * dx + dy * dy)
+end
+
+local function _iter_nearby_view_points(wpm, centerPt, maxDist, fn)
+  local avp = wpm and wpm.allViewPoints or nil
+  if not avp or type(fn) ~= 'function' then return end
+  local grid = _G._MasterSpatialGrid
+  local useGrid = (type(grid) == 'table' and next(grid) ~= nil and type(avp) == 'table')
+  if useGrid and _G._MasterGridTableRef ~= nil and _G._MasterGridTableRef ~= avp then
+    useGrid = false
+  end
+  if useGrid then
+    local bSize = tonumber(_G._MasterSpatialBucketSize) or 50
+    local maxB = math.floor(999 / bSize)
+    local cx, cy = 500, 500
+    local cpt = tonumber(centerPt) or 0
+    if cpt > 0 then cx, cy = _to_xy(cpt) end
+    local camBx = math.max(0, math.min(maxB, math.floor(cx / bSize)))
+    local camBy = math.max(0, math.min(maxB, math.floor(cy / bSize)))
+    local minBx, maxBx, minBy, maxBy = 0, maxB, 0, maxB
+    local md = tonumber(maxDist) or 0
+    if cpt > 0 and md > 0 then
+      minBx = math.max(0, math.floor((cx - md) / bSize))
+      maxBx = math.min(maxB, math.floor((cx + md) / bSize))
+      minBy = math.max(0, math.floor((cy - md) / bSize))
+      maxBy = math.min(maxB, math.floor((cy + md) / bSize))
+    end
+    local ordered = {}
+    for bx = minBx, maxBx do
+      for by = minBy, maxBy do
+        local bKey = by * 4096 + bx
+        local bucket = grid[bKey]
+        if type(bucket) == 'table' and next(bucket) ~= nil then
+          local dx, dy = bx - camBx, by - camBy
+          ordered[#ordered + 1] = { key = bKey, d2 = dx * dx + dy * dy }
+        end
+      end
+    end
+    table.sort(ordered, function(a, b) return a.d2 < b.d2 end)
+    for i = 1, #ordered do
+      local bucket = grid[ordered[i].key]
+      if type(bucket) == 'table' then
+        for ptIdx, ptObj in pairs(bucket) do
+          if fn(ptIdx, ptObj) == true then return end
+        end
+      end
+    end
+    return
+  end
+  if type(avp) == 'table' then
+    for ptIdx, ptObj in pairs(avp) do
+      if fn(ptIdx, ptObj) == true then return end
+    end
+  end
 end
 
 local function _extract_collection(col)
@@ -530,7 +424,7 @@ local function _get_mine_gather_res_meta(resId)
 end
 """
 
-_HZ_MINE_VERSION = 1
+_HZ_MINE_VERSION = 2
 
 _LUA_MINE_BOOTSTRAP = LUA_MINE_MELEE_HELPERS + f"""
 _G.__hzMineVer = {_HZ_MINE_VERSION}
@@ -544,6 +438,7 @@ _G.__hzMineBridge = {{
   first_pos_prop = _first_pos_prop,
   to_xy = _to_xy,
   dist = _dist,
+  iter_nearby_view_points = _iter_nearby_view_points,
   extract_collection = _extract_collection,
   get_player_snapshot = _get_player_snapshot,
   get_mine_gather_res_meta = _get_mine_gather_res_meta,
@@ -563,6 +458,7 @@ local _first_pos = _hzMB.first_pos
 local _first_pos_prop = _hzMB.first_pos_prop
 local _to_xy = _hzMB.to_xy
 local _dist = _hzMB.dist
+local _iter_nearby_view_points = _hzMB.iter_nearby_view_points
 local _extract_collection = _hzMB.extract_collection
 local _get_player_snapshot = _hzMB.get_player_snapshot
 local _get_mine_gather_res_meta = _hzMB.get_mine_gather_res_meta
@@ -747,10 +643,10 @@ def action_mine_melee_refresh(
     else:
         reserve_cnt = max(0, int(reserve_formations))
 
-    prio = list(
+    prio = _normalize_prio_list(
         task_cfg.get("resource_priority")
         or gather_cfg.get("resource_priority")
-        or ["Oil", "Metal", "Wood", "Electricity"]
+        or list(_CANONICAL_DEFAULT_PRIO)
     )
     min_lv = int(task_cfg.get("min_level", gather_cfg.get("min_level", 3)))
     max_lv = int(task_cfg.get("max_level", gather_cfg.get("max_level", 9)))
@@ -778,7 +674,7 @@ local forceMeleeRefresh = {str(force_melee_refresh).lower()}
 local claimedPts = {claimed_lua}
 local prioOrder = {prio_lua}
 local excludeForms = {used_forms_lua}
-local resTypeMap = {{[0]='Oil', [1]='Metal', [2]='Wood', [12]='Electricity', [14]='Money', [15]='Gold'}}
+local resTypeMap = {{[0]='Food', [1]='Food', [2]='Wood', [12]='Electricity', [14]='Zent', [15]='Diamonds'}}
 
 local snap = _get_player_snapshot()
 local dc = DataCenter
@@ -1451,9 +1347,7 @@ if dispatchWorldResources and fCursor <= #usableForms and wpm and wpm.allViewPoi
     end
   end
   if type(wpm.allViewPoints) == 'table' then
-    for ptIdx, ptObj in pairs(wpm.allViewPoints) do
-      _scan_vp_point(ptIdx, ptObj)
-    end
+    _iter_nearby_view_points(wpm, snap.mainPos, maxDist, _scan_vp_point)
   else
     for _, entry in ipairs(_extract_collection(wpm.allViewPoints)) do
       _scan_vp_point(entry.key, entry.val)

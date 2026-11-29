@@ -17,6 +17,7 @@ from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18765
 PORT_FALLBACK_END = 18775
 PROVIDER_TIMEOUT = 4.0
+MAX_CONTENT_LENGTH = 2 * 1024 * 1024
 MAX_SQLITE_ROWS = 25000
 MAX_MEMORY_ENTRIES = 2000
 RECENT_HISTORY_LIMIT = 15
@@ -48,6 +50,7 @@ TRANSLATOR_HOOK_VERSION = 6
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 LASTZ_UPSTREAM_URL = "https://translate-lm.omnilojoapps.com/client.php"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HeinZTranslator/1.0"
+_LOGGER = logging.getLogger("heinz.live_translator")
 
 OFFICIAL_LASTZ_LANGUAGES: tuple[str, ...] = (
     "en",
@@ -610,6 +613,8 @@ class TranslationCache:
         self._conn: sqlite3.Connection | None = None
         self._writes_since_prune = 0
         self._prune_interval = max(1, min(100, self.max_sqlite_rows // 10 or 1))
+        self.sqlite_errors = 0
+        self.last_sqlite_error = ""
         self._init_db()
 
     def _init_db(self) -> None:
@@ -659,7 +664,10 @@ class TranslationCache:
                     """,
                     key,
                 ).fetchone()
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
+                self.sqlite_errors += 1
+                self.last_sqlite_error = str(exc)
+                _LOGGER.warning("TranslationCache.get sqlite3 error: %s", exc)
                 return None
 
             if row is None:
@@ -728,8 +736,10 @@ class TranslationCache:
                     self._writes_since_prune = 0
                     self._prune_locked()
                 self._conn.commit()
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                self.sqlite_errors += 1
+                self.last_sqlite_error = str(exc)
+                _LOGGER.warning("TranslationCache.put sqlite3 error: %s", exc)
 
     def _prune_locked(self) -> None:
         if self._conn is None:
@@ -2891,6 +2901,14 @@ class _TranslatorHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, handler_cls)
 
 
+class _BadRequestError(ValueError):
+    """Raised when an incoming HTTP request has malformed headers."""
+
+
+class _PayloadTooLargeError(ValueError):
+    """Raised when an incoming HTTP request exceeds MAX_CONTENT_LENGTH."""
+
+
 class _TranslatorRequestHandler(BaseHTTPRequestHandler):
     server: _TranslatorHTTPServer  # type: ignore[assignment]
 
@@ -2913,10 +2931,19 @@ class _TranslatorRequestHandler(BaseHTTPRequestHandler):
             if vals:
                 params[k] = vals[-1]
 
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or not str(raw_len).strip():
+            length = 0
+        else:
+            raw_s = str(raw_len).strip()
+            if not re.fullmatch(r"\d+", raw_s, re.ASCII):
+                raise _BadRequestError("Invalid Content-Length header")
+            length = int(raw_s, 10)
+            if length > MAX_CONTENT_LENGTH:
+                raise _PayloadTooLargeError(f"Content-Length {length} exceeds {MAX_CONTENT_LENGTH} bytes")
         if length <= 0:
             return params
-        body = self.rfile.read(min(length, 2 * 1024 * 1024))
+        body = self.rfile.read(length)
         ctype = str(self.headers.get("Content-Type") or "").strip()
         ctype_low = ctype.lower()
 
@@ -2950,7 +2977,16 @@ class _TranslatorRequestHandler(BaseHTTPRequestHandler):
         return params
 
     def _handle_client_php(self) -> None:
-        params = self._read_request_params()
+        try:
+            params = self._read_request_params()
+        except _PayloadTooLargeError as exc:
+            self.close_connection = True
+            self._send_json(413, {"ok": False, "code": 413, "error": "payload_too_large", "detail": str(exc)})
+            return
+        except _BadRequestError as exc:
+            self.close_connection = True
+            self._send_json(400, {"ok": False, "code": 400, "error": "invalid_content_length", "detail": str(exc)})
+            return
         cfg = load_translator_config(self.server.config_path)
         src_text = params.get("sc", "")
         raw_tf = params.get("tf", "").strip()
@@ -3013,7 +3049,16 @@ class _TranslatorRequestHandler(BaseHTTPRequestHandler):
             self._handle_client_php()
             return
         if route == "/translate":
-            params = self._read_request_params()
+            try:
+                params = self._read_request_params()
+            except _PayloadTooLargeError as exc:
+                self.close_connection = True
+                self._send_json(413, {"ok": False, "code": 413, "error": "payload_too_large", "detail": str(exc)})
+                return
+            except _BadRequestError as exc:
+                self.close_connection = True
+                self._send_json(400, {"ok": False, "code": 400, "error": "invalid_content_length", "detail": str(exc)})
+                return
             cfg = load_translator_config(self.server.config_path)
             text = params.get("text", params.get("sc", ""))
             tl = params.get("target_lang", params.get("tf", "")) or str(cfg.get("target_lang") or "en")
@@ -3160,9 +3205,116 @@ class LiveTranslatorServer:
 # Module-level server lifecycle & multi-process bridge reuse
 # ---------------------------------------------------------------------------
 
-_SERVER_LOCK = threading.Lock()
+_SERVER_LOCK = threading.RLock()
 _GLOBAL_SERVER: LiveTranslatorServer | None = None
 _EXTERNAL_BRIDGE_PORT: int | None = None
+
+
+class _CrossProcessBridgeLock:
+    """Cross-process mutex serializing translator probe, port bind, and bridge write."""
+
+    def __init__(self, bridge_path: Path, timeout_sec: float = 10.0) -> None:
+        self.bridge_path = Path(bridge_path)
+        self.timeout_sec = max(0.5, float(timeout_sec))
+        self._mutex_handle: Any = None
+        self._kernel32: Any = None
+        self._lock_fh: Any = None
+
+    def __enter__(self) -> "_CrossProcessBridgeLock":
+        if os.name == "nt":
+            try:
+                norm = os.path.normcase(os.path.abspath(str(self.bridge_path)))
+                digest = hashlib.sha1(norm.encode("utf-8", errors="replace")).hexdigest()[:12]
+                mutex_name = f"Local\\HeinZLiveTranslator_{digest}"
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+                k32.CreateMutexW.restype = wintypes.HANDLE
+                k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                k32.WaitForSingleObject.restype = wintypes.DWORD
+                k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+                k32.ReleaseMutex.restype = wintypes.BOOL
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                k32.CloseHandle.restype = wintypes.BOOL
+                handle = k32.CreateMutexW(None, False, mutex_name)
+                if handle:
+                    wait_ms = int(self.timeout_sec * 1000)
+                    res = k32.WaitForSingleObject(handle, wait_ms)
+                    # WAIT_OBJECT_0 = 0, WAIT_ABANDONED = 0x80
+                    if res in (0, 0x80):
+                        self._kernel32 = k32
+                        self._mutex_handle = handle
+                        return self
+                    k32.CloseHandle(handle)
+            except Exception as exc:
+                _LOGGER.debug("Win32 mutex lock fallback triggered: %s", exc)
+
+        lock_path = self.bridge_path.with_suffix(".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+        deadline = time.monotonic() + self.timeout_sec
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        self._lock_fh = fh
+                        return self
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.02)
+            else:
+                import fcntl  # type: ignore[import-not-found]
+
+                while True:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self._lock_fh = fh
+                        return self
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.02)
+        except Exception as exc:
+            _LOGGER.debug("Bridge lockfile fallback failed: %s", exc)
+        try:
+            fh.close()
+        except Exception:
+            pass
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._mutex_handle and self._kernel32 is not None:
+            try:
+                self._kernel32.ReleaseMutex(self._mutex_handle)
+            except Exception:
+                pass
+            try:
+                self._kernel32.CloseHandle(self._mutex_handle)
+            except Exception:
+                pass
+            self._mutex_handle = None
+        if self._lock_fh is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    self._lock_fh.seek(0)
+                    msvcrt.locking(self._lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl  # type: ignore[import-not-found]
+
+                    fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._lock_fh.close()
+            except Exception:
+                pass
+            self._lock_fh = None
 
 
 def _probe_external_translator(port: int, timeout: float = 0.4) -> dict[str, Any] | None:
@@ -3189,6 +3341,30 @@ def _read_bridge_port() -> int:
     return 0
 
 
+def _start_server_unlocked(
+    port: int | None = None,
+    host: str = DEFAULT_HOST,
+    *,
+    write_bridge: bool = True,
+    cache: TranslationCache | None = None,
+) -> dict[str, Any]:
+    """Start the module-level server assuming `_SERVER_LOCK` is already held."""
+    global _GLOBAL_SERVER, _EXTERNAL_BRIDGE_PORT
+    if _GLOBAL_SERVER is not None and _GLOBAL_SERVER.is_running:
+        return _GLOBAL_SERVER.info()
+    srv = LiveTranslatorServer(
+        host=host,
+        port=port,
+        cache=cache if cache is not None else _get_global_cache(),
+        stats=_GLOBAL_STATS,
+        write_bridge=write_bridge,
+    )
+    info = srv.start()
+    _GLOBAL_SERVER = srv
+    _EXTERNAL_BRIDGE_PORT = None
+    return info
+
+
 def start_server(
     port: int | None = None,
     host: str = DEFAULT_HOST,
@@ -3197,21 +3373,8 @@ def start_server(
     cache: TranslationCache | None = None,
 ) -> dict[str, Any]:
     """Start the module-level local live translator server if not already running."""
-    global _GLOBAL_SERVER, _EXTERNAL_BRIDGE_PORT
     with _SERVER_LOCK:
-        if _GLOBAL_SERVER is not None and _GLOBAL_SERVER.is_running:
-            return _GLOBAL_SERVER.info()
-        srv = LiveTranslatorServer(
-            host=host,
-            port=port,
-            cache=cache if cache is not None else _get_global_cache(),
-            stats=_GLOBAL_STATS,
-            write_bridge=write_bridge,
-        )
-        info = srv.start()
-        _GLOBAL_SERVER = srv
-        _EXTERNAL_BRIDGE_PORT = None
-        return info
+        return _start_server_unlocked(port=port, host=host, write_bridge=write_bridge, cache=cache)
 
 
 def stop_server() -> None:
@@ -3232,29 +3395,33 @@ def ensure_server_running(port: int | None = None) -> dict[str, Any]:
         if _GLOBAL_SERVER is not None and _GLOBAL_SERVER.is_running:
             return _GLOBAL_SERVER.info()
 
-        # Check if another HeinZ process (e.g. daemon or Hub) already owns the bridge port
-        if port is None:
-            candidate_ports: list[int] = []
-            bp = _read_bridge_port()
-            if bp > 0:
-                candidate_ports.append(bp)
-            if DEFAULT_PORT not in candidate_ports:
-                candidate_ports.append(DEFAULT_PORT)
-            for cand in candidate_ports:
-                probe = _probe_external_translator(cand, timeout=0.35)
-                if probe is not None:
-                    _EXTERNAL_BRIDGE_PORT = cand
-                    return {
-                        "running": True,
-                        "external": True,
-                        "host": DEFAULT_HOST,
-                        "port": cand,
-                        "url": f"http://{DEFAULT_HOST}:{cand}/client.php",
-                        "health_url": f"http://{DEFAULT_HOST}:{cand}/health",
-                        "stats_url": f"http://{DEFAULT_HOST}:{cand}/stats",
-                    }
+        with _CrossProcessBridgeLock(get_bridge_path()):
+            if _GLOBAL_SERVER is not None and _GLOBAL_SERVER.is_running:
+                return _GLOBAL_SERVER.info()
 
-    return start_server(port=port)
+            # Check if another HeinZ process (e.g. daemon or Hub) already owns the bridge port
+            if port is None:
+                candidate_ports: list[int] = []
+                bp = _read_bridge_port()
+                if bp > 0:
+                    candidate_ports.append(bp)
+                if DEFAULT_PORT not in candidate_ports:
+                    candidate_ports.append(DEFAULT_PORT)
+                for cand in candidate_ports:
+                    probe = _probe_external_translator(cand, timeout=0.35)
+                    if probe is not None:
+                        _EXTERNAL_BRIDGE_PORT = cand
+                        return {
+                            "running": True,
+                            "external": True,
+                            "host": DEFAULT_HOST,
+                            "port": cand,
+                            "url": f"http://{DEFAULT_HOST}:{cand}/client.php",
+                            "health_url": f"http://{DEFAULT_HOST}:{cand}/health",
+                            "stats_url": f"http://{DEFAULT_HOST}:{cand}/stats",
+                        }
+
+            return _start_server_unlocked(port=port)
 
 
 def get_stats() -> dict[str, Any]:
