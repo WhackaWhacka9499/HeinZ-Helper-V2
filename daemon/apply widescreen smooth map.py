@@ -1633,8 +1633,10 @@ function _G._GTAMenuTickInput()
     end)
 
     -- Header drag-to-move (exclude right-side [-][+][X] button strip of 104px)
-    local lmbDown = inp.GetMouseButtonDown and inp.GetMouseButtonDown(0)
-    local lmbHeld = inp.GetMouseButton and inp.GetMouseButton(0)
+    -- Use held-state edge detection (not GetMouseButtonDown) so 50ms DelayInvoke ticks never miss a click!
+    local lmbHeld = (inp.GetMouseButton and inp.GetMouseButton(0)) == true
+    local lmbDown = lmbHeld and (not g.prevLmb)
+    g.prevLmb = lmbHeld
     if lmbDown and w.hdrRt and not IsNull(w.hdrRt) then
         local overHdr = false
         pcall(function() overHdr = rtu.RectangleContainsScreenPoint(w.hdrRt, mp, nil) == true end)
