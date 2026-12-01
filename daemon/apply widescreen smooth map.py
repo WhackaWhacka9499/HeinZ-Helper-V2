@@ -1552,6 +1552,139 @@ function _G.SetGTAMenuAlpha(newAlpha)
     return st.alpha
 end
 
+_G._GTAMenuInputGuard = _G._GTAMenuInputGuard or {
+    blocked = false,
+    saved = {},
+    dragging = false,
+    startMouseX = 0,
+    startMouseY = 0,
+    startPosX = 18,
+    startPosY = -50,
+}
+
+local _GTA_BLOCKED_CAM_COMPS = {
+    MobileTouchCamera = true,
+    TouchInputController = true,
+    CameraMove = true,
+    PhysicsRaycaster = true,
+    Physics2DRaycaster = true,
+}
+
+function _G._GTAMenuSetWorldInputBlocked(block)
+    local g = _G._GTAMenuInputGuard
+    if not g then return end
+    block = not not block
+    if g.blocked == block then return end
+    g.blocked = block
+    pcall(function()
+        if block then
+            g.saved = {}
+            local cam = CS and CS.UnityEngine and CS.UnityEngine.Camera and CS.UnityEngine.Camera.main
+            if cam and not IsNull(cam) then
+                local arr = cam.gameObject:GetComponents(typeof(CS.UnityEngine.Behaviour))
+                if arr then
+                    for i = 0, arr.Length - 1 do
+                        local c = arr[i]
+                        if c and not IsNull(c) then
+                            local tn = tostring(c:GetType().Name)
+                            if _GTA_BLOCKED_CAM_COMPS[tn] and c.enabled then
+                                table.insert(g.saved, c)
+                                c.enabled = false
+                            end
+                        end
+                    end
+                end
+            end
+        else
+            for i = 1, #(g.saved or {}) do
+                local c = g.saved[i]
+                if c and not IsNull(c) then
+                    pcall(function() c.enabled = true end)
+                end
+            end
+            g.saved = {}
+        end
+    end)
+end
+
+function _G._GTAMenuTickInput()
+    local st = _G._GTAMenuState
+    local g = _G._GTAMenuInputGuard
+    local w = _G._GTAMenuWidgets
+    local rootGo = _G._GTAMenuRootGo
+    if not (st and st.open and g and w and w.rootRt and rootGo and not IsNull(rootGo) and rootGo.activeInHierarchy) then
+        if g then
+            g.dragging = false
+            if g.blocked then _G._GTAMenuSetWorldInputBlocked(false) end
+        end
+        return
+    end
+    local inp = CS and CS.UnityEngine and CS.UnityEngine.Input
+    local rtu = CS and CS.UnityEngine and CS.UnityEngine.RectTransformUtility
+    if not (inp and rtu) then return end
+    local mp = inp.mousePosition
+    if not mp then return end
+
+    local overMenu = false
+    pcall(function()
+        overMenu = rtu.RectangleContainsScreenPoint(w.rootRt, mp, nil) == true
+    end)
+
+    -- Header drag-to-move (exclude right-side [-][+][X] button strip of 104px)
+    local lmbDown = inp.GetMouseButtonDown and inp.GetMouseButtonDown(0)
+    local lmbHeld = inp.GetMouseButton and inp.GetMouseButton(0)
+    if lmbDown and w.hdrRt and not IsNull(w.hdrRt) then
+        local overHdr = false
+        pcall(function() overHdr = rtu.RectangleContainsScreenPoint(w.hdrRt, mp, nil) == true end)
+        if overHdr then
+            local okLp, lp = pcall(function()
+                local ok2, pt = rtu.ScreenPointToLocalPointInRectangle(w.hdrRt, mp, nil)
+                return ok2 and pt or nil
+            end)
+            -- hdrRt pivot is (0,1), so lp.x is 0..W; buttons start at W-98
+            local inButtons = (okLp and lp and lp.x and lp.x >= ((w.width or 376) - 104))
+            if not inButtons then
+                g.dragging = true
+                g.startMouseX = mp.x
+                g.startMouseY = mp.y
+                local ap = w.rootRt.anchoredPosition
+                g.startPosX = ap.x
+                g.startPosY = ap.y
+            end
+        end
+    end
+
+    if g.dragging then
+        if lmbHeld then
+            local sf = 1.0
+            local cGo = _G._HeinZOverlayCanvasGo
+            if cGo and not IsNull(cGo) then
+                pcall(function()
+                    local cv = cGo:GetComponent(typeof(CS.UnityEngine.Canvas))
+                    if cv and cv.scaleFactor and cv.scaleFactor > 0 then sf = cv.scaleFactor end
+                end)
+            end
+            local dx = (mp.x - g.startMouseX) / sf
+            local dy = (mp.y - g.startMouseY) / sf
+            local nx = g.startPosX + dx
+            local ny = g.startPosY + dy
+            local scrW = (CS.UnityEngine.Screen and CS.UnityEngine.Screen.width or 1920) / sf
+            local scrH = (CS.UnityEngine.Screen and CS.UnityEngine.Screen.height or 1080) / sf
+            local mw = w.width or 376
+            local mh = w.height or 540
+            if nx < 0 then nx = 0 elseif nx > (scrW - mw) then nx = math.max(0, scrW - mw) end
+            if ny > 0 then ny = 0 elseif ny < -(scrH - mh) then ny = -math.max(0, scrH - mh) end
+            w.rootRt.anchoredPosition = CS.UnityEngine.Vector2(nx, ny)
+            st.posX = nx
+            st.posY = ny
+        else
+            g.dragging = false
+        end
+    end
+
+    _G._GTAMenuSetWorldInputBlocked(overMenu or g.dragging)
+end
+
 function _G.ToggleGTAMenu(forceState)
     local st = _G._GTAMenuState
     if forceState ~= nil then
@@ -1571,6 +1704,8 @@ function _G.ToggleGTAMenu(forceState)
         end
     else
         st.isTyping = false
+        if _G._GTAMenuInputGuard then _G._GTAMenuInputGuard.dragging = false end
+        pcall(_G._GTAMenuSetWorldInputBlocked, false)
     end
     pcall(_G.RefreshGTAMenuUI)
     return st.open
@@ -1720,18 +1855,22 @@ function _G.RefreshGTAMenuUI()
         rRt.anchorMin = CS.UnityEngine.Vector2(0, 1)
         rRt.anchorMax = CS.UnityEngine.Vector2(0, 1)
         rRt.pivot = CS.UnityEngine.Vector2(0, 1)
-        rRt.anchoredPosition = CS.UnityEngine.Vector2(18, -50)
+        rRt.anchoredPosition = CS.UnityEngine.Vector2(st.posX or 18, st.posY or -50)
         rRt.sizeDelta = CS.UnityEngine.Vector2(W, H)
 
         local bgImg = rootGo:AddComponent(typeof(CS.UnityEngine.UI.Image))
         bgImg.color = CS.UnityEngine.Color(0.04, 0.06, 0.10, 0.94)
+        bgImg.raycastTarget = true
         local cg = rootGo:AddComponent(typeof(CS.UnityEngine.CanvasGroup))
         cg.alpha = st.alpha or 0.88
+        cg.blocksRaycasts = true
+        cg.interactable = true
 
-        -- GTA 5 Classic Top Header Banner (Deep Cobalt / Royal Blue strip)
+        -- GTA 5 Classic Top Header Banner (Deep Cobalt / Royal Blue strip - Drag to Move)
         local hdrGo = _gtaMakePanel("Header", rootGo.transform, uiLayer, 0, 0, W, 46, CS.UnityEngine.Color(0.09, 0.28, 0.56, 0.98))
+        local hdrRt = hdrGo:GetComponent(typeof(CS.UnityEngine.RectTransform))
         local _, hdrTitle = _gtaMakeLabel("Title", hdrGo.transform, uiLayer, font, "<b>HEINZ INTERACTION MENU</b>", 15, CS.UnityEngine.Color(1, 1, 1, 1), CS.TMPro.TextAlignmentOptions.MidlineLeft, 12, -2, 235, 24)
-        local _, hdrSub = _gtaMakeLabel("Sub", hdrGo.transform, uiLayer, font, "GTA-Style In-Game Control", 10.5, CS.UnityEngine.Color(0.75, 0.88, 1.0, 0.95), CS.TMPro.TextAlignmentOptions.MidlineLeft, 12, -24, 235, 18)
+        local _, hdrSub = _gtaMakeLabel("Sub", hdrGo.transform, uiLayer, font, "Drag header to move | INS / F8", 10.5, CS.UnityEngine.Color(0.75, 0.88, 1.0, 0.95), CS.TMPro.TextAlignmentOptions.MidlineLeft, 12, -24, 250, 18)
 
         -- Quick Transparency [-] [+] + [X] Close right inside Header
         _gtaMakeButton("AlphaMinus", hdrGo.transform, uiLayer, font, "-", W - 98, -10, 26, 26, CS.UnityEngine.Color(0.05, 0.12, 0.24, 0.92), nil, function()
@@ -1964,6 +2103,10 @@ function _G.RefreshGTAMenuUI()
         _G._GTAMenuRootGo = rootGo
         _G._GTAMenuCanvasGroup = cg
         _G._GTAMenuWidgets = {
+            rootRt = rRt,
+            hdrRt = hdrRt,
+            width = W,
+            height = H,
             hdrTitle = hdrTitle,
             hdrSub = hdrSub,
             tabBtns = tabBtns,
@@ -1989,7 +2132,7 @@ function _G.RefreshGTAMenuUI()
 
     -- Update header & footer
     local sidTxt = (st.activeServerId and st.activeServerId > 0) and ("State #" .. tostring(st.activeServerId)) or "Current State"
-    w.hdrSub.text = string.format("%s  |  Opacity %d%%  |  [INS]", sidTxt, math.floor((st.alpha or 0.88) * 100))
+    w.hdrSub.text = string.format("Drag  |  %s  |  %d%%  |  [INS/F8]", sidTxt, math.floor((st.alpha or 0.88) * 100))
     w.footTmp.text = tostring(st.statusText or "")
     if w.alphaLbl then
         w.alphaLbl.text = string.format("<b>Menu Opacity:</b> %d%% (Transparent <-> Solid)", math.floor((st.alpha or 0.88) * 100))
@@ -6181,6 +6324,7 @@ if TimerManager then
     local function pollHotkeys()
         if _G._masterHotkeyToken ~= hkToken then return end
         pcall(_pollHotkeysWork)
+        if _G._GTAMenuTickInput then pcall(_G._GTAMenuTickInput) end
         tmManager:DelayInvoke(pollHotkeys, 0.05)
     end
     tmManager:DelayInvoke(pollHotkeys, 0.05)
