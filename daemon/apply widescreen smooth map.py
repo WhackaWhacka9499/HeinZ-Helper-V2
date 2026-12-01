@@ -1566,20 +1566,21 @@ end
 
 function _G.HeinZFindNearestRss(resName, wantLv, doSnap)
     local st = _G._GTAMenuState
-    local targetType = _HZ_RSS_NAME_TO_ID[tostring(resName or st.rssType or "Food")] or 1
+    local effResName = tostring(resName or st.rssType or "Food")
+    local targetType = _HZ_RSS_NAME_TO_ID[effResName] or 1
     local targetLv = math.max(1, math.min(10, math.floor(tonumber(wantLv or st.rssLevel or 6) or 6)))
     local wpm = DataCenter and DataCenter.WorldPointManager
     if not (wpm and type(wpm.allViewPoints) == "table") then
         st.rssPreview = "World map not loaded yet. Press Scan Map Tiles first."
         st.statusText = st.rssPreview
+        st.rssSelectedTile = nil
         return nil, 0
     end
     local hx, hy = _hzGetMyHomeXY()
     local p = LuaEntry and LuaEntry.Player
     local homeSid = (p and p.GetSelfServerId and tonumber(p:GetSelfServerId() or 0)) or (p and tonumber(p.serverId or 0)) or 0
     local resPtType = (PointType and PointType.WorldResource) or 7
-    local best = nil
-    local matchCount = 0
+    local matches = {}
     local maxSeenLv = 0
     for ptIdx, entry in pairs(wpm.allViewPoints) do
         if type(entry) == "table" then
@@ -1600,11 +1601,16 @@ function _G.HeinZFindNearestRss(resName, wantLv, doSnap)
                         if meta.level == targetLv then
                             local tx, ty = FastIndexToXY(pnum)
                             if tx and ty then
-                                matchCount = matchCount + 1
                                 local dist = math.sqrt((tx - hx) * (tx - hx) + (ty - hy) * (ty - hy))
-                                if (not best) or dist < best.dist then
-                                    best = { pointId = pnum, x = tx, y = ty, dist = dist, lv = targetLv, resName = _HZ_RSS_TYPE_MAP[targetType] or resName, serverId = homeSid }
-                                end
+                                table.insert(matches, {
+                                    pointId = pnum,
+                                    x = tx,
+                                    y = ty,
+                                    dist = dist,
+                                    lv = targetLv,
+                                    resName = _HZ_RSS_TYPE_MAP[targetType] or effResName,
+                                    serverId = homeSid,
+                                })
                             end
                         end
                     end
@@ -1612,18 +1618,48 @@ function _G.HeinZFindNearestRss(resName, wantLv, doSnap)
             end
         end
     end
-    if not best then
+    local matchCount = #matches
+    if matchCount == 0 then
         local hint = maxSeenLv > 0 and string.format(" (max loaded: Lv%d)", maxSeenLv) or " (press Scan Map Tiles)"
-        st.rssPreview = string.format("0 free Lv%d %s tiles%s", targetLv, _HZ_RSS_TYPE_MAP[targetType] or tostring(resName), hint)
+        st.rssPreview = string.format("0 free Lv%d %s tiles%s", targetLv, _HZ_RSS_TYPE_MAP[targetType] or effResName, hint)
         st.statusText = st.rssPreview
+        st.rssSelectedTile = nil
+        st.rssCycleIdx = 0
         return nil, 0
     end
-    st.rssPreview = string.format("Found %d Lv%d %s | Nearest: (%d,%d) %.1f tiles", matchCount, targetLv, best.resName, best.x, best.y, best.dist)
+    table.sort(matches, function(a, b)
+        if a.dist ~= b.dist then return a.dist < b.dist end
+        return a.pointId < b.pointId
+    end)
+
+    -- Rotate sequentially through the nearest free tiles on each Find & Snap click (capped at top 25 nearest so it stays close)
+    local cycleKey = tostring(targetType) .. ":" .. tostring(targetLv)
+    local cycleCap = math.min(matchCount, 25)
+    local idx = 1
     if doSnap then
-        _G.HeinZSnapCameraToTile(best.x, best.y, best.serverId)
-        st.statusText = string.format("Snapped to Lv%d %s at (%d, %d).", targetLv, best.resName, best.x, best.y)
+        if st.rssCycleKey == cycleKey then
+            idx = ((tonumber(st.rssCycleIdx) or 0) % cycleCap) + 1
+        else
+            idx = 1
+        end
+        st.rssCycleKey = cycleKey
+        st.rssCycleIdx = idx
+    else
+        if st.rssCycleKey ~= cycleKey then
+            st.rssCycleKey = cycleKey
+            st.rssCycleIdx = 0
+        end
+        idx = (st.rssCycleIdx and st.rssCycleIdx >= 1 and st.rssCycleIdx <= cycleCap) and st.rssCycleIdx or 1
     end
-    return best, matchCount
+
+    local chosen = matches[idx] or matches[1]
+    st.rssSelectedTile = chosen
+    st.rssPreview = string.format("Found %d Lv%d %s | #%d/%d: (%d,%d) %.1f tiles", matchCount, targetLv, chosen.resName, idx, cycleCap, chosen.x, chosen.y, chosen.dist)
+    if doSnap then
+        _G.HeinZSnapCameraToTile(chosen.x, chosen.y, chosen.serverId)
+        st.statusText = string.format("Snapped #%d/%d Lv%d %s at (%d, %d) (%.1f tiles).", idx, cycleCap, targetLv, chosen.resName, chosen.x, chosen.y, chosen.dist)
+    end
+    return chosen, matchCount
 end
 
 local function _hzPickFormationForGather(wantIdx)
@@ -1697,6 +1733,8 @@ function _G.HeinZSendGatherMarch(resName, wantLv, formIdx)
         mu.SendCreateMarchMessage(tonumber(form.uuid) or form.uuid, mType, best.pointId, 0, 0, true, true, srvId)
     end)
     if okS then
+        -- Advance rotation index so next Find & Snap / Gather moves on to the next nearest free tile
+        st.rssCycleIdx = (tonumber(st.rssCycleIdx) or 1) + 1
         st.statusText = string.format("Sent F%d -> Lv%d %s at (%d, %d).", usedIdx or 0, best.lv, best.resName, best.x, best.y)
         return true
     else
