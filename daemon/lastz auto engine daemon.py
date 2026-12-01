@@ -160,6 +160,71 @@ def _load_client_discovery():
     return mod
 
 
+_ACCOUNT_VAULT_MOD = None
+
+
+def _load_account_vault():
+    global _ACCOUNT_VAULT_MOD
+    if _ACCOUNT_VAULT_MOD is not None:
+        return _ACCOUNT_VAULT_MOD
+    vp = os.path.join(repo_root, "tools", "account launcher vault.py")
+    if not os.path.isfile(vp):
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("account_launcher_vault", vp)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _ACCOUNT_VAULT_MOD = mod
+        return mod
+    except Exception:
+        return None
+
+
+def _maybe_schedule_auto_pin_for_pid(pid: int, pinfo: dict, started_pids: set[int]) -> None:
+    """Trigger local DPAPI auto-PIN once per newly discovered game PID if enabled in vault."""
+    if pid in started_pids:
+        return
+    started_pids.add(pid)
+    vm = _load_account_vault()
+    if vm is None or not hasattr(vm, "load_vault") or not hasattr(vm, "get_account_security_pin_for_launch"):
+        return
+    try:
+        vault = vm.load_vault()
+        accounts = list(vault.get("accounts") or [])
+        if not accounts:
+            return
+        exe_norm = os.path.normcase(os.path.abspath(str(pinfo.get("exe_path") or ""))) if pinfo.get("exe_path") else ""
+        prof_norm = str(pinfo.get("profile") or "").strip().lower()
+        role_norm = str(pinfo.get("role") or "main").strip().lower()
+        matched = None
+        for acc in accounts:
+            if not isinstance(acc, dict) or not acc.get("auto_enter_pin"):
+                continue
+            acc_prof = str(acc.get("unity_profile") or acc.get("id") or "").strip().lower()
+            acc_exe = ""
+            if acc.get("exe_path"):
+                acc_exe = os.path.normcase(os.path.abspath(str(acc.get("exe_path"))))
+            if (exe_norm and acc_exe and exe_norm == acc_exe) or (prof_norm and acc_prof and prof_norm == acc_prof):
+                matched = acc
+                break
+        if matched is None and role_norm == "main":
+            for acc in accounts:
+                if isinstance(acc, dict) and acc.get("auto_enter_pin") and str(acc.get("id") or "").lower() == "lastz":
+                    matched = acc
+                    break
+        if matched is None:
+            return
+        aid = str(matched.get("id") or "").strip().lower()
+        pin = vm.get_account_security_pin_for_launch(aid)
+        if pin and hasattr(vm, "_schedule_enhanced_auto_pin"):
+            vm._schedule_enhanced_auto_pin(int(pid), pin)
+            log(f"[+] Auto-PIN watcher armed for PID {pid} ({aid})")
+    except Exception as exc:
+        log(f"[!] Auto-PIN watcher check skipped for PID {pid}: {exc}")
+
+
 def _load_live_translator():
     """Load tools/live translator server.py cleanly (non-fatal if missing)."""
     global _LIVE_TRANSLATOR_MOD
@@ -959,6 +1024,7 @@ def main():
     patched_pids = {}
     patch_next_retry_at = {}
     patch_retry_counts = {}
+    auto_pin_started_pids = set()
     session_state = {}
     preload_state = {}
     translator_hook_sig = {}
@@ -984,6 +1050,10 @@ def main():
                 procs = cd.find_running_processes()
                 current_map = {p["pid"]: p for p in procs}
                 current_pids = set(current_map.keys())
+                auto_pin_started_pids.intersection_update(current_pids)
+                if not once:
+                    for pid, pinfo in current_map.items():
+                        _maybe_schedule_auto_pin_for_pid(int(pid), pinfo, auto_pin_started_pids)
 
                 _prune_dead_pid_state(
                     current_pids,

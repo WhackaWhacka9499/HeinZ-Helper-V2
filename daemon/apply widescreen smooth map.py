@@ -1100,10 +1100,15 @@ local function _overlayBadge(val)
 end
 
 local function _hzEnsureOverlayCanvasParent()
-    -- Unit-test / legacy path: if um.m_topCanvas exists and is valid, use it; otherwise create our own ScreenSpaceOverlay Canvas
+    -- Always prefer our dedicated ScreenSpaceOverlay Canvas (with its own GraphicRaycaster at sortingOrder=32700)
+    -- because the game's UIContainer/TopCanvas has NO GraphicRaycaster (blocking all clicks) and uses ScreenSpaceCamera.
+    -- Fall back to um.m_topCanvas only in mock/unit-test environments where CS.UnityEngine.Canvas is absent.
     local um = UIManager and UIManager:GetInstance()
-    if um and um.m_topCanvas and not IsNull(um.m_topCanvas) then
-        return um.m_topCanvas, (um.m_topCanvas.gameObject and um.m_topCanvas.gameObject.layer or 5), um
+    if not (CS and CS.UnityEngine and CS.UnityEngine.GameObject and CS.UnityEngine.Canvas) then
+        if um and um.m_topCanvas and not IsNull(um.m_topCanvas) then
+            return um.m_topCanvas, (um.m_topCanvas.gameObject and um.m_topCanvas.gameObject.layer or 5), um
+        end
+        return nil, 5, um
     end
     local existingGo = _G._HeinZOverlayCanvasGo
     if existingGo and not IsNull(existingGo) then
@@ -1111,9 +1116,6 @@ local function _hzEnsureOverlayCanvasParent()
         if rt and not IsNull(rt) then
             return rt, existingGo.layer or 5, um
         end
-    end
-    if not (CS and CS.UnityEngine and CS.UnityEngine.GameObject and CS.UnityEngine.Canvas) then
-        return nil, 5, um
     end
     local found = CS.UnityEngine.GameObject.Find and CS.UnityEngine.GameObject.Find("HeinZOverlayCanvas")
     if found and not IsNull(found) then
@@ -1847,11 +1849,17 @@ function _G.RefreshGTAMenuUI()
         if existing and not IsNull(existing) then
             CS.UnityEngine.Object.Destroy(existing.gameObject)
         end
+        if um and um.m_topCanvas and not IsNull(um.m_topCanvas) and um.m_topCanvas ~= parentRect then
+            local staleTop = um.m_topCanvas:Find("HeinZGTAPopupMenu")
+            if staleTop and not IsNull(staleTop) then
+                CS.UnityEngine.Object.Destroy(staleTop.gameObject)
+            end
+        end
 
         rootGo = CS.UnityEngine.GameObject("HeinZGTAPopupMenu")
         rootGo.layer = uiLayer
-        rootGo.transform:SetParent(parentRect, false)
         local rRt = rootGo:AddComponent(typeof(CS.UnityEngine.RectTransform))
+        rootGo.transform:SetParent(parentRect, false)
         rRt.anchorMin = CS.UnityEngine.Vector2(0, 1)
         rRt.anchorMax = CS.UnityEngine.Vector2(0, 1)
         rRt.pivot = CS.UnityEngine.Vector2(0, 1)
