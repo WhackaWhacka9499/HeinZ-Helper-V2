@@ -827,9 +827,7 @@ def _matches_target(proc_or_client: dict[str, Any], target: str) -> bool:
             return True
         lbl = str(proc_or_client.get("label") or "").lower()
         prof = str(proc_or_client.get("unity_profile") or "").lower()
-        uid = str(proc_or_client.get("uid") or proc_or_client.get("reg_uid") or "")
-        cname = _normalize_target_token(proc_or_client.get("name") or "")
-        if lbl in ("main", "lastz") or prof in ("lastz", "main") or uid == "1483575381000694" or cname in ("heinzy", "heinzy1"):
+        if lbl in ("main", "lastz") or prof in ("lastz", "main"):
             return True
         return False
 

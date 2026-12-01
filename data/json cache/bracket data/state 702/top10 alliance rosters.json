@@ -5,7 +5,7 @@
     "name": "WARGODS",
     "leader": "BurgerWARG",
     "fightpower": 20112683359,
-    "allianceId": "5934f66dc858499fbbce8044d50cd555",
+    "allianceId": "00000000000000000000000000000001",
     "member_count": 100,
     "members": [
       {
@@ -28,7 +28,7 @@
         "headSkinId": 20026,
         "serverId": 702,
         "joinTime": 1794317857860,
-        "uid": "1483575381000694",
+        "uid": "1000000001000999",
         "careerLv": 0,
         "mainCityLv": 30
       },

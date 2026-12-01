@@ -278,7 +278,7 @@ class TestRadarHospitalLogic(unittest.TestCase):
         self,
         *,
         now_sec: int = 1795857000,
-        self_uid: str = "1483575381000694",
+        self_uid: str = "1000000001000999",
         members: dict | None = None,
         untreated_dead: int = 4000,
         unit_treat_sec: float = 2.0,
@@ -458,7 +458,7 @@ class TestRadarHospitalLogic(unittest.TestCase):
         now_sec = 1795857000
         members = {
             # Self (online + pass) -> must be excluded
-            "1483575381000694": {"uid": "1483575381000694", "online": True, "active": False, "monthCardEndTime": now_sec + 864000, "offLineTime": 0},
+            "1000000001000999": {"uid": "1000000001000999", "online": True, "active": False, "monthCardEndTime": now_sec + 864000, "offLineTime": 0},
             # 3 Active + Pass (mix of sec and ms monthCardEndTime)
             "2001": {"uid": "2001", "online": True, "active": False, "monthCardEndTime": now_sec + 500000, "offLineTime": 0},
             "2002": {"uid": "2002", "online": True, "active": False, "monthCardEndTime": (now_sec + 200000) * 1000, "offLineTime": 0},

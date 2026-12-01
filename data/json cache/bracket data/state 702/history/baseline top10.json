@@ -5,7 +5,7 @@
     {
       "alliancename": "WARGODS",
       "wearFlagItem": 0,
-      "uid": "5934f66dc858499fbbce8044d50cd555",
+      "uid": "00000000000000000000000000000001",
       "fightpower": 20112683359,
       "curMember": 100,
       "abbr": "WARG",
@@ -149,7 +149,7 @@
   "rosters": {
     "WARG": [
       {
-        "uid": "1483575381000694",
+        "uid": "1000000001000999",
         "name": "Heinzy",
         "power": 257030637
       },
