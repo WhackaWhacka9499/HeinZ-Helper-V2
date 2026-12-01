@@ -565,6 +565,75 @@ class TestBountyStealAndBreakout(unittest.TestCase):
         self.assertGreaterEqual(int(res.get("raid_refreshes") or 0), 1)
         self.assertEqual(int(bridge.lua.eval("#_G.__truck_log.attacks")), 3)
 
+    def test_trucks_skips_empty_attack_formation_uses_defence_and_verifies_rob_count(self) -> None:
+        """Verify live bug fix: empty GetAttackFormationByIndex(1) falls back to populated Defence formation and verifies rob_count."""
+        env = r"""
+        _G.__truck_log = { calls = {}, rob = 0 }
+        _G.LuaEntry = { Player = { GetSelfServerId = function() return 702 end, GetCurServerId = function() return 702 end, serverId = 702, gold = 5000 } }
+        local hero1 = { uuid = "h1", heroId = 101 }
+        _G.MarchUtil = {
+          GetFormationPower = function(hMap, solStr, idx)
+            if type(hMap) == "table" and hMap["h1"] then return 136000000 end
+            return 0
+          end,
+        }
+        local emptyAtk = { index = 1, uuid = "f1", heroes = {}, heroUuids = {}, maxNum = 0 }
+        local popDef = { index = 1, uuid = "f1", heroes = { ["h1"] = 1 }, heroUuids = { "h1" }, maxNum = 3058, soldierType = "107008" }
+        local enemies = {
+          { uuid = "t_rejected", serverId = 695, quality = 5, power = 500000, hasReward = true },
+          { uuid = "t_ok", serverId = 695, quality = 4, power = 1000000, hasReward = true },
+        }
+        _G.DataCenter = {
+          HeroDataManager = { GetHeroByUuid = function(self, u) return u == "h1" and hero1 or nil end },
+          ArmyManager = { GetSelfMaxPowerSoldier = function() return { armyId = 107108 } end },
+          ArmyFormationDataManager = {
+            GetOneArmyInfoByIndex = function(self, idx) return idx == 1 and popDef or nil end,
+            GetCurSoldierNum = function() return 3058 end,
+          },
+          ItemData = { GetItemCount = function() return 0 end },
+          LWTrainDataManager = {
+            SetFilterLocalServer = function() end,
+            TryGetTrainList = function() end,
+            SendTrainStatus = function() end,
+            GetEnemyTruckList = function() return enemies end,
+          },
+          LWMyStationDataManager = {
+            GetMyTrains = function() return {} end,
+            GetMySpareTrains = function() return {} end,
+            GetDepartureCount = function() return 4, 4 end,
+            GetRobCount = function() return _G.__truck_log.rob end,
+            GetMaxBattlePowerFreeAttackFormation = function() return nil end,
+            GetAttackFormationByIndex = function() return emptyAtk end,
+            GetDefenceFormationByIndex = function(self, idx) return idx == 1 and popDef or nil end,
+            TryAttackTrain = function(self, uuid, sid, form, power, armyId)
+              local hc = 0
+              if type(form) == "table" and type(form.heroes) == "table" then for _ in pairs(form.heroes) do hc = hc + 1 end end
+              table.insert(_G.__truck_log.calls, { uuid = tostring(uuid), heroes = hc })
+              -- Only increment rob count when formation has real heroes AND truck is not rejected
+              if hc > 0 and tostring(uuid) == "t_ok" then
+                _G.__truck_log.rob = _G.__truck_log.rob + 1
+              end
+            end,
+          },
+        }
+        """
+        bridge = _PersistentLuaBridge(env)
+        with patch.object(ba.time, "sleep", return_value=None):
+            res = ba.run_trucks(
+                bridge,
+                4002,
+                {},
+                {"trucks": {"attack_enabled": True, "attack_daily_limit": 1, "attack_power_margin": 2000000, "daily_sends": 4}},
+                dry_run=False,
+            )
+        self.assertTrue(res.get("ok"))
+        # Must NEVER falsely count t_rejected; MUST attack with populated 1-hero defence formation and confirm t_ok
+        self.assertEqual([a["uuid"] for a in (res.get("attacked") or [])], ["t_ok"])
+        self.assertEqual(len(res.get("rejected_attacks") or []), 1)
+        self.assertEqual(res["rejected_attacks"][0]["uuid"], "t_rejected")
+        self.assertEqual(int(res.get("rob_count") or 0), 1)
+        self.assertEqual(int(bridge.lua.eval("_G.__truck_log.calls[1].heroes")), 1)
+
     # ------------------------------------------------------------------
     # R5: Hero Battlefield Scan-First Highest 100%-Completable Chapter
     # ------------------------------------------------------------------

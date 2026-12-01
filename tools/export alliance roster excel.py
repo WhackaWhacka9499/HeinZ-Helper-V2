@@ -26,6 +26,25 @@ def build_roster_excel():
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
+    # Enrich Arena Power from live_arena_intel.json cache when available
+    live_arena_map = {}
+    for intel_p in (
+        os.path.join(data_dir, "cache", "live_arena_intel.json"),
+        os.path.join(data_dir, "json cache", "live_arena_intel.json"),
+    ):
+        if os.path.isfile(intel_p):
+            try:
+                ldata = json.load(open(intel_p, "r", encoding="utf-8"))
+                for puid, prec in (ldata.get("players") or {}).items():
+                    if isinstance(prec, dict):
+                        u = str(prec.get("uid") or puid or "").strip()
+                        if u:
+                            cur = live_arena_map.setdefault(u, {"ap": 0, "cap": 0})
+                            cur["ap"] = max(cur["ap"], int(prec.get("arena_power") or 0))
+                            cur["cap"] = max(cur["cap"], int(prec.get("cross_arena_power") or 0))
+            except Exception:
+                pass
+
     alliance = data.get("alliance", {})
     members = data.get("members", [])
     members.sort(key=lambda m: m.get("power") or 0, reverse=True)
@@ -44,7 +63,7 @@ def build_roster_excel():
     right_align = Alignment(horizontal="right", vertical="center")
     left_align = Alignment(horizontal="left", vertical="center")
 
-    cols = ["#", "Rank", "HQ Level", "Player Name", "Total Power", "Arena Power", "Kills", "Online", "Server", "Player UID"]
+    cols = ["#", "Rank", "HQ Level", "Player Name", "Total Power", "Arena Power", "Arena Source", "Kills", "Online", "Server", "Player UID"]
     ws.append(cols)
 
     for col_idx in range(1, len(cols) + 1):
@@ -58,22 +77,32 @@ def build_roster_excel():
         hq = m.get("mainCityLv", 0)
         name = str(m.get("name", ""))
         power = int(m.get("power") or 0)
-        arena = int(m.get("arenaPower") or 0)
+        uid = str(m.get("uid", ""))
+        lm = live_arena_map.get(uid) or {}
+        arena_exact = max(int(m.get("arenaPower") or 0), int(lm.get("ap") or 0))
+        cross_ap = int(lm.get("cap") or 0)
+        if arena_exact > 0:
+            arena_disp, arena_src = arena_exact, "Live Arena"
+        elif cross_ap > 0:
+            arena_disp, arena_src = int(round(cross_ap / 3.0)), "3v3/3 Est."
+        elif power > 0:
+            arena_disp, arena_src = int(round(power * 0.45)), "~45% Power Est."
+        else:
+            arena_disp, arena_src = 0, ""
         kills = int(m.get("armyKill") or 0)
         online = "Online" if m.get("online") else "Offline"
         server = str(m.get("curServerId", ""))
-        uid = str(m.get("uid", ""))
 
-        row_vals = [idx, rank_str, hq, name, f"{power:,}", f"{arena:,}", f"{kills:,}", online, server, uid]
+        row_vals = [idx, rank_str, hq, name, f"{power:,}", f"{arena_disp:,}" if arena_disp > 0 else "", arena_src, f"{kills:,}", online, server, uid]
         ws.append(row_vals)
 
         cur_row = idx + 1
         for col_idx in range(1, len(row_vals) + 1):
             cell = ws.cell(row=cur_row, column=col_idx)
             cell.border = thin_border
-            if col_idx in (1, 2, 3, 8, 9):
+            if col_idx in (1, 2, 3, 7, 9, 10):
                 cell.alignment = center_align
-            elif col_idx in (5, 6, 7):
+            elif col_idx in (5, 6, 8):
                 cell.alignment = right_align
             else:
                 cell.alignment = left_align

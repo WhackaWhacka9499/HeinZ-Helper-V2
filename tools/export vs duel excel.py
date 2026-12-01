@@ -16,23 +16,124 @@ if not SFSNetwork or not MsgDefines then
     return "[-] SFSNetwork or MsgDefines not found"
 end
 
+-- Passive capture for al.arena.power and al.rank responses
+_G._HeinZVsAlArenaCap = _G._HeinZVsAlArenaCap or {}
+_G._HeinZAlRankIntel = _G._HeinZAlRankIntel or {}
+if not _G._HeinZVsExportHooked and type(SFSNetwork.HandleMessage) == "function" then
+    local origH = SFSNetwork.HandleMessage
+    _G._HeinZVsExportHooked = true
+    SFSNetwork.HandleMessage = function(cmd, payload, ...)
+        local cs = tostring(cmd)
+        if cs == "al.arena.power" and type(payload) == "table" then
+            pcall(function()
+                for _, lk in ipairs({ "list", "members", "arenaPowerList", "powerList", "data" }) do
+                    local tbl = payload[lk]
+                    if type(tbl) == "table" then
+                        for k, v in pairs(tbl) do
+                            if type(v) == "table" and v.uid then
+                                local ap = tonumber(v.arenaPower or v.power or 0) or 0
+                                if ap > 0 then _G._HeinZVsAlArenaCap[tostring(v.uid)] = ap end
+                            elseif tonumber(v) and tonumber(v) > 0 then
+                                _G._HeinZVsAlArenaCap[tostring(k)] = tonumber(v)
+                            end
+                        end
+                    end
+                end
+            end)
+        elseif cs == "al.rank" and type(payload) == "table" and type(payload.list) == "table" then
+            pcall(function()
+                for _, m in pairs(payload.list) do
+                    if type(m) == "table" and m.uid then
+                        local u = tostring(m.uid)
+                        if u ~= "" and u ~= "0" then
+                            local prev = _G._HeinZAlRankIntel[u] or {}
+                            local pw = tonumber(m.power or 0) or 0
+                            local ap = tonumber(m.arenaPower or 0) or 0
+                            local kl = tonumber(m.armyKill or m.kill or 0) or 0
+                            local hq = tonumber(m.mainCityLv or m.cityLevel or m.hqLevel or m.level or 0) or 0
+                            local rk = tonumber(m.rank or 0) or 0
+                            _G._HeinZAlRankIntel[u] = {
+                                uid = u,
+                                name = (m.name and tostring(m.name) ~= "") and tostring(m.name) or (prev.name or ""),
+                                abbr = (m.abbr and tostring(m.abbr) ~= "") and tostring(m.abbr) or (prev.abbr or ""),
+                                power = pw > (prev.power or 0) and pw or (prev.power or 0),
+                                arenaPower = ap > (prev.arenaPower or 0) and ap or (prev.arenaPower or 0),
+                                armyKill = kl > (prev.armyKill or 0) and kl or (prev.armyKill or 0),
+                                hqLevel = hq > (prev.hqLevel or 0) and hq or (prev.hqLevel or 0),
+                                allianceRank = rk > (prev.allianceRank or 0) and rk or (prev.allianceRank or 0),
+                            }
+                        end
+                    end
+                end
+            end)
+        end
+        return origH(cmd, payload, ...)
+    end
+end
+
 if MsgDefines.AllianceCompeteRankList then
     pcall(function() SFSNetwork.SendMessage(MsgDefines.AllianceCompeteRankList, 0) end)
     pcall(function() SFSNetwork.SendMessage(MsgDefines.AllianceCompeteRankList, 1) end)
     pcall(function() SFSNetwork.SendMessage(MsgDefines.AllianceCompeteRankList, 2) end)
     pcall(function() SFSNetwork.SendMessage(MsgDefines.AllianceCompeteRankList, 3) end)
 end
+local dc = DataCenter
+if dc and dc.ArenaManager and dc.ArenaManager.SendUpdateRankInfoRequest then
+    pcall(function() dc.ArenaManager:SendUpdateRankInfoRequest() end)
+end
+if dc and dc.CrossArenaManager and dc.CrossArenaManager.SendUpdateRankInfoRequest then
+    pcall(function() dc.CrossArenaManager:SendUpdateRankInfoRequest() end)
+end
 if MsgDefines.GetArenaInfo then
-    pcall(function() SFSNetwork.SendMessage(MsgDefines.GetArenaInfo) end)
+    pcall(function() SFSNetwork.SendMessage(MsgDefines.GetArenaInfo, 0) end)
 end
 if MsgDefines.GetCrossArenaInfo then
-    pcall(function() SFSNetwork.SendMessage(MsgDefines.GetCrossArenaInfo) end)
+    pcall(function() SFSNetwork.SendMessage(MsgDefines.GetCrossArenaInfo, 0) end)
 end
-if MsgDefines.AlArenaPower then
-    pcall(function() SFSNetwork.SendMessage(MsgDefines.AlArenaPower) end)
+if MsgDefines.GetArenaBattleHistory then
+    pcall(function() SFSNetwork.SendMessage(MsgDefines.GetArenaBattleHistory) end)
+end
+if MsgDefines.GetCrossArenaBattleHistory then
+    pcall(function() SFSNetwork.SendMessage(MsgDefines.GetCrossArenaBattleHistory) end)
 end
 
-return "[+] Sent VS Duel + Arena ranking requests"
+-- Request AlArenaPower + AlRank for BOTH own alliance and opposing VS alliance
+local aids = {}
+local seenAid = {}
+local function addAid(a)
+    local s = tostring(a or "")
+    if s ~= "" and s ~= "0" and not seenAid[s] then
+        seenAid[s] = true
+        table.insert(aids, s)
+    end
+end
+pcall(function()
+    local p = LuaEntry and LuaEntry.Player
+    if p and p.GetAllianceUid then addAid(p:GetAllianceUid()) end
+    local acm = dc and dc.AllianceCompeteDataManager
+    if acm then
+        if acm.GetFightAllianceId then addAid(acm:GetFightAllianceId()) end
+        for _, rType in ipairs({ 0, 1 }) do
+            local okR, rl = pcall(function() return acm:GetRankList(rType) end)
+            if okR and type(rl) == "table" then
+                for _, row in pairs(rl) do
+                    if type(row) == "table" and row.aid then addAid(row.aid) end
+                    if #aids >= 4 then break end
+                end
+            end
+        end
+    end
+end)
+for _, aid in ipairs(aids) do
+    if MsgDefines.AlArenaPower then
+        pcall(function() SFSNetwork.SendMessage(MsgDefines.AlArenaPower, aid) end)
+    end
+    if MsgDefines.AlRank then
+        pcall(function() SFSNetwork.SendMessage(MsgDefines.AlRank, aid) end)
+    end
+end
+
+return "[+] Sent VS Duel + Arena + Alliance ranking requests"
 """
 
 LUA_EXTRACT = r"""
@@ -109,25 +210,40 @@ local function ensureMeta(uid)
 end
 
 pcall(function()
-    local am = dc.AllianceDataManager or dc.AllianceManager
-    if type(am) == "table" then
-        for k, tbl in pairs(am) do
-            if type(tbl) == "table" and tostring(k):lower():find("member") then
-                for _, m in pairs(tbl) do
-                    if type(m) == "table" and m.uid then
-                        local rec = ensureMeta(m.uid)
-                        if rec then
-                            local pw = tonumber(m.power or 0) or 0
-                            local ap = tonumber(m.arenaPower or 0) or 0
-                            local hq = tonumber(m.mainCityLv or m.cityLevel or m.hqLevel or m.level or 0) or 0
-                            local rk = tonumber(m.rank or 0) or 0
-                            local kl = tonumber(m.armyKill or m.kill or 0) or 0
-                            if pw > rec.power then rec.power = pw end
-                            if ap > rec.arenaPower then rec.arenaPower = ap end
-                            if hq > rec.hqLevel then rec.hqLevel = hq end
-                            if rk > rec.allianceRank then rec.allianceRank = rk end
-                            if kl > rec.kills then rec.kills = kl end
-                            if m.name and tostring(m.name) ~= "" then rec.name = tostring(m.name) end
+    local mgrs = { dc.AllianceMemberDataManager, dc.AllianceDataManager, dc.AllianceManager }
+    for _, am in ipairs(mgrs) do
+        if type(am) == "table" then
+            -- Direct alArenaPower dictionary if populated
+            if type(am.alArenaPower) == "table" then
+                for k, v in pairs(am.alArenaPower) do
+                    local u = (type(v) == "table" and v.uid) and tostring(v.uid) or tostring(k)
+                    local ap = (type(v) == "table") and (tonumber(v.arenaPower or v.power or 0) or 0) or (tonumber(v) or 0)
+                    local rec = ensureMeta(u)
+                    if rec and ap > rec.arenaPower then rec.arenaPower = ap end
+                end
+            end
+            for k, tbl in pairs(am) do
+                if type(tbl) == "table" and tostring(k):lower():find("member") then
+                    for _, m in pairs(tbl) do
+                        if type(m) == "table" and m.uid then
+                            local rec = ensureMeta(m.uid)
+                            if rec then
+                                local pw = tonumber(m.power or 0) or 0
+                                local ap = tonumber(m.arenaPower or 0) or 0
+                                if ap <= 0 and am.GetAlArenaPowerByUid then
+                                    local okAp, vAp = pcall(function() return am:GetAlArenaPowerByUid(m.uid) end)
+                                    if okAp and tonumber(vAp) then ap = tonumber(vAp) or 0 end
+                                end
+                                local hq = tonumber(m.mainCityLv or m.cityLevel or m.hqLevel or m.level or 0) or 0
+                                local rk = tonumber(m.rank or 0) or 0
+                                local kl = tonumber(m.armyKill or m.kill or 0) or 0
+                                if pw > rec.power then rec.power = pw end
+                                if ap > rec.arenaPower then rec.arenaPower = ap end
+                                if hq > rec.hqLevel then rec.hqLevel = hq end
+                                if rk > rec.allianceRank then rec.allianceRank = rk end
+                                if kl > rec.kills then rec.kills = kl end
+                                if m.name and tostring(m.name) ~= "" then rec.name = tostring(m.name) end
+                            end
                         end
                     end
                 end
@@ -136,23 +252,80 @@ pcall(function()
     end
 end)
 
+-- Merge passively captured al.arena.power, al.rank, and overlay live arena intel
+pcall(function()
+    for uid, ap in pairs(_G._HeinZVsAlArenaCap or {}) do
+        local rec = ensureMeta(uid)
+        local nAp = tonumber(ap or 0) or 0
+        if rec and nAp > rec.arenaPower then rec.arenaPower = nAp end
+    end
+    for uid, m in pairs(_G._HeinZAlRankIntel or {}) do
+        if type(m) == "table" then
+            local rec = ensureMeta(m.uid or uid)
+            if rec then
+                local pw = tonumber(m.power or 0) or 0
+                local ap = tonumber(m.arenaPower or 0) or 0
+                local hq = tonumber(m.hqLevel or m.mainCityLv or 0) or 0
+                local rk = tonumber(m.allianceRank or m.rank or 0) or 0
+                local kl = tonumber(m.armyKill or 0) or 0
+                if pw > rec.power then rec.power = pw end
+                if ap > rec.arenaPower then rec.arenaPower = ap end
+                if hq > rec.hqLevel then rec.hqLevel = hq end
+                if rk > rec.allianceRank then rec.allianceRank = rk end
+                if kl > rec.kills then rec.kills = kl end
+                if m.name and tostring(m.name) ~= "" and rec.name == "" then rec.name = tostring(m.name) end
+            end
+        end
+    end
+    for uid, m in pairs(_G._HeinZArenaIntelMap or {}) do
+        if type(m) == "table" then
+            local rec = ensureMeta(m.uid or uid)
+            if rec then
+                local pw = tonumber(m.totalPower or 0) or 0
+                local ap = tonumber(m.arenaPower or 0) or 0
+                local cap = tonumber(m.crossArenaPower or 0) or 0
+                if pw > rec.power then rec.power = pw end
+                if ap > rec.arenaPower then rec.arenaPower = ap end
+                if cap > rec.crossArenaPower then rec.crossArenaPower = cap end
+            end
+        end
+    end
+end)
+
 local function ingestArena(mgr, isCross)
     if type(mgr) ~= "table" then return end
-    for _, lk in ipairs({ "rankList", "challengeList", "opponents", "targetList" }) do
+    -- Include selfInfo (own Arena / Cross-Arena power)
+    if type(mgr.selfInfo) == "table" then
+        local p = LuaEntry and LuaEntry.Player
+        local sUid = tostring(mgr.selfInfo.uid or (p and p.GetUid and p:GetUid()) or "")
+        local rec = ensureMeta(sUid)
+        if rec then
+            local pw = tonumber(mgr.selfInfo.power or mgr.selfInfo.arenaPower or 0) or 0
+            if isCross then
+                if pw > rec.crossArenaPower then rec.crossArenaPower = pw end
+            else
+                if pw > rec.arenaPower then rec.arenaPower = pw end
+            end
+        end
+    end
+    for _, lk in ipairs({ "rankList", "challengeList", "opponents", "targetList", "historyList" }) do
         local tbl = mgr[lk]
         if type(tbl) == "table" then
             for _, row in pairs(tbl) do
-                if type(row) == "table" and row.uid then
-                    local rec = ensureMeta(row.uid)
-                    if rec then
-                        local pw = tonumber(row.power or 0) or 0
-                        if isCross then
-                            if pw > rec.crossArenaPower then rec.crossArenaPower = pw end
-                        else
-                            if pw > rec.arenaPower then rec.arenaPower = pw end
+                if type(row) == "table" then
+                    local rUid = row.uid or row.targetUid or row.enemyUid or row.defUid
+                    if rUid then
+                        local rec = ensureMeta(rUid)
+                        if rec then
+                            local pw = tonumber(row.power or row.arenaPower or row.targetPower or 0) or 0
+                            if isCross then
+                                if pw > rec.crossArenaPower then rec.crossArenaPower = pw end
+                            else
+                                if pw > rec.arenaPower then rec.arenaPower = pw end
+                            end
+                            if row.name and tostring(row.name) ~= "" and rec.name == "" then rec.name = tostring(row.name) end
+                            if row.abbr and tostring(row.abbr) ~= "" then rec.abbr = tostring(row.abbr) end
                         end
-                        if row.name and tostring(row.name) ~= "" and rec.name == "" then rec.name = tostring(row.name) end
-                        if row.abbr and tostring(row.abbr) ~= "" then rec.abbr = tostring(row.abbr) end
                     end
                 end
             end
@@ -204,20 +377,23 @@ def _load_disk_player_meta(data_dir: str) -> dict[str, dict]:
             if iv > int(rec.get(k) or 0):
                 rec[k] = iv
 
-    intel_path = os.path.join(data_dir, "json cache", "live_arena_intel.json")
-    if os.path.isfile(intel_path):
-        try:
-            ldata = json.load(open(intel_path, "r", encoding="utf-8"))
-            for puid, prec in (ldata.get("players") or {}).items():
-                if isinstance(prec, dict):
-                    _merge(
-                        prec.get("uid") or puid,
-                        power=prec.get("total_power"),
-                        arenaPower=prec.get("arena_power"),
-                        crossArenaPower=prec.get("cross_arena_power"),
-                    )
-        except Exception:
-            pass
+    for intel_path in (
+        os.path.join(data_dir, "cache", "live_arena_intel.json"),
+        os.path.join(data_dir, "json cache", "live_arena_intel.json"),
+    ):
+        if os.path.isfile(intel_path):
+            try:
+                ldata = json.load(open(intel_path, "r", encoding="utf-8"))
+                for puid, prec in (ldata.get("players") or {}).items():
+                    if isinstance(prec, dict):
+                        _merge(
+                            prec.get("uid") or puid,
+                            power=prec.get("total_power"),
+                            arenaPower=prec.get("arena_power"),
+                            crossArenaPower=prec.get("cross_arena_power"),
+                        )
+            except Exception:
+                pass
 
     pattern = os.path.join(data_dir, "json cache", "bracket data", "state_*", "top10_alliance_rosters.json")
     for rp in sorted(glob.glob(pattern)):
@@ -340,14 +516,28 @@ def main():
         uid = str(r.get("uid", "") or "").strip()
         m = merged_meta.get(uid) or {}
         power = int(r.get("power") or m.get("power") or 0)
-        arena = int(r.get("arenaPower") or m.get("arenaPower") or 0)
+        arena_exact = int(r.get("arenaPower") or m.get("arenaPower") or 0)
         cross_arena = int(r.get("crossArenaPower") or m.get("crossArenaPower") or 0)
         hq = int(r.get("mainCityLv") or r.get("hqLevel") or m.get("hqLevel") or 0)
         al_rank = int(r.get("allianceRank") or m.get("allianceRank") or 0)
         kills = int(r.get("armyKill") or m.get("kills") or 0)
+        if arena_exact > 0:
+            arena_display = arena_exact
+            arena_source = "Live Arena"
+        elif cross_arena > 0:
+            arena_display = int(round(cross_arena / 3.0))
+            arena_source = "3v3/3 Est."
+        elif power > 0:
+            arena_display = int(round(power * 0.45))
+            arena_source = "~45% Power Est."
+        else:
+            arena_display = 0
+            arena_source = ""
         return {
             "power": power,
-            "arena": arena,
+            "arena": arena_display,
+            "arena_exact": arena_exact,
+            "arena_source": arena_source,
             "cross_arena": cross_arena,
             "hq": hq,
             "al_rank": al_rank,
@@ -365,6 +555,7 @@ def main():
             "HQ Level",
             "Total Power",
             "Arena Power",
+            "Arena Source",
             "Cross Arena Power",
             "Score",
             "Score (Formatted)",
@@ -394,6 +585,7 @@ def main():
                 m["hq"] if m["hq"] > 0 else "",
                 m["power"] if m["power"] > 0 else "",
                 m["arena"] if m["arena"] > 0 else "",
+                m["arena_source"],
                 m["cross_arena"] if m["cross_arena"] > 0 else "",
                 score,
                 score_fmt,
@@ -406,11 +598,11 @@ def main():
             for col_idx in range(1, len(row_data) + 1):
                 c = ws.cell(row=curr_row, column=col_idx)
                 c.border = thin_border
-                if col_idx in (1, 3, 4):
+                if col_idx in (1, 3, 4, 7):
                     c.alignment = center_align
-                elif col_idx in (5, 6, 7, 8, 9):
+                elif col_idx in (5, 6, 8, 9, 10):
                     c.alignment = right_align
-                    if col_idx in (5, 6, 7, 8) and isinstance(c.value, int):
+                    if col_idx in (5, 6, 8, 9) and isinstance(c.value, int):
                         c.number_format = "#,##0"
                 else:
                     c.alignment = left_align
@@ -463,6 +655,7 @@ def main():
         "Alliance Rank",
         "Total Power",
         "Arena Power",
+        "Arena Source",
         "Cross Arena Power",
         "Today Score",
         "Weekly Total",
@@ -488,6 +681,7 @@ def main():
             rk_str,
             m["power"] if m["power"] > 0 else "",
             m["arena"] if m["arena"] > 0 else "",
+            m["arena_source"],
             m["cross_arena"] if m["cross_arena"] > 0 else "",
             rec["today"],
             rec["week"],
@@ -499,9 +693,9 @@ def main():
         for ci in range(1, len(row_data) + 1):
             c = ws_sum.cell(row=curr_row, column=ci)
             c.border = thin_border
-            if ci in (1, 3, 4, 5):
+            if ci in (1, 3, 4, 5, 8):
                 c.alignment = center_align
-            elif 6 <= ci <= (10 + len(day_keys)):
+            elif ci in (6, 7) or (9 <= ci <= (11 + len(day_keys))):
                 c.alignment = right_align
                 if isinstance(c.value, int):
                     c.number_format = "#,##0"
@@ -523,14 +717,18 @@ def main():
 
     excel_path = os.path.join(data_dir, "vs duel rankings.xlsx")
     wb.save(excel_path)
-    arena_matched = sum(1 for rec in ranked_sum if rec["meta"]["arena"] > 0 or rec["meta"]["cross_arena"] > 0)
-    print(f"[+] Successfully exported {len(day_rows)} daily rows, {len(week_rows)} weekly rows, {len(hist_days)} history day(s), and {arena_matched} Arena Power matches to:")
+    arena_exact_cnt = sum(1 for rec in ranked_sum if rec["meta"]["arena_exact"] > 0 or rec["meta"]["cross_arena"] > 0)
+    arena_filled_cnt = sum(1 for rec in ranked_sum if rec["meta"]["arena"] > 0)
+    print(f"[+] Successfully exported {len(day_rows)} daily rows, {len(week_rows)} weekly rows, {len(hist_days)} history day(s), and {arena_filled_cnt} Arena Power entries ({arena_exact_cnt} live exact, {arena_filled_cnt - arena_exact_cnt} estimated) to:")
     print(f"    {excel_path}")
 
     print("\n--- TOP 10 TODAY'S DUEL RANKINGS ---")
     for i, r in enumerate(day_rows[:10], 1):
         m = _meta_for_row(r)
-        ap_s = f"{m['arena']:,}" if m["arena"] > 0 else "--"
+        if m["arena"] > 0:
+            ap_s = f"{m['arena']:,} ({m['arena_source']})"
+        else:
+            ap_s = "--"
         print(f"#{i:2d} | {r.get('name')} [{r.get('abbr', '')}] | Score: {int(r.get('score', 0) or 0):,} | Arena Power: {ap_s} | UID: {r.get('uid')}")
 
 

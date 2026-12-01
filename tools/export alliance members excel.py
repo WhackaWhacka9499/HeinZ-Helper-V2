@@ -38,6 +38,25 @@ def build_alliance_members_excel():
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
+    # Enrich Arena Power from live_arena_intel.json cache when available
+    live_arena_map = {}
+    for intel_p in (
+        os.path.join(data_dir, "cache", "live_arena_intel.json"),
+        os.path.join(data_dir, "json cache", "live_arena_intel.json"),
+    ):
+        if os.path.isfile(intel_p):
+            try:
+                ldata = json.load(open(intel_p, "r", encoding="utf-8"))
+                for puid, prec in (ldata.get("players") or {}).items():
+                    if isinstance(prec, dict):
+                        u = str(prec.get("uid") or puid or "").strip()
+                        if u:
+                            cur = live_arena_map.setdefault(u, {"ap": 0, "cap": 0})
+                            cur["ap"] = max(cur["ap"], int(prec.get("arena_power") or 0))
+                            cur["cap"] = max(cur["cap"], int(prec.get("cross_arena_power") or 0))
+            except Exception:
+                pass
+
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Alliance Members Master"
@@ -56,8 +75,8 @@ def build_alliance_members_excel():
     )
 
     headers = [
-        "State", "Alliance Tag", "Alliance Name", "Player Name", 
-        "Player UID", "HQ Level", "Power", "Troop Kills", "VIP Level", "Country"
+        "State", "Alliance Tag", "Alliance Name", "Player Name",
+        "Player UID", "HQ Level", "Power", "Arena Power", "Arena Source", "Troop Kills", "VIP Level", "Country"
     ]
     for col_idx, h in enumerate(headers, start=1):
         cell = ws.cell(row=1, column=col_idx, value=h)
@@ -79,23 +98,35 @@ def build_alliance_members_excel():
         uid = str(p.get("uid", p.get("_id", "")))
         base_lvl = p.get("baseLevel", p.get("mainBuildingLevel", 0))
         power = int(p.get("power", 0) or 0)
+        lm = live_arena_map.get(uid) or {}
+        arena_exact = max(int(p.get("arenaPower") or 0), int(lm.get("ap") or 0))
+        cross_ap = int(lm.get("cap") or 0)
+        if arena_exact > 0:
+            arena_disp, arena_src = arena_exact, "Live Arena"
+        elif cross_ap > 0:
+            arena_disp, arena_src = int(round(cross_ap / 3.0)), "3v3/3 Est."
+        elif power > 0:
+            arena_disp, arena_src = int(round(power * 0.45)), "~45% Power Est."
+        else:
+            arena_disp, arena_src = "", ""
         kills = int(p.get("armyKill", 0) or 0)
         vip = p.get("vipLevel", "")
         flag = p.get("countryflag", p.get("countryFlag", ""))
 
-        vals = [state_str, al_tag, al_name, name, uid, base_lvl, power, kills, vip, flag]
+        vals = [state_str, al_tag, al_name, name, uid, base_lvl, power, arena_disp, arena_src, kills, vip, flag]
         for col_idx, val in enumerate(vals, start=1):
             c = ws.cell(row=row_idx, column=col_idx, value=val)
             c.font = regular_font
             c.border = thin_border
-            if col_idx in [1, 2, 5, 6, 9, 10]:
+            if col_idx in [1, 2, 5, 6, 9, 11, 12]:
                 c.alignment = Alignment(horizontal="center")
-            elif col_idx in [7, 8]:
+            elif col_idx in [7, 8, 10]:
                 c.alignment = Alignment(horizontal="right")
-                c.number_format = "#,##0"
+                if isinstance(val, int):
+                    c.number_format = "#,##0"
 
         if row_idx % 2 == 0:
-            for col_idx in range(1, 11):
+            for col_idx in range(1, 13):
                 ws.cell(row=row_idx, column=col_idx).fill = alt_fill
 
         row_idx += 1

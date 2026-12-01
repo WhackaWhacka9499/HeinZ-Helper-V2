@@ -10732,83 +10732,109 @@ local homeSid = (_pOrigin and _pOrigin.GetSelfServerId and tonumber(_safe_call(f
   or tonumber(snap.serverId or 0) or 0
 if homeSid <= 0 then homeSid = tonumber(snap.serverId or 0) or 0 end
 out.self_server = homeSid
+
+local function _pick_attack_truck_form()
+  local cands = {{}}
+  if st.GetMaxBattlePowerFreeAttackFormation then
+    local f = _safe_call(function() return st:GetMaxBattlePowerFreeAttackFormation() end, nil)
+    if _form_has_heroes(f) then return f end
+  end
+  if st.GetAttackFormationByIndex then
+    for idx = 1, 4 do
+      local f = _safe_call(function() return st:GetAttackFormationByIndex(idx) end, nil)
+      if _form_has_heroes(f) then return f end
+    end
+  end
+  if st.GetDefenceFormationByIndex then
+    for idx = 1, 4 do
+      local f = _safe_call(function() return st:GetDefenceFormationByIndex(idx) end, nil)
+      if _form_has_heroes(f) then return f end
+    end
+  end
+  if st.GetMaxBattlePowerFreeDefenceFormation then
+    local f = _safe_call(function() return st:GetMaxBattlePowerFreeDefenceFormation() end, nil)
+    if _form_has_heroes(f) then return f end
+  end
+  if af and af.GetOneArmyInfoByIndex then
+    for idx = 1, 4 do
+      local f = _safe_call(function() return af:GetOneArmyInfoByIndex(idx) end, nil)
+      if _form_has_heroes(f) then return f end
+    end
+  end
+  return _form_has_heroes(f1) and f1 or nil
+end
+
 if atkEnabled and atkTargetSid > 0 and homeSid > 0 and atkTargetSid == homeSid then
   table.insert(out.detail_lines, string.format('Truck raid blocked: S%d is your home server of origin (same-server raids forbidden)', homeSid))
 elseif atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
   if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end
-  local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
-  out.enemy_trucks_seen = 0
-  local remAtk = atkLimit - out.rob_count
-  local atkForm = (st.GetMaxBattlePowerFreeAttackFormation and _safe_call(function() return st:GetMaxBattlePowerFreeAttackFormation() end, nil))
-    or (st.GetAttackFormationByIndex and _safe_call(function() return st:GetAttackFormationByIndex(1) end, nil))
-    or f1
-  local atkPower = (atkForm and _calc_form_power(atkForm)) or out.f1_power
-  if atkForm and tonumber(atkForm.index or 0) == 1 and out.f1_power > atkPower then atkPower = out.f1_power end
-  if atkPower <= 0 then atkPower = out.f1_power end
-  local effMargin = math.min(atkMargin, math.floor(atkPower * 0.25))
-  local maxTargetPower = atkPower - effMargin
-  local maxSol = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
-  local atkArmyId = (maxSol and tostring(maxSol.armyId or maxSol.id or '')) or ''
-
-  local candidates = {{}}
-  for _, tr in pairs(enemies) do
-    out.enemy_trucks_seen = out.enemy_trucks_seen + 1
-    if type(tr) == 'table' and tr.uuid then
-      local tSid = tonumber(tr.serverId or 0) or 0
-      local tPow = tonumber(tr.power or tr.totalPower or tr.formationPower or 0) or 0
-      local tQual = tonumber(tr.quality or tr.color or tr.level or 1) or 1
-      local noReward = (tr.hasReward == false) or (tr.isRobbed == true) or (tr.completeness ~= nil and (tonumber(tr.completeness) or 0) <= 0)
-      if tSid <= 0 or (homeSid > 0 and tSid == homeSid) then
-        out.skipped_same_state = out.skipped_same_state + 1
-      elseif atkTargetSid > 0 and tSid ~= atkTargetSid then
-        out.skipped_other_state = out.skipped_other_state + 1
-      elseif tQual < atkMinQuality then
-        out.skipped_low_rarity = out.skipped_low_rarity + 1
-      elseif noReward then
-        out.skipped_no_reward = out.skipped_no_reward + 1
-      elseif maxTargetPower <= 0 or tPow <= 0 or tPow > maxTargetPower then
-        out.skipped_too_strong = out.skipped_too_strong + 1
-      else
-        table.insert(candidates, {{ tr = tr, sid = tSid, pow = tPow, qual = tQual }})
+  local remAtk = math.max(0, atkLimit - out.rob_count)
+  if dryRun then
+    local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
+    out.enemy_trucks_seen = 0
+    local atkForm = _pick_attack_truck_form()
+    local atkPower = (atkForm and _calc_form_power(atkForm)) or out.f1_power
+    if atkForm and tonumber(atkForm.index or 0) == 1 and out.f1_power > atkPower then atkPower = out.f1_power end
+    if atkPower <= 0 then atkPower = out.f1_power end
+    local effMargin = math.min(atkMargin, math.floor(atkPower * 0.25))
+    local maxTargetPower = atkPower - effMargin
+    local candidates = {{}}
+    for _, tr in pairs(enemies) do
+      out.enemy_trucks_seen = out.enemy_trucks_seen + 1
+      if type(tr) == 'table' and tr.uuid then
+        local tSid = tonumber(tr.serverId or 0) or 0
+        local tPow = tonumber(tr.power or tr.totalPower or tr.formationPower or 0) or 0
+        local tQual = tonumber(tr.quality or tr.color or tr.level or 1) or 1
+        local noReward = (tr.hasReward == false) or (tr.isRobbed == true) or (tr.completeness ~= nil and (tonumber(tr.completeness) or 0) <= 0)
+        if tSid <= 0 or (homeSid > 0 and tSid == homeSid) then
+          out.skipped_same_state = out.skipped_same_state + 1
+        elseif atkTargetSid > 0 and tSid ~= atkTargetSid then
+          out.skipped_other_state = out.skipped_other_state + 1
+        elseif tQual < atkMinQuality then
+          out.skipped_low_rarity = out.skipped_low_rarity + 1
+        elseif noReward then
+          out.skipped_no_reward = out.skipped_no_reward + 1
+        elseif maxTargetPower <= 0 or tPow <= 0 or tPow > maxTargetPower then
+          out.skipped_too_strong = out.skipped_too_strong + 1
+        else
+          table.insert(candidates, {{ tr = tr, sid = tSid, pow = tPow, qual = tQual }})
+        end
       end
     end
-  end
-
-  table.sort(candidates, function(a, b)
-    if a.qual ~= b.qual then return a.qual > b.qual end
-    return a.pow < b.pow
-  end)
-
-  for _, c in ipairs(candidates) do
-    if remAtk <= 0 then break end
-    if atkForm then
-      local tr = c.tr
-      if not dryRun and st.TryAttackTrain then
-        local okA, errA = pcall(function()
-          st:TryAttackTrain(tr.uuid, c.sid, atkForm, atkPower, atkArmyId)
-        end)
-        if not okA then table.insert(out.errors, 'TryAttackTrain(' .. tostring(tr.uuid) .. '): ' .. tostring(errA)) end
+    table.sort(candidates, function(a, b)
+      if a.qual ~= b.qual then return a.qual > b.qual end
+      return a.pow < b.pow
+    end)
+    for _, c in ipairs(candidates) do
+      if remAtk <= 0 then break end
+      if atkForm then
+        local tr = c.tr
+        table.insert(out.attacked, {{
+          uuid = tostring(tr.uuid),
+          serverId = c.sid,
+          quality = c.qual,
+          targetPower = c.pow,
+          f1Power = atkPower,
+          margin = atkPower - c.pow,
+        }})
+        table.insert(out.detail_lines, string.format('[DRY-RUN] Would plunder cross-state truck uuid=%s S%d Q%d (targetPow=%d vs atkPow=%d)', tostring(tr.uuid), c.sid, c.qual, c.pow, atkPower))
+        remAtk = remAtk - 1
       end
-      table.insert(out.attacked, {{
-        uuid = tostring(tr.uuid),
-        serverId = c.sid,
-        quality = c.qual,
-        targetPower = c.pow,
-        f1Power = atkPower,
-        margin = atkPower - c.pow,
-      }})
-      table.insert(out.detail_lines, string.format('Raided cross-state truck uuid=%s S%d Q%d (targetPow=%d vs atkPow=%d)', tostring(tr.uuid), c.sid, c.qual, c.pow, atkPower))
-      remAtk = remAtk - 1
     end
+    out.remaining_raids = remAtk
+  else
+    out.remaining_raids = remAtk
   end
-  out.remaining_raids = remAtk
 end
 
 return _enc(out)
 """
     res = _eval_json(cd, pid, lua, timeout=12.0)
 
-    # If live cross-state raiding still has remaining attacks after the initial list, refresh cross-state trucks (up to 4 rounds) and keep attacking
+    # Headless serialized cross-state truck plunder controller:
+    # Picks a genuinely populated formation (skips empty 0-hero GetAttackFormationByIndex),
+    # syncs truck status headlessly (zero UI/camera teleport), attacks 1 target at a time,
+    # verifies server rob_count increment + train.attack response, and refreshes list only when needed.
     raid_refreshes = 0
     if (
         not dry_run
@@ -10817,12 +10843,18 @@ return _enc(out)
         and int(res.get("f1_power") or 0) > 0
         and int(res.get("remaining_raids") or 0) > 0
     ):
-        attacked_uuids = {str(a.get("uuid") or "") for a in (res.get("attacked") or []) if a.get("uuid")}
+        tried_uuids: set[str] = {str(a.get("uuid") or "") for a in (res.get("attacked") or []) if a.get("uuid")}
         rem_raids = int(res.get("remaining_raids") or 0)
-        for _ref_idx in range(4):
-            if rem_raids <= 0:
+        f1_power_base = int(res.get("f1_power") or 0)
+        rejected_attacks: list[dict[str, Any]] = []
+        max_refresh_rounds = 4
+        stop_hard = False
+
+        for _round_idx in range(max_refresh_rounds + 1):
+            if rem_raids <= 0 or stop_hard:
                 break
-            ref_lua = r"""
+            if _round_idx > 0:
+                ref_lua = r"""
 local out = { ok = true, refreshed = false }
 local td = DataCenter and DataCenter.LWTrainDataManager
 if td then
@@ -10835,38 +10867,45 @@ if td then
 end
 return _enc(out)
 """
-            ref_res = _eval_json(cd, pid, ref_lua, timeout=6.0)
-            if not ref_res.get("refreshed"):
-                break
-            raid_refreshes += 1
-            time.sleep(0.9)
-            seen_lua_arr = ",".join(f"['{u}']=true" for u in sorted(attacked_uuids) if u)
-            raid_pass_lua = f"""
+                ref_res = _eval_json(cd, pid, ref_lua, timeout=6.0)
+                if not ref_res.get("refreshed"):
+                    break
+                raid_refreshes += 1
+                time.sleep(0.9)
+
+            # Attack eligible trucks on the current page ONE AT A TIME with live rob_count verification
+            for _step in range(12):
+                if rem_raids <= 0 or stop_hard:
+                    break
+                seen_lua_arr = ",".join(f"['{u}']=true" for u in sorted(tried_uuids) if u)
+                pick_and_attack_lua = f"""
 local atkLimit = {atk_limit}
 local atkMargin = {atk_margin}
-local atkCrossOnly = true
 local atkTargetSid = {atk_target_sid}
 local atkMinQuality = {atk_min_quality}
-local f1PowerBase = {int(res.get("f1_power") or 0)}
-local alreadyAttacked = {{{seen_lua_arr}}}
+local f1PowerBase = {f1_power_base}
+local alreadyTried = {{{seen_lua_arr}}}
 local out = {{
   ok = true,
-  rob_count = 0,
+  attack_sent = false,
+  rob_before = 0,
   enemy_trucks_seen = 0,
   skipped_same_state = 0,
   skipped_other_state = 0,
   skipped_low_rarity = 0,
   skipped_too_strong = 0,
   skipped_no_reward = 0,
-  attacked = {{}},
-  detail_lines = {{}},
+  reason = '',
+  target = nil,
+  form_source = '',
+  form_heroes = 0,
   errors = {{}},
-  remaining_raids = 0,
 }}
 local st = DataCenter and DataCenter.LWMyStationDataManager
 local td = DataCenter and DataCenter.LWTrainDataManager
 local am = DataCenter and DataCenter.ArmyManager
 local af = DataCenter and DataCenter.ArmyFormationDataManager
+local hm = DataCenter and DataCenter.HeroDataManager
 local p = LuaEntry and LuaEntry.Player
 local selfSid = 0
 if p then
@@ -10878,52 +10917,109 @@ if p then
   end)
   if okS then selfSid = tonumber(sv or 0) or 0 end
 end
-if not st or not td then return _enc(out) end
-if atkTargetSid > 0 and selfSid > 0 and atkTargetSid == selfSid then return _enc(out) end
-out.rob_count = st.GetRobCount and (tonumber(_safe_call(function() return st:GetRobCount() end, 0)) or 0) or 0
-local remAtk = math.max(0, atkLimit - out.rob_count)
-if remAtk <= 0 then return _enc(out) end
-if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end
-local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
-local atkForm = (st.GetMaxBattlePowerFreeAttackFormation and _safe_call(function() return st:GetMaxBattlePowerFreeAttackFormation() end, nil))
-  or (st.GetAttackFormationByIndex and _safe_call(function() return st:GetAttackFormationByIndex(1) end, nil))
-  or (af and af.GetOneArmyInfoByIndex and _safe_call(function() return af:GetOneArmyInfoByIndex(1) end, nil))
-local atkPower = 0
-if atkForm then
-  atkPower = tonumber(atkForm.power or atkForm.battlePower or atkForm.totalPower or 0) or 0
-  if atkPower <= 0 and atkForm.GetPower then atkPower = tonumber(_safe_call(function() return atkForm:GetPower() end, 0)) or 0 end
-  if atkPower <= 0 and atkForm.GetTotalPower then atkPower = tonumber(_safe_call(function() return atkForm:GetTotalPower() end, 0)) or 0 end
-  if atkPower <= 0 and MarchUtil and MarchUtil.GetFormationPower then
-    local hm = DataCenter and DataCenter.HeroDataManager
-    local hMap = {{}}
-    if hm and hm.GetHeroByUuid and type(atkForm.heroes) == 'table' then
-      for hk, hv in pairs(atkForm.heroes) do
-        local ho = hm:GetHeroByUuid(hk) or hm:GetHeroByUuid(hv)
-        if type(ho) == 'table' and ho.uuid then hMap[ho.uuid] = ho end
-      end
-    end
-    if next(hMap) ~= nil then
-      local maxSolP = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
-      local aidP = maxSolP and (maxSolP.armyId or maxSolP.id) or nil
-      local f1Obj = af and af.GetOneArmyInfoByIndex and _safe_call(function() return af:GetOneArmyInfoByIndex(tonumber(atkForm.index or 1) or 1) end, nil)
-      local csP = (f1Obj and f1Obj.uuid and af and af.GetCurSoldierNum) and (tonumber(_safe_call(function() return af:GetCurSoldierNum(f1Obj.uuid) end, 0)) or 0) or 0
-      local solP = {{}}
-      if aidP and csP > 0 then solP[tostring(aidP)] = csP end
-      local okP, mpP = pcall(function() return MarchUtil.GetFormationPower(hMap, solP, tonumber(atkForm.index or 1) or 1) end)
-      if okP and tonumber(mpP) then atkPower = math.floor(tonumber(mpP) or 0) end
+if not st or not td then
+  out.reason = 'station_or_train_manager_missing'
+  return _enc(out)
+end
+if atkTargetSid > 0 and selfSid > 0 and atkTargetSid == selfSid then
+  out.reason = 'same_server_blocked'
+  return _enc(out)
+end
+out.rob_before = st.GetRobCount and (tonumber(_safe_call(function() return st:GetRobCount() end, 0)) or 0) or 0
+if out.rob_before >= atkLimit then
+  out.reason = 'daily_rob_limit_reached'
+  return _enc(out)
+end
+
+local function _form_has_heroes_local(form)
+  if type(form) ~= 'table' then return false, 0 end
+  local cnt = 0
+  if type(form.heroes) == 'table' then for _ in pairs(form.heroes) do cnt = cnt + 1 end end
+  if cnt > 0 then return true, cnt end
+  if type(form.heroUuids) == 'table' then for _ in pairs(form.heroUuids) do cnt = cnt + 1 end end
+  if cnt > 0 then return true, cnt end
+  if form.GetCurHeroes then
+    local ch = _safe_call(function() return form:GetCurHeroes() end, nil)
+    if type(ch) == 'table' then for _ in pairs(ch) do cnt = cnt + 1 end end
+    if cnt > 0 then return true, cnt end
+  end
+  return false, 0
+end
+
+local atkForm, formSrc, formHCnt = nil, '', 0
+local function _tryPick(cand, srcLbl)
+  if atkForm then return end
+  local okH, hc = _form_has_heroes_local(cand)
+  if okH then
+    atkForm = cand
+    formSrc = srcLbl
+    formHCnt = hc
+  end
+end
+if st.GetMaxBattlePowerFreeAttackFormation then
+  _tryPick(_safe_call(function() return st:GetMaxBattlePowerFreeAttackFormation() end, nil), 'free_atk')
+end
+if not atkForm and st.GetAttackFormationByIndex then
+  for idx = 1, 4 do
+    _tryPick(_safe_call(function() return st:GetAttackFormationByIndex(idx) end, nil), 'atk_' .. tostring(idx))
+  end
+end
+if not atkForm and st.GetDefenceFormationByIndex then
+  for idx = 1, 4 do
+    _tryPick(_safe_call(function() return st:GetDefenceFormationByIndex(idx) end, nil), 'def_' .. tostring(idx))
+  end
+end
+if not atkForm and st.GetMaxBattlePowerFreeDefenceFormation then
+  _tryPick(_safe_call(function() return st:GetMaxBattlePowerFreeDefenceFormation() end, nil), 'free_def')
+end
+if not atkForm and af and af.GetOneArmyInfoByIndex then
+  for idx = 1, 4 do
+    _tryPick(_safe_call(function() return af:GetOneArmyInfoByIndex(idx) end, nil), 'army_' .. tostring(idx))
+  end
+end
+if not atkForm then
+  out.reason = 'no_populated_attack_formation'
+  return _enc(out)
+end
+out.form_source = formSrc
+out.form_heroes = formHCnt
+
+local atkPower = tonumber(atkForm.power or atkForm.battlePower or atkForm.totalPower or 0) or 0
+if atkPower <= 0 and atkForm.GetPower then atkPower = tonumber(_safe_call(function() return atkForm:GetPower() end, 0)) or 0 end
+if atkPower <= 0 and atkForm.GetTotalPower then atkPower = tonumber(_safe_call(function() return atkForm:GetTotalPower() end, 0)) or 0 end
+if atkPower <= 0 and MarchUtil and MarchUtil.GetFormationPower then
+  local hMap = {{}}
+  if hm and hm.GetHeroByUuid and type(atkForm.heroes) == 'table' then
+    for hk, hv in pairs(atkForm.heroes) do
+      local ho = hm:GetHeroByUuid(hk) or hm:GetHeroByUuid(hv)
+      if type(ho) == 'table' and ho.uuid then hMap[ho.uuid] = ho end
     end
   end
-  if tonumber(atkForm.index or 0) == 1 and f1PowerBase > atkPower then atkPower = f1PowerBase end
+  if next(hMap) ~= nil then
+    local maxSolP = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
+    local aidP = maxSolP and (maxSolP.armyId or maxSolP.id) or nil
+    local f1Obj = af and af.GetOneArmyInfoByIndex and _safe_call(function() return af:GetOneArmyInfoByIndex(tonumber(atkForm.index or 1) or 1) end, nil)
+    local csP = (f1Obj and f1Obj.uuid and af and af.GetCurSoldierNum) and (tonumber(_safe_call(function() return af:GetCurSoldierNum(f1Obj.uuid) end, 0)) or 0) or 0
+    if csP <= 0 then csP = tonumber(atkForm.maxNum or atkForm.totalSoldierNum or 0) or 0 end
+    local solP = {{}}
+    if aidP and csP > 0 then solP[tostring(aidP)] = csP end
+    local okP, mpP = pcall(function() return MarchUtil.GetFormationPower(hMap, solP, tonumber(atkForm.index or 1) or 1) end)
+    if okP and tonumber(mpP) then atkPower = math.floor(tonumber(mpP) or 0) end
+  end
 end
+if tonumber(atkForm.index or 0) == 1 and f1PowerBase > atkPower then atkPower = f1PowerBase end
 if atkPower <= 0 then atkPower = f1PowerBase end
 local effMargin = math.min(atkMargin, math.floor(atkPower * 0.25))
 local maxTargetPower = atkPower - effMargin
 local maxSol = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
-local atkArmyId = (maxSol and tostring(maxSol.armyId or maxSol.id or '')) or ''
+local atkArmyId = (maxSol and tostring(maxSol.armyId or maxSol.id or '')) or tostring(atkForm.soldierType or '')
+
+if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end
+local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
 local candidates = {{}}
 for _, tr in pairs(enemies) do
   out.enemy_trucks_seen = out.enemy_trucks_seen + 1
-  if type(tr) == 'table' and tr.uuid and not alreadyAttacked[tostring(tr.uuid)] then
+  if type(tr) == 'table' and tr.uuid and not alreadyTried[tostring(tr.uuid)] then
     local tSid = tonumber(tr.serverId or 0) or 0
     local tPow = tonumber(tr.power or tr.totalPower or tr.formationPower or 0) or 0
     local tQual = tonumber(tr.quality or tr.color or tr.level or 1) or 1
@@ -10947,51 +11043,136 @@ table.sort(candidates, function(a, b)
   if a.qual ~= b.qual then return a.qual > b.qual end
   return a.pow < b.pow
 end)
-for _, c in ipairs(candidates) do
-  if remAtk <= 0 then break end
-  if atkForm and st.TryAttackTrain then
-    local tr = c.tr
-    local okA, errA = pcall(function()
-      st:TryAttackTrain(tr.uuid, c.sid, atkForm, atkPower, atkArmyId)
-    end)
-    if not okA then table.insert(out.errors, 'TryAttackTrain(' .. tostring(tr.uuid) .. '): ' .. tostring(errA)) end
-    table.insert(out.attacked, {{
-      uuid = tostring(tr.uuid),
-      serverId = c.sid,
-      quality = c.qual,
-      targetPower = c.pow,
-      f1Power = f1PowerBase,
-      margin = f1PowerBase - c.pow,
-    }})
-    table.insert(out.detail_lines, string.format('Raided cross-state truck uuid=%s S%d Q%d after refresh (targetPow=%d vs atkPow=%d)', tostring(tr.uuid), c.sid, c.qual, c.pow, f1PowerBase))
-    remAtk = remAtk - 1
+
+local pick = candidates[1]
+if not pick then
+  out.reason = 'no_candidates_on_page'
+  return _enc(out)
+end
+
+-- Install idempotent passive capture on SFSNetwork.HandleMessage for train.attack response verification
+_G._HeinZLastTrainAtk = nil
+if not _G._HeinZTrainAtkHooked and SFSNetwork and type(SFSNetwork.HandleMessage) == 'function' then
+  local origH = SFSNetwork.HandleMessage
+  _G._HeinZTrainAtkHooked = true
+  SFSNetwork.HandleMessage = function(cmd, payload, ...)
+    if tostring(cmd) == 'train.attack' then
+      pcall(function()
+        if type(payload) == 'table' then
+          _G._HeinZLastTrainAtk = {{
+            received = true,
+            errorCode = tostring(payload.errorCode or payload.errCode or payload.code or ''),
+            isWin = payload.isWin or payload.win,
+            hasReward = (payload.reward ~= nil or payload.rewards ~= nil or payload.robReward ~= nil),
+          }}
+        else
+          _G._HeinZLastTrainAtk = {{ received = true, raw = tostring(payload) }}
+        end
+      end)
+    end
+    return origH(cmd, payload, ...)
   end
 end
-out.remaining_raids = remAtk
+
+local tr = pick.tr
+if td.SendTrainStatus then
+  pcall(function() td:SendTrainStatus(tr.uuid, pick.sid) end)
+end
+if st.TryAttackTrain then
+  local okA, errA = pcall(function()
+    st:TryAttackTrain(tr.uuid, pick.sid, atkForm, atkPower, atkArmyId)
+  end)
+  if not okA then
+    table.insert(out.errors, 'TryAttackTrain(' .. tostring(tr.uuid) .. '): ' .. tostring(errA))
+    out.reason = 'try_attack_exception'
+    return _enc(out)
+  end
+  out.attack_sent = true
+  out.target = {{
+    uuid = tostring(tr.uuid),
+    serverId = pick.sid,
+    quality = pick.qual,
+    targetPower = pick.pow,
+    f1Power = atkPower,
+    margin = atkPower - pick.pow,
+    name = tostring(tr.name or ''),
+  }}
+else
+  out.reason = 'TryAttackTrain_missing'
+end
 return _enc(out)
 """
-            pass_res = _eval_json(cd, pid, raid_pass_lua, timeout=8.0)
-            if not pass_res.get("ok"):
-                break
-            res["enemy_trucks_seen"] = int(res.get("enemy_trucks_seen") or 0) + int(pass_res.get("enemy_trucks_seen") or 0)
-            res["skipped_same_state"] = int(res.get("skipped_same_state") or 0) + int(pass_res.get("skipped_same_state") or 0)
-            res["skipped_too_strong"] = int(res.get("skipped_too_strong") or 0) + int(pass_res.get("skipped_too_strong") or 0)
-            res["skipped_no_reward"] = int(res.get("skipped_no_reward") or 0) + int(pass_res.get("skipped_no_reward") or 0)
-            new_atks = list(pass_res.get("attacked") or [])
-            if new_atks:
-                res["attacked"] = list(res.get("attacked") or []) + new_atks
-                for a in new_atks:
-                    if a.get("uuid"):
-                        attacked_uuids.add(str(a["uuid"]))
-            if pass_res.get("detail_lines"):
-                res["detail_lines"] = list(res.get("detail_lines") or []) + list(pass_res["detail_lines"])
-            if pass_res.get("errors"):
-                res["errors"] = list(res.get("errors") or []) + list(pass_res["errors"])
-            rem_raids = int(pass_res.get("remaining_raids") or 0)
-            res["remaining_raids"] = rem_raids
-            if pass_res.get("rob_count") is not None:
-                res["rob_count"] = max(int(res.get("rob_count") or 0), int(pass_res.get("rob_count") or 0))
+                atk_res = _eval_json(cd, pid, pick_and_attack_lua, timeout=8.0)
+                if not atk_res.get("ok"):
+                    break
+                if _step == 0:
+                    res["enemy_trucks_seen"] = int(res.get("enemy_trucks_seen") or 0) + int(atk_res.get("enemy_trucks_seen") or 0)
+                    res["skipped_same_state"] = int(res.get("skipped_same_state") or 0) + int(atk_res.get("skipped_same_state") or 0)
+                    res["skipped_other_state"] = int(res.get("skipped_other_state") or 0) + int(atk_res.get("skipped_other_state") or 0)
+                    res["skipped_low_rarity"] = int(res.get("skipped_low_rarity") or 0) + int(atk_res.get("skipped_low_rarity") or 0)
+                    res["skipped_too_strong"] = int(res.get("skipped_too_strong") or 0) + int(atk_res.get("skipped_too_strong") or 0)
+                    res["skipped_no_reward"] = int(res.get("skipped_no_reward") or 0) + int(atk_res.get("skipped_no_reward") or 0)
+                if atk_res.get("errors"):
+                    res["errors"] = list(res.get("errors") or []) + list(atk_res["errors"])
+                reason_step = str(atk_res.get("reason") or "")
+                if not atk_res.get("attack_sent"):
+                    if reason_step in ("daily_rob_limit_reached", "no_populated_attack_formation", "same_server_blocked", "station_or_train_manager_missing"):
+                        if reason_step == "no_populated_attack_formation":
+                            res["detail_lines"] = list(res.get("detail_lines") or []) + [
+                                "Truck plunder aborted: no populated attack/defence hero formation found"
+                            ]
+                        stop_hard = True
+                    break
+
+                tgt = dict(atk_res.get("target") or {})
+                t_uuid = str(tgt.get("uuid") or "")
+                if t_uuid:
+                    tried_uuids.add(t_uuid)
+                rob_before = int(atk_res.get("rob_before") or 0)
+                time.sleep(1.1)
+
+                verify_lua = r"""
+local st = DataCenter and DataCenter.LWMyStationDataManager
+local robNow = (st and st.GetRobCount) and (tonumber(_safe_call(function() return st:GetRobCount() end, 0)) or 0) or 0
+return _enc({ ok = true, rob_after = robNow, resp = _G._HeinZLastTrainAtk })
+"""
+                ver_res = _eval_json(cd, pid, verify_lua, timeout=6.0)
+                rob_after = int(ver_res.get("rob_after") if ver_res.get("ok") else rob_before)
+                srv_resp = ver_res.get("resp") if isinstance(ver_res.get("resp"), dict) else {}
+                srv_err = str(srv_resp.get("errorCode") or "").strip()
+                confirmed = (rob_after > rob_before) or (bool(srv_resp.get("received")) and not srv_err and bool(srv_resp.get("hasReward") or srv_resp.get("isWin")))
+
+                if confirmed:
+                    res["rob_count"] = max(int(res.get("rob_count") or 0), rob_after if rob_after > rob_before else (rob_before + 1))
+                    rem_raids = max(0, atk_limit - int(res["rob_count"]))
+                    res["remaining_raids"] = rem_raids
+                    res["attacked"] = list(res.get("attacked") or []) + [tgt]
+                    res["detail_lines"] = list(res.get("detail_lines") or []) + [
+                        f"Plundered cross-state truck uuid={t_uuid} S{tgt.get('serverId')} Q{tgt.get('quality')} "
+                        f"via {atk_res.get('form_source')} ({atk_res.get('form_heroes')} heroes, rob={res['rob_count']}/{atk_limit}, "
+                        f"targetPow={tgt.get('targetPower')} vs atkPow={tgt.get('f1Power')})"
+                    ]
+                else:
+                    rejected_attacks.append({
+                        "uuid": t_uuid,
+                        "serverId": tgt.get("serverId"),
+                        "quality": tgt.get("quality"),
+                        "errorCode": srv_err or "no_rob_increment",
+                        "form_source": atk_res.get("form_source"),
+                    })
+                    res["detail_lines"] = list(res.get("detail_lines") or []) + [
+                        f"Truck uuid={t_uuid} S{tgt.get('serverId')} Q{tgt.get('quality')} rejected/unchanged "
+                        f"(rob={rob_after}/{atk_limit}, err={srv_err or 'unchanged'}, form={atk_res.get('form_source')})"
+                    ]
+                    if rob_after >= atk_limit:
+                        res["rob_count"] = rob_after
+                        rem_raids = 0
+                        res["remaining_raids"] = 0
+                        stop_hard = True
+
         res["raid_refreshes"] = raid_refreshes
+        if rejected_attacks:
+            res["rejected_attacks"] = rejected_attacks
     if claimed_uuids:
         res["claimed_uuids"] = claimed_uuids
     if claimed_details:
