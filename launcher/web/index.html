@@ -9486,7 +9486,7 @@ if (sp && sp.textContent) b.setAttribute("title", sp.textContent.trim());
 } catch (_) {}
 })();
 function openCommunityZPortal() {
-const bridge = getBridge();
+const bridge = api();
 if (bridge && typeof bridge.open_communityz_portal === "function") {
 bridge.open_communityz_portal().catch(function(){});
 }
@@ -9648,12 +9648,15 @@ await refreshLiveChatView(true);
 }
 async function refreshLiveChatView(forceScroll) {
 if (_chatBridgeState.loading) return;
-const bridge = getBridge();
-if (!bridge || typeof bridge.get_chat_bridge_snapshot !== "function") return;
+const bridge = api();
+const connPill = document.getElementById("chat-live-conn-pill");
+if (!bridge || typeof bridge.get_chat_bridge_snapshot !== "function") {
+if (connPill) connPill.textContent = "Bridge unavailable";
+return;
+}
 _chatBridgeState.loading = true;
 try {
 const res = await bridge.get_chat_bridge_snapshot(_chatBridgeState.activeRoomId || "");
-const connPill = document.getElementById("chat-live-conn-pill");
 if (res && res.relay) _applyChatRelayUi(res.relay);
 if (!res || !res.ok) {
 if (connPill) {
@@ -9688,7 +9691,7 @@ _chatBridgeState.loading = false;
 }
 async function sendLiveChatMessage() {
 if (_chatBridgeState.sending) return;
-const bridge = getBridge();
+const bridge = api();
 const inp = document.getElementById("chat-send-input");
 const st = document.getElementById("chat-send-status");
 const btn = document.getElementById("btn-chat-send");
@@ -9721,7 +9724,7 @@ if (btn) btn.disabled = false;
 }
 }
 async function requestActiveChatHistory() {
-const bridge = getBridge();
+const bridge = api();
 const st = document.getElementById("chat-send-status");
 if (!bridge || typeof bridge.request_chat_bridge_history !== "function") return;
 const rid = _chatBridgeState.activeRoomId;
@@ -9740,7 +9743,7 @@ if (st) st.textContent = "History error: " + String(err);
 }
 }
 async function saveChatBridgeRelayPrefs() {
-const bridge = getBridge();
+const bridge = api();
 if (!bridge || typeof bridge.configure_chat_bridge_relay !== "function") return;
 const enabled = !!(document.getElementById("chat-bridge-enabled") || {}).checked;
 const allowSend = !!(document.getElementById("chat-bridge-allow-send") || {}).checked;
