@@ -1,0 +1,890 @@
+"""Live Last Z Chat Bridge (In-Game ChatManager2 <-> HeinZ Helper UI <-> CommunityZ Relay).
+
+Strictly read/send through the live authenticated ChatService WebSocket inside Survival.exe
+(Enhanced Mode only). Zero game credentials or session tokens ever leave the local PC.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+VALID_CATEGORIES = ("alliance", "country", "r4r5", "cross", "group", "dm")
+DEFAULT_RELAY_CHANNELS = ["alliance", "dm", "group"]
+MAX_MESSAGE_CHARS = 500
+MIN_SEND_INTERVAL_SEC = 1.5
+
+_SEND_LOCK = threading.Lock()
+_LAST_SEND_BY_PID: dict[int, float] = {}
+_CD_MODULE: Any = None
+
+
+def _get_data_cache_dir() -> Path:
+    base = os.environ.get("HEINZ_DATA_DIR", "").strip()
+    if base:
+        p = Path(base) / "data" / "json cache"
+    else:
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            p = Path(local_app) / "HeinZ" / "data" / "json cache"
+        else:
+            p = REPO_ROOT / "data" / "json cache"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _config_path() -> Path:
+    return _get_data_cache_dir() / "chat bridge config.json"
+
+
+def load_chat_bridge_config() -> dict[str, Any]:
+    cfg = {
+        "enabled": False,
+        "channels": list(DEFAULT_RELAY_CHANNELS),
+        "poll_interval_sec": 2.5,
+        "allow_web_send": True,
+    }
+    p = _config_path()
+    try:
+        if p.exists():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg["enabled"] = bool(raw.get("enabled", False))
+                ch = raw.get("channels")
+                if isinstance(ch, list):
+                    clean = [str(x).strip().lower() for x in ch if str(x).strip().lower() in VALID_CATEGORIES]
+                    cfg["channels"] = clean or list(DEFAULT_RELAY_CHANNELS)
+                try:
+                    pi = float(raw.get("poll_interval_sec", 2.5))
+                    cfg["poll_interval_sec"] = max(1.5, min(15.0, pi))
+                except Exception:
+                    pass
+                cfg["allow_web_send"] = bool(raw.get("allow_web_send", True))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_chat_bridge_config(
+    *,
+    enabled: bool | None = None,
+    channels: list[str] | None = None,
+    poll_interval_sec: float | None = None,
+    allow_web_send: bool | None = None,
+) -> dict[str, Any]:
+    cfg = load_chat_bridge_config()
+    if enabled is not None:
+        cfg["enabled"] = bool(enabled)
+    if channels is not None:
+        clean = [str(x).strip().lower() for x in channels if str(x).strip().lower() in VALID_CATEGORIES]
+        cfg["channels"] = clean
+    if poll_interval_sec is not None:
+        try:
+            cfg["poll_interval_sec"] = max(1.5, min(15.0, float(poll_interval_sec)))
+        except Exception:
+            pass
+    if allow_web_send is not None:
+        cfg["allow_web_send"] = bool(allow_web_send)
+    p = _config_path()
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_bytes((json.dumps(cfg, indent=2) + "\n").encode("utf-8"))
+    tmp.replace(p)
+    return cfg
+
+
+def _load_client_discovery() -> Any:
+    global _CD_MODULE
+    if _CD_MODULE is not None:
+        return _CD_MODULE
+    cd_path = Path(__file__).resolve().parent / "client discovery.py"
+    spec = importlib.util.spec_from_file_location("heinz_chat_bridge_cd", str(cd_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load client discovery module from {cd_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _CD_MODULE = mod
+    return mod
+
+
+def sanitize_outbound_message(text: str) -> tuple[bool, str]:
+    if not isinstance(text, str):
+        return False, "Message must be a text string."
+    # Strip ASCII control characters except single spaces and newlines collapsed to spaces
+    cleaned = re.sub(r"[\r\n\t]+", " ", text)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned).strip()
+    if not cleaned:
+        return False, "Message cannot be empty."
+    if len(cleaned) > MAX_MESSAGE_CHARS:
+        return False, f"Message exceeds {MAX_MESSAGE_CHARS} characters."
+    return True, cleaned
+
+
+def _lua_quote(s: str) -> str:
+    escaped = (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+_LUA_JSON_HELPER = r"""
+local function _j_esc(s)
+    s = tostring(s)
+    s = s:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'):gsub('\t', '\\t')
+    s = s:gsub('[%z\1-\31]', function(c) return string.format('\\u%04x', c:byte()) end)
+    return '"' .. s .. '"'
+end
+local function _j_enc(v, depth)
+    depth = depth or 0
+    if depth > 5 then return '"<max>"' end
+    local t = type(v)
+    if v == nil then return "null" end
+    if t == "boolean" then return v and "true" or "false" end
+    if t == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then return "0" end
+        return tostring(v)
+    end
+    if t == "string" then return _j_esc(v) end
+    if t ~= "table" then return _j_esc("<" .. t .. ">") end
+    local is_arr = true
+    local n = 0
+    for k, _ in pairs(v) do
+        n = n + 1
+        if type(k) ~= "number" or k ~= n then is_arr = false; break end
+    end
+    local parts = {}
+    if is_arr and n > 0 then
+        for i = 1, n do parts[i] = _j_enc(v[i], depth + 1) end
+        return "[" .. table.concat(parts, ",") .. "]"
+    else
+        for k, val in pairs(v) do
+            parts[#parts + 1] = _j_esc(tostring(k)) .. ":" .. _j_enc(val, depth + 1)
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+end
+"""
+
+
+def build_snapshot_lua(
+    room_ids_for_msgs: list[str] | None = None,
+    max_rooms: int = 35,
+    max_msgs_per_room: int = 60,
+    allowed_categories: list[str] | None = None,
+) -> str:
+    want_rooms_lua = "{}"
+    if room_ids_for_msgs:
+        entries = [f"[{_lua_quote(str(r))}] = true" for r in room_ids_for_msgs if str(r).strip()]
+        if entries:
+            want_rooms_lua = "{" + ", ".join(entries) + "}"
+
+    want_cats_lua = "nil"
+    if allowed_categories is not None:
+        entries = [f"[{_lua_quote(str(c).strip().lower())}] = true" for c in allowed_categories if str(c).strip()]
+        want_cats_lua = "{" + ", ".join(entries) + "}"
+
+    return (
+        _LUA_JSON_HELPER
+        + f"""
+local WANT_ROOMS = {want_rooms_lua}
+local WANT_CATS = {want_cats_lua}
+local MAX_ROOMS = {int(max(1, min(100, max_rooms)))}
+local MAX_MSGS = {int(max(1, min(150, max_msgs_per_room)))}
+
+local cm = rawget(_G, "ChatManager2") and ChatManager2.Instance or nil
+if not cm or not cm.Room then
+    return _j_enc({{ ok = false, error = "ChatManager2 not ready" }})
+end
+
+local rm = cm.Room
+local um = cm.User
+local myUid = tostring(cm.cur_gameuid or "")
+if myUid == "" and rawget(_G, "ChatInterface") and ChatInterface.getPlayerUid then
+    local ok_u, u = pcall(function() return ChatInterface.getPlayerUid() end)
+    if ok_u and u then myUid = tostring(u) end
+end
+
+local myName = ""
+local myAlliance = ""
+local myServer = 0
+if um and um.getChatUserInfo and myUid ~= "" then
+    local ok_mu, mu = pcall(function() return um:getChatUserInfo(myUid) end)
+    if ok_mu and type(mu) == "table" then
+        myName = tostring(mu.userName or "")
+        myAlliance = tostring(mu.allianceSimpleName or "")
+        myServer = tonumber(mu.serverId) or 0
+    end
+end
+
+local function lookup_user(uid)
+    if not um or not um.getChatUserInfo or not uid or uid == "" then return nil end
+    local ok_u, info = pcall(function() return um:getChatUserInfo(tostring(uid)) end)
+    if ok_u and type(info) == "table" then return info end
+    return nil
+end
+
+local function classify_room(rid, rd)
+    if rid == rm.allianceRoomId or rd.group == "alliance" then return "alliance" end
+    if rid == rm.r4r5RoomId then return "r4r5" end
+    if rid == rm.countryRoomId or rd.group == "country" then return "country" end
+    if rid == rm.crossServerRoomId or rid == rm.svsRoomId or rid == rm.seasonRoomId
+       or rid == rm.langRoomId or rd._isCross or rd._isLangRoom or rd._isSeasonRoom
+       or rd._isStrongestKingdomRoom or rd._isVolcanoRoom or rd._isVolcanoCampRoom then
+        return "cross"
+    end
+    local rname = type(rd.name) == "string" and rd.name or ""
+    if tostring(rid):sub(1, 11) == "custom_vip_" then
+        return "group"
+    end
+    if rname:sub(1, 8) == "PRIVATE_" or tostring(rid):match("^custom_%d+_%d+_v2$") then
+        return "dm"
+    end
+    if rname ~= "" then
+        return "group"
+    end
+    if rd._isPrivateChat then
+        return "dm"
+    end
+    return "group"
+end
+
+local function resolve_other_uid(rid, rd)
+    local rname = tostring(rd.name or "")
+    local a, b = rname:match("^PRIVATE_(%d+)_to_(%d+)$")
+    if a and b then
+        if a == myUid then return b end
+        return a
+    end
+    local c, d = tostring(rid):match("^custom_(%d+)_(%d+)_v2$")
+    if c and d then
+        if c == myUid then return d end
+        return c
+    end
+    if type(rd.memberList) == "table" then
+        for _, m in pairs(rd.memberList) do
+            local muid = type(m) == "table" and tostring(m.uid or "") or tostring(m)
+            if muid ~= "" and muid ~= myUid and muid:match("^%d+$") then
+                return muid
+            end
+        end
+    end
+    return ""
+end
+
+local function resolve_room_title(rid, rd, cat, otherUid)
+    if cat == "alliance" then
+        return myAlliance ~= "" and ("[" .. myAlliance .. "] Alliance Chat") or "Alliance Chat"
+    elseif cat == "country" then
+        local srv = tostring(rid):match("country_(%d+)") or (myServer > 0 and tostring(myServer) or "")
+        return srv ~= "" and ("State #" .. srv .. " Chat") or "State Chat"
+    elseif cat == "r4r5" then
+        return "R4/R5 Leadership"
+    elseif cat == "cross" then
+        if rid == rm.langRoomId or rd._isLangRoom then return "Language Chat" end
+        if rid == rm.svsRoomId then return "SvS Chat" end
+        if rid == rm.seasonRoomId or rd._isSeasonRoom then return "Season Chat" end
+        return (rd.name and rd.name ~= "" and tostring(rd.name)) or "Cross-Server Chat"
+    elseif cat == "dm" then
+        if otherUid ~= "" then
+            local ui = lookup_user(otherUid)
+            if ui and ui.userName and ui.userName ~= "" then
+                local tag = (ui.allianceSimpleName and ui.allianceSimpleName ~= "") and ("[" .. tostring(ui.allianceSimpleName) .. "] ") or ""
+                return tag .. tostring(ui.userName)
+            end
+            return "DM #" .. otherUid
+        end
+        return "Private DM"
+    else
+        local nm = tostring(rd.name or "")
+        if nm ~= "" and nm:sub(1, 8) ~= "PRIVATE_" then return nm end
+        return "Group " .. tostring(rid)
+    end
+end
+
+local function serialize_msg(m, rid)
+    local suid = tostring(m.senderUid or "")
+    local ui = lookup_user(suid)
+    local sname = tostring(m.senderName or "")
+    local sally = ""
+    local shq = 0
+    local ssrv = 0
+    if ui then
+        if sname == "" then sname = tostring(ui.userName or "") end
+        sally = tostring(ui.allianceSimpleName or "")
+        shq = tonumber(ui.mainBuildingLevel) or 0
+        ssrv = tonumber(ui.serverId) or 0
+    end
+    local rawMsg = tostring(m.msg or "")
+    local hzOrig = m._hzOrigMsg and tostring(m._hzOrigMsg) or ""
+    local origText = (hzOrig ~= "") and hzOrig or rawMsg
+    local transText = ""
+    if hzOrig ~= "" and rawMsg ~= "" and hzOrig ~= rawMsg then
+        transText = rawMsg
+    elseif type(m.translateMsg) == "string" and m.translateMsg ~= "" then
+        transText = m.translateMsg
+    elseif type(m.translateMsgEx) == "string" and m.translateMsgEx ~= "" then
+        transText = m.translateMsgEx
+    elseif type(m.translateMsgGoogle) == "string" and m.translateMsgGoogle ~= "" then
+        transText = m.translateMsgGoogle
+    end
+    return {{
+        roomId = tostring(rid),
+        seqId = tonumber(m.seqId) or 0,
+        serverTime = tonumber(m.serverTime) or 0,
+        sendLocalTime = tonumber(m.sendLocalTime) or 0,
+        senderUid = suid,
+        senderName = sname,
+        senderAlliance = sally,
+        senderHq = shq,
+        senderServer = ssrv,
+        isSelf = (myUid ~= "" and suid == myUid),
+        msg = origText,
+        translatedMsg = transText,
+        post = tonumber(m.post) or 0,
+        group = tostring(m.group or ""),
+        revert = tonumber(m.revert) or 0,
+        isAt = m.isAt == true,
+    }}
+end
+
+local seen = {{}}
+local ordered = {{}}
+local function push_rid(rid)
+    if not rid or rid == "" or seen[rid] then return end
+    local rd = rm.roomDatas and rm.roomDatas[rid]
+    if type(rd) ~= "table" then return end
+    seen[rid] = true
+    ordered[#ordered + 1] = {{ rid = rid, rd = rd }}
+end
+
+-- Priority pinned system channels first
+push_rid(rm.allianceRoomId)
+push_rid(rm.r4r5RoomId)
+push_rid(rm.countryRoomId)
+push_rid(rm.crossServerRoomId)
+push_rid(rm.svsRoomId)
+push_rid(rm.seasonRoomId)
+push_rid(rm.langRoomId)
+
+local ok_sr, srooms = pcall(function() return rm:GetSortRoomDatas() end)
+if ok_sr and type(srooms) == "table" then
+    for i = 1, #srooms do
+        local r = srooms[i]
+        if type(r) == "table" and r.roomId then push_rid(tostring(r.roomId)) end
+        if #ordered >= MAX_ROOMS then break end
+    end
+end
+local ok_pr, prooms = pcall(function() return rm:GetSortPrivateRoomDatas() end)
+if ok_pr and type(prooms) == "table" then
+    for i = 1, #prooms do
+        local r = prooms[i]
+        if type(r) == "table" and r.roomId then push_rid(tostring(r.roomId)) end
+        if #ordered >= MAX_ROOMS then break end
+    end
+end
+
+-- Always include explicitly requested rooms if present
+for wrid, _ in pairs(WANT_ROOMS) do
+    push_rid(wrid)
+end
+
+local rooms_out = {{}}
+local messages_by_room = {{}}
+
+for i = 1, #ordered do
+    local rid = ordered[i].rid
+    local rd = ordered[i].rd
+    local cat = classify_room(rid, rd)
+    local include_room = (WANT_CATS == nil) or (WANT_CATS[cat] == true) or (WANT_ROOMS[rid] == true)
+    if include_room then
+        local otherUid = (cat == "dm") and resolve_other_uid(rid, rd) or ""
+        local title = resolve_room_title(rid, rd, cat, otherUid)
+        local msgs = type(rd.msgs) == "table" and rd.msgs or {{}}
+        local mcount = #msgs
+        local lastMsg = (mcount > 0) and msgs[mcount] or rd._cachedLastChatData
+        local preview = ""
+        local lastSender = ""
+        if type(lastMsg) == "table" then
+            preview = tostring(lastMsg.msg or "")
+            lastSender = tostring(lastMsg.senderName or "")
+        end
+        rooms_out[#rooms_out + 1] = {{
+            roomId = rid,
+            group = tostring(rd.group or ""),
+            category = cat,
+            displayName = title,
+            otherUid = otherUid,
+            isPrivate = rd._isPrivateChat == true,
+            isPin = tonumber(rd.isPin) or 0,
+            msgCount = mcount,
+            lastSeqId = tonumber(rd.lastSeqId) or 0,
+            lastMsgTime = tonumber(rd.lastMsgTime) or 0,
+            lastSender = lastSender,
+            lastPreview = preview,
+        }}
+        local want_msgs = (WANT_ROOMS[rid] == true) or (WANT_ROOMS["*"] == true)
+        if want_msgs then
+            local arr = {{}}
+            local start_idx = math.max(1, mcount - MAX_MSGS + 1)
+            for j = start_idx, mcount do
+                local m = msgs[j]
+                if type(m) == "table" then
+                    arr[#arr + 1] = serialize_msg(m, rid)
+                end
+            end
+            messages_by_room[rid] = arr
+        end
+    end
+end
+
+return _j_enc({{
+    ok = true,
+    connected = (tonumber(cm.status) == 3),
+    status = tonumber(cm.status) or 0,
+    playerUid = myUid,
+    playerName = myName,
+    allianceTag = myAlliance,
+    serverId = myServer,
+    rooms = rooms_out,
+    messages = messages_by_room,
+}})
+"""
+    )
+
+
+def build_send_lua(room_id: str, text: str, to_uid: str | None = None) -> str:
+    rid_q = _lua_quote(room_id)
+    msg_q = _lua_quote(text)
+    touid_lua = _lua_quote(to_uid) if to_uid else "nil"
+    return (
+        _LUA_JSON_HELPER
+        + f"""
+local cm = rawget(_G, "ChatManager2") and ChatManager2.Instance or nil
+if not cm or not cm.Room or not cm.SendChatMsg then
+    return _j_enc({{ ok = false, error = "ChatManager2 not ready" }})
+end
+if tonumber(cm.status) ~= 3 then
+    return _j_enc({{ ok = false, error = "In-game chat WebSocket is not connected (status=" .. tostring(cm.status) .. ")" }})
+end
+local rid = {rid_q}
+local toUid = {touid_lua}
+local rd = (rid ~= "" and cm.Room.roomDatas) and cm.Room.roomDatas[rid] or nil
+if not rd and (not toUid or toUid == "") then
+    return _j_enc({{ ok = false, error = "Room not found in ChatManager2: " .. rid }})
+end
+local ok_send, err_send = pcall(function()
+    cm:SendChatMsg({{
+        roomId = rid,
+        msg = {msg_q},
+        postType = 0,
+        toUid = toUid,
+    }})
+end)
+if not ok_send then
+    return _j_enc({{ ok = false, error = "SendChatMsg error: " .. tostring(err_send) }})
+end
+return _j_enc({{
+    ok = true,
+    roomId = rid,
+    lastSeqId = rd and (tonumber(rd.lastSeqId) or 0) or 0,
+}})
+"""
+    )
+
+
+def build_history_lua(room_id: str, before_sec: int = 0) -> str:
+    rid_q = _lua_quote(room_id)
+    bsec = int(max(0, before_sec))
+    return (
+        _LUA_JSON_HELPER
+        + f"""
+local cm = rawget(_G, "ChatManager2") and ChatManager2.Instance or nil
+if not cm or not cm.Ctrl or not cm.Ctrl.ChatRoomRequestHistoryMsg then
+    return _j_enc({{ ok = false, error = "ChatManager2.Ctrl not ready" }})
+end
+local rid = {rid_q}
+local endSec = {bsec}
+if endSec <= 0 then
+    local rd = cm.Room and cm.Room.roomDatas and cm.Room.roomDatas[rid]
+    if rd and type(rd.firstMsgTime) == "number" and rd.firstMsgTime > 0 then
+        endSec = math.floor(rd.firstMsgTime / 1000)
+    else
+        endSec = os.time()
+    end
+end
+local ok_h, err_h = pcall(function()
+    cm.Ctrl:ChatRoomRequestHistoryMsg(rid, endSec)
+end)
+if not ok_h then
+    return _j_enc({{ ok = false, error = "History request failed: " .. tostring(err_h) }})
+end
+return _j_enc({{ ok = true, roomId = rid, endTimeSec = endSec }})
+"""
+    )
+
+
+def fetch_live_chat_snapshot(
+    pid: int,
+    *,
+    room_ids_for_msgs: list[str] | None = None,
+    max_rooms: int = 35,
+    max_msgs_per_room: int = 60,
+    allowed_categories: list[str] | None = None,
+    eval_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    if not pid or int(pid) <= 0:
+        return {"ok": False, "error": "No live game client PID selected."}
+    lua = build_snapshot_lua(
+        room_ids_for_msgs=room_ids_for_msgs,
+        max_rooms=max_rooms,
+        max_msgs_per_room=max_msgs_per_room,
+        allowed_categories=allowed_categories,
+    )
+    fn = eval_fn or _load_client_discovery().frida_eval_lua
+    ok, raw = fn(int(pid), lua)
+    if not ok:
+        return {"ok": False, "error": str(raw or "Frida Lua evaluation failed.")}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed["pid"] = int(pid)
+            return parsed
+        return {"ok": False, "error": "Unexpected chat snapshot payload."}
+    except Exception as exc:
+        return {"ok": False, "error": f"Invalid JSON from ChatManager2: {exc}"}
+
+
+def request_chat_history(
+    pid: int,
+    room_id: str,
+    before_sec: int = 0,
+    eval_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    rid = str(room_id or "").strip()
+    if not pid or int(pid) <= 0:
+        return {"ok": False, "error": "No live game client PID selected."}
+    if not rid:
+        return {"ok": False, "error": "roomId is required."}
+    lua = build_history_lua(rid, before_sec=before_sec)
+    fn = eval_fn or _load_client_discovery().frida_eval_lua
+    ok, raw = fn(int(pid), lua)
+    if not ok:
+        return {"ok": False, "error": str(raw or "Frida Lua evaluation failed.")}
+    try:
+        return json.loads(raw)
+    except Exception as exc:
+        return {"ok": False, "error": f"Invalid JSON from ChatRoomRequestHistoryMsg: {exc}"}
+
+
+def send_chat_message(
+    pid: int,
+    room_id: str,
+    text: str,
+    *,
+    to_uid: str | None = None,
+    min_interval_sec: float = MIN_SEND_INTERVAL_SEC,
+    eval_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    if not pid or int(pid) <= 0:
+        return {"ok": False, "error": "No live game client PID selected."}
+    rid = str(room_id or "").strip()
+    tuid = str(to_uid or "").strip() or None
+    if not rid and not tuid:
+        return {"ok": False, "error": "roomId or toUid is required."}
+    valid, cleaned_or_err = sanitize_outbound_message(text)
+    if not valid:
+        return {"ok": False, "error": cleaned_or_err}
+
+    now = time.monotonic()
+    with _SEND_LOCK:
+        prev = _LAST_SEND_BY_PID.get(int(pid), 0.0)
+        delta = now - prev
+        if prev > 0.0 and delta < min_interval_sec:
+            wait_s = round(min_interval_sec - delta, 2)
+            return {
+                "ok": False,
+                "code": "RATE_LIMITED",
+                "error": f"Rate limited to protect your account. Wait {wait_s}s before sending again.",
+                "retryAfterSec": wait_s,
+            }
+        _LAST_SEND_BY_PID[int(pid)] = now
+
+    lua = build_send_lua(rid, cleaned_or_err, to_uid=tuid)
+    fn = eval_fn or _load_client_discovery().frida_eval_lua
+    ok, raw = fn(int(pid), lua)
+    if not ok:
+        return {"ok": False, "error": str(raw or "Frida Lua evaluation failed.")}
+    try:
+        res = json.loads(raw)
+        if isinstance(res, dict):
+            res["sentText"] = cleaned_or_err
+        return res
+    except Exception as exc:
+        return {"ok": False, "error": f"Invalid JSON from SendChatMsg: {exc}"}
+
+
+class ChatBridgeRelay:
+    """Opt-in background relay bridging live in-game chats to CommunityZ."""
+
+    def __init__(
+        self,
+        *,
+        get_target_pid: Callable[[], int | None],
+        is_enhanced_active: Callable[[], bool],
+        get_bearer_token: Callable[[], str | None],
+        api_request: Callable[..., dict[str, Any]],
+        eval_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+        log_fn: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._get_target_pid = get_target_pid
+        self._is_enhanced_active = is_enhanced_active
+        self._get_bearer_token = get_bearer_token
+        self._api_request = api_request
+        self._eval_fn = eval_fn
+        self._log = log_fn or (lambda _lvl, _msg: None)
+
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_digest: str = ""
+        self._last_push_ts: float = 0.0
+        self._room_cat_map: dict[str, str] = {}
+        self._state: dict[str, Any] = {
+            "running": False,
+            "connected": False,
+            "last_push_at": 0,
+            "last_error": "",
+            "bridged_rooms": 0,
+            "relayed_outbox_count": 0,
+            "player_name": "",
+            "server_id": 0,
+        }
+
+    def get_status(self) -> dict[str, Any]:
+        cfg = load_chat_bridge_config()
+        has_token = bool(self._get_bearer_token())
+        with self._lock:
+            st = dict(self._state)
+        st["config"] = cfg
+        st["has_communityz_token"] = has_token
+        st["enhanced_active"] = bool(self._is_enhanced_active())
+        return st
+
+    def configure(
+        self,
+        *,
+        enabled: bool | None = None,
+        channels: list[str] | None = None,
+        poll_interval_sec: float | None = None,
+        allow_web_send: bool | None = None,
+    ) -> dict[str, Any]:
+        cfg = save_chat_bridge_config(
+            enabled=enabled,
+            channels=channels,
+            poll_interval_sec=poll_interval_sec,
+            allow_web_send=allow_web_send,
+        )
+        with self._lock:
+            self._last_digest = ""
+        if cfg["enabled"]:
+            self.start()
+        else:
+            self.stop()
+        return self.get_status()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_evt.clear()
+            self._state["running"] = True
+            self._state["last_error"] = ""
+            t = threading.Thread(target=self._run_loop, name="HeinZ-ChatBridgeRelay", daemon=True)
+            self._thread = t
+            t.start()
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        with self._lock:
+            self._state["running"] = False
+            self._state["connected"] = False
+
+    def run_once(self) -> dict[str, Any]:
+        cfg = load_chat_bridge_config()
+        if not cfg.get("enabled"):
+            return {"ok": False, "skipped": "disabled"}
+        if not self._is_enhanced_active():
+            with self._lock:
+                self._state["connected"] = False
+                self._state["last_error"] = "Enhanced Mode inactive."
+            return {"ok": False, "skipped": "enhanced_inactive"}
+        token = self._get_bearer_token()
+        if not token:
+            with self._lock:
+                self._state["connected"] = False
+                self._state["last_error"] = "Sign in to CommunityZ to enable Web Chat Bridge."
+            return {"ok": False, "skipped": "no_token"}
+        pid = self._get_target_pid()
+        if not pid:
+            with self._lock:
+                self._state["connected"] = False
+                self._state["last_error"] = "No live Last Z client detected."
+            return {"ok": False, "skipped": "no_client"}
+
+        channels = list(cfg.get("channels") or [])
+        if not channels:
+            with self._lock:
+                self._state["connected"] = False
+                self._state["last_error"] = "No channels selected for Web Chat Bridge."
+            return {"ok": False, "skipped": "no_channels"}
+
+        snap = fetch_live_chat_snapshot(
+            pid,
+            room_ids_for_msgs=["*"],
+            max_rooms=25,
+            max_msgs_per_room=50,
+            allowed_categories=channels,
+            eval_fn=self._eval_fn,
+        )
+        if not snap.get("ok"):
+            err = str(snap.get("error") or "Chat snapshot failed")
+            with self._lock:
+                self._state["connected"] = False
+                self._state["last_error"] = err
+            return {"ok": False, "error": err}
+
+        rooms = snap.get("rooms") or []
+        messages = snap.get("messages") or {}
+        cat_map = {str(r.get("roomId") or ""): str(r.get("category") or "") for r in rooms if isinstance(r, dict)}
+        with self._lock:
+            self._room_cat_map = cat_map
+
+        digest_parts = [
+            f"{r.get('roomId')}:{r.get('lastSeqId')}:{r.get('msgCount')}"
+            for r in rooms
+            if isinstance(r, dict)
+        ]
+        digest = "|".join(digest_parts)
+        now_s = time.monotonic()
+        should_push = (digest != self._last_digest) or ((now_s - self._last_push_ts) >= 12.0)
+
+        if should_push:
+            payload = {
+                "playerName": str(snap.get("playerName") or ""),
+                "allianceTag": str(snap.get("allianceTag") or ""),
+                "serverId": int(snap.get("serverId") or 0),
+                "channels": channels,
+                "allowWebSend": bool(cfg.get("allow_web_send", True)),
+                "rooms": rooms,
+                "messages": messages,
+            }
+            push_res = self._api_request(
+                "POST",
+                "/api/chat-bridge/push",
+                body=payload,
+                bearer_token=token,
+                timeout=8.0,
+            )
+            if not push_res.get("ok"):
+                err = str(push_res.get("error") or "CommunityZ relay push failed")
+                with self._lock:
+                    self._state["connected"] = False
+                    self._state["last_error"] = err
+                return {"ok": False, "error": err}
+            self._last_digest = digest
+            self._last_push_ts = now_s
+            with self._lock:
+                self._state["connected"] = True
+                self._state["last_error"] = ""
+                self._state["last_push_at"] = int(time.time() * 1000)
+                self._state["bridged_rooms"] = len(rooms)
+                self._state["player_name"] = str(snap.get("playerName") or "")
+                self._state["server_id"] = int(snap.get("serverId") or 0)
+
+        # Pull and deliver outbound web-composed messages
+        pull_res = self._api_request(
+            "POST",
+            "/api/chat-bridge/pull-outbox",
+            body={},
+            bearer_token=token,
+            timeout=6.0,
+        )
+        delivered = 0
+        if pull_res.get("ok"):
+            items = pull_res.get("items") or []
+            acks: list[dict[str, Any]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                oid = str(item.get("id") or "")
+                rid = str(item.get("roomId") or "").strip()
+                txt = str(item.get("text") or "")
+                if not oid:
+                    continue
+                if not cfg.get("allow_web_send", True):
+                    acks.append({"id": oid, "status": "failed", "error": "Web sending is disabled on desktop."})
+                    continue
+                rcat = cat_map.get(rid, "")
+                if rcat not in channels:
+                    acks.append(
+                        {
+                            "id": oid,
+                            "status": "failed",
+                            "error": f"Room channel ({rcat or 'unknown'}) is not opted into Web Chat Bridge.",
+                        }
+                    )
+                    continue
+                sres = send_chat_message(pid, rid, txt, eval_fn=self._eval_fn)
+                if sres.get("ok"):
+                    delivered += 1
+                    acks.append({"id": oid, "status": "sent", "error": ""})
+                    self._last_digest = ""
+                else:
+                    acks.append(
+                        {
+                            "id": oid,
+                            "status": "failed",
+                            "error": str(sres.get("error") or "In-game send failed"),
+                        }
+                    )
+            if acks:
+                self._api_request(
+                    "POST",
+                    "/api/chat-bridge/ack",
+                    body={"acks": acks},
+                    bearer_token=token,
+                    timeout=6.0,
+                )
+                with self._lock:
+                    self._state["relayed_outbox_count"] = int(self._state.get("relayed_outbox_count", 0)) + delivered
+
+        return {"ok": True, "bridged_rooms": len(rooms), "delivered": delivered}
+
+    def _run_loop(self) -> None:
+        self._log("INFO", "[Chat Bridge] CommunityZ Web Chat Relay started.")
+        while not self._stop_evt.is_set():
+            cfg = load_chat_bridge_config()
+            if not cfg.get("enabled"):
+                break
+            try:
+                self.run_once()
+            except Exception as exc:
+                with self._lock:
+                    self._state["connected"] = False
+                    self._state["last_error"] = str(exc)
+            interval = float(cfg.get("poll_interval_sec") or 2.5)
+            self._stop_evt.wait(max(1.5, min(15.0, interval)))
+        with self._lock:
+            self._state["running"] = False
+            self._state["connected"] = False
+        self._log("INFO", "[Chat Bridge] CommunityZ Web Chat Relay stopped.")

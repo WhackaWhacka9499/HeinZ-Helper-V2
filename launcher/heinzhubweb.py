@@ -3109,6 +3109,14 @@ class HubBackend:
         self.set_launcher_window_mode("hub")
         if not was_active:
             self.log("Enhanced Mode activated - HeinZ Helper, 180 FPS Daemon & Smart Translator active.", "ok")
+        try:
+            cb_mod = self._load_chat_bridge_mod()
+            if cb_mod is not None and cb_mod.load_chat_bridge_config().get("enabled"):
+                relay = self._ensure_chat_relay()
+                if relay is not None:
+                    relay.start()
+        except Exception:
+            pass
         out: dict[str, Any] = {"ok": True, "enhanced_active": True}
         if getattr(self, "_defer_enhanced", False):
             out["ui_assets"] = self._build_deferred_ui_assets()
@@ -3123,6 +3131,12 @@ class HubBackend:
     def shutdown(self) -> None:
         """Cleanly stop background loops, wake blocking hotkey & watcher threads, and terminate owned daemon."""
         self.is_monitoring = False
+        try:
+            relay = getattr(self, "_chat_bridge_relay", None)
+            if relay is not None:
+                relay.stop()
+        except Exception:
+            pass
         try:
             self._stop_farm_loops_internal(pid=None, category=None, reason="shutdown", join_timeout=1.0, log_stop=False)
         except Exception:
@@ -10919,6 +10933,190 @@ return rjson.encode({{
         except Exception as exc:
             self.log(f"Account vault load note: {exc}", "warn")
             return None
+
+    # ------------------------------------------------------------------
+    # Live In-Game Chat Bridge & CommunityZ Web Relay
+    # ------------------------------------------------------------------
+    def _load_chat_bridge_mod(self) -> Any:
+        cached = getattr(self, "_chat_bridge_mod_cache", None)
+        if cached is not None:
+            return cached
+        try:
+            cb_path = os.path.join(TOOLS_DIR, "chat bridge.py")
+            if not os.path.isfile(cb_path):
+                cb_path = os.path.join(REPO_ROOT, "tools", "chat bridge.py")
+            if not os.path.isfile(cb_path):
+                return None
+            spec = importlib.util.spec_from_file_location("heinz_chat_bridge", cb_path)
+            if spec is None or spec.loader is None:
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self._chat_bridge_mod_cache = mod
+            return mod
+        except Exception as exc:
+            self.log(f"Chat bridge module load note: {exc}", "warn")
+            return None
+
+    def _ensure_chat_relay(self) -> Any:
+        existing = getattr(self, "_chat_bridge_relay", None)
+        if existing is not None:
+            return existing
+        mod = self._load_chat_bridge_mod()
+        if mod is None:
+            return None
+
+        def _get_pid() -> int | None:
+            _running, target_pid, _proc, _lbl, _clean = self._resolve_client_context(None)
+            return target_pid
+
+        def _is_enh() -> bool:
+            return bool(getattr(self, "_enhanced_active", False))
+
+        def _get_tok() -> str | None:
+            av = self._load_account_vault_mod()
+            return av.get_communityz_bearer_token() if av is not None else None
+
+        def _api_req(
+            method: str,
+            path: str,
+            body: dict[str, Any] | None = None,
+            bearer_token: str | None = None,
+            timeout: float = 6.0,
+        ) -> dict[str, Any]:
+            hdrs: dict[str, str] = {}
+            if bearer_token:
+                hdrs["Authorization"] = f"Bearer {bearer_token}"
+            res = self._communityz_request(method, path, body=body, headers=hdrs, timeout=timeout)
+            data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            merged = dict(data)
+            merged["ok"] = bool(res.get("ok") and data.get("ok", True))
+            if not merged["ok"] and not merged.get("error"):
+                merged["error"] = str(res.get("error") or f"HTTP {res.get('status')}")
+            return merged
+
+        def _log_cb(lvl: str, msg: str) -> None:
+            self.log(msg, str(lvl or "info").lower())
+
+        relay = mod.ChatBridgeRelay(
+            get_target_pid=_get_pid,
+            is_enhanced_active=_is_enh,
+            get_bearer_token=_get_tok,
+            api_request=_api_req,
+            log_fn=_log_cb,
+        )
+        self._chat_bridge_relay = relay
+        return relay
+
+    def get_chat_bridge_snapshot(self, room_id: str = "", pid: int | None = None) -> dict[str, Any]:
+        """Return live in-game chat rooms and messages for the active target client."""
+        if not bool(getattr(self, "_enhanced_active", False)):
+            return {"ok": False, "error": "Activate Enhanced Mode to use Live Chat Bridge."}
+        mod = self._load_chat_bridge_mod()
+        if mod is None:
+            return {"ok": False, "error": "Chat bridge module unavailable."}
+        _running, target_pid, proc, account_label, _clean = self._resolve_client_context(pid)
+        if not target_pid:
+            return {
+                "ok": False,
+                "error": "No live Last Z client detected.",
+                "relay": self.get_chat_bridge_relay_status(),
+            }
+        rid = str(room_id or "").strip()
+        want_rooms = [rid] if rid else []
+        snap = mod.fetch_live_chat_snapshot(
+            target_pid,
+            room_ids_for_msgs=want_rooms,
+            max_rooms=40,
+            max_msgs_per_room=80,
+        )
+        # If no specific room was requested yet, also fetch messages for the first room (Alliance)
+        if snap.get("ok") and not rid and snap.get("rooms"):
+            first_rid = str(snap["rooms"][0].get("roomId") or "")
+            if first_rid:
+                snap = mod.fetch_live_chat_snapshot(
+                    target_pid,
+                    room_ids_for_msgs=[first_rid],
+                    max_rooms=40,
+                    max_msgs_per_room=80,
+                )
+                snap["activeRoomId"] = first_rid
+        elif snap.get("ok"):
+            snap["activeRoomId"] = rid
+        snap["accountLabel"] = account_label
+        snap["relay"] = self.get_chat_bridge_relay_status()
+        snap["communityzUrl"] = self._resolve_communityz_api_url()
+        return snap
+
+    def send_chat_bridge_message(
+        self,
+        room_id: str,
+        text: str,
+        to_uid: str = "",
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Send a chat message through the live authenticated in-game ChatManager2 WebSocket."""
+        if not bool(getattr(self, "_enhanced_active", False)):
+            return {"ok": False, "error": "Activate Enhanced Mode to send live chat messages."}
+        mod = self._load_chat_bridge_mod()
+        if mod is None:
+            return {"ok": False, "error": "Chat bridge module unavailable."}
+        _running, target_pid, _proc, _lbl, _clean = self._resolve_client_context(pid)
+        if not target_pid:
+            return {"ok": False, "error": "No live Last Z client detected."}
+        res = mod.send_chat_message(
+            target_pid,
+            str(room_id or "").strip(),
+            str(text or ""),
+            to_uid=str(to_uid or "").strip() or None,
+        )
+        if res.get("ok"):
+            self.log(f"[Chat Bridge] Sent message to {room_id}", "ok")
+        return res
+
+    def request_chat_bridge_history(
+        self,
+        room_id: str,
+        before_sec: int = 0,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Request older chat messages from Last Z's chat server for a given room."""
+        if not bool(getattr(self, "_enhanced_active", False)):
+            return {"ok": False, "error": "Activate Enhanced Mode to load chat history."}
+        mod = self._load_chat_bridge_mod()
+        if mod is None:
+            return {"ok": False, "error": "Chat bridge module unavailable."}
+        _running, target_pid, _proc, _lbl, _clean = self._resolve_client_context(pid)
+        if not target_pid:
+            return {"ok": False, "error": "No live Last Z client detected."}
+        return mod.request_chat_history(target_pid, str(room_id or "").strip(), before_sec=int(before_sec or 0))
+
+    def get_chat_bridge_relay_status(self) -> dict[str, Any]:
+        """Return CommunityZ Web Chat Bridge relay status and opt-in channel settings."""
+        relay = self._ensure_chat_relay()
+        if relay is None:
+            return {"ok": False, "running": False, "connected": False, "error": "Chat bridge unavailable."}
+        st = relay.get_status()
+        st["ok"] = True
+        st["communityz_url"] = self._resolve_communityz_api_url()
+        return st
+
+    def configure_chat_bridge_relay(
+        self,
+        enabled: bool | None = None,
+        channels: list[str] | None = None,
+        allow_web_send: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update CommunityZ Web Chat Bridge opt-in toggle and allowed channel list."""
+        relay = self._ensure_chat_relay()
+        if relay is None:
+            return {"ok": False, "error": "Chat bridge unavailable."}
+        if enabled is True and not bool(getattr(self, "_enhanced_active", False)):
+            return {"ok": False, "error": "Activate Enhanced Mode before enabling Web Chat Bridge."}
+        st = relay.configure(enabled=enabled, channels=channels, allow_web_send=allow_web_send)
+        st["ok"] = True
+        st["communityz_url"] = self._resolve_communityz_api_url()
+        return st
 
     def _heinz_login_prefs_path(self) -> str:
         base_dir = os.environ.get("HEINZ_DATA_DIR") or HEINZ_DATA_DIR
