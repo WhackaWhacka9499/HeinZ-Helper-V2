@@ -1876,9 +1876,9 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
                 _G._countAfterRecreate = _G._MasterObjCount
                 """
             )
-            self.assertEqual(lua.eval("_G._beforePath"), "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_02.png")
+            self.assertEqual(lua.eval("_G._beforePath"), "Assets/Main/Sprites/LodIcon/G_Sj_iocnboss_1.png")
             self.assertEqual(lua.eval("_G._beforeLv"), 15)
-            self.assertEqual(lua.eval("_G._afterPath"), "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_03.png")
+            self.assertEqual(lua.eval("_G._afterPath"), "Assets/Main/Sprites/LodIcon/UIworld_img_boss.png")
             self.assertEqual(lua.eval("_G._afterLv"), 99)
             self.assertEqual(lua.eval("_G._nilPiMode"), "HIDDEN")
             self.assertGreaterEqual(lua.eval("_G._countBeforeClear"), 2)
@@ -2239,9 +2239,9 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
                 """
             )
             self.assertEqual(lua.eval("_G._handleBefore"), 42)
-            self.assertEqual(lua.eval("_G._pathBefore"), "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_02.png")
+            self.assertEqual(lua.eval("_G._pathBefore"), "Assets/Main/Sprites/LodIcon/G_Sj_iocnboss_1.png")
             self.assertEqual(lua.eval("_G._handleAfter"), 42, "Void UpdateIcon must preserve existing _proxyIconHandle")
-            self.assertEqual(lua.eval("_G._pathAfter"), "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_03.png", "Void UpdateIcon must update _proxyIconPath")
+            self.assertEqual(lua.eval("_G._pathAfter"), "Assets/Main/Sprites/LodIcon/UIworld_img_boss.png", "Void UpdateIcon must update _proxyIconPath")
             self.assertTrue(lua.eval("_G._okBoolClick"), "GetInstancedBuildingClickIndex(true) must not throw")
             self.assertIsNone(lua.eval("_G._resBoolClick"))
             self.assertTrue(lua.eval("_G._okStrClick"), "GetInstancedBuildingClickIndex('bad_input') must not throw")

@@ -2440,11 +2440,11 @@ function _G.RefreshGTAMenuUI()
         -- Compact Map Layers Strip inside Scout
         _gtaMakeLabel("LblLayers", scoutPane.transform, uiLayer, font, "<b>MAP LAYERS</b>", 10.5, C_MUTED, CS.TMPro.TextAlignmentOptions.MidlineLeft, 0, -348, pw, 18)
         local layerDefs = {
-            { field = "masterEnabled", short = "Map",  world = true },
-            { field = "showHQs",       short = "HQ",   world = true },
-            { field = "showZombies",   short = "Mob",  world = true },
-            { field = "showBoomers",   short = "Boss", world = true },
-            { field = "showResources", short = "Res",  world = true },
+            { field = "masterEnabled", short = "Map",    world = true },
+            { field = "showHQs",       short = "HQ",     world = true },
+            { field = "showZombies",   short = "Mob",    world = true },
+            { field = "showBoomers",   short = "Boomer", world = true },
+            { field = "showResources", short = "Res",    world = true },
         }
         local mapRowTmps = {}
         local layW = math.floor((pw - 16) / #layerDefs)
@@ -3576,8 +3576,8 @@ function _G.ApplyLastZWorldMaster()
     -- Monster GPU-instanced proxy configuration (pType == 4 zoomed-out / distant rendering)
     local MONSTER_LOD_ICON = {
         ZOMBIE = "Assets/Main/Sprites/LodIcon/shachong.png",
-        BOOMER = "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_02.png",
-        BOSS   = "Assets/Main/Sprites/LodIcon/C_worldMissionMarker_03.png",
+        BOOMER = "Assets/Main/Sprites/LodIcon/G_Sj_iocnboss_1.png",
+        BOSS   = "Assets/Main/Sprites/LodIcon/UIworld_img_boss.png",
     }
     local MONSTER_ICON_CFG = {
         offset = CS.UnityEngine.Vector3(0, 1.6, 0),
