@@ -167,6 +167,7 @@ def _load_account_vault():
     global _ACCOUNT_VAULT_MOD
     if _ACCOUNT_VAULT_MOD is not None:
         return _ACCOUNT_VAULT_MOD
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     vp = os.path.join(repo_root, "tools", "account launcher vault.py")
     if not os.path.isfile(vp):
         return None
