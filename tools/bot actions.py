@@ -10721,12 +10721,13 @@ elseif atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
   local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
   out.enemy_trucks_seen = 0
   local remAtk = atkLimit - out.rob_count
-  local maxTargetPower = out.f1_power - atkMargin
   local atkForm = (st.GetMaxBattlePowerFreeAttackFormation and _safe_call(function() return st:GetMaxBattlePowerFreeAttackFormation() end, nil))
     or (st.GetAttackFormationByIndex and _safe_call(function() return st:GetAttackFormationByIndex(1) end, nil))
     or f1
   local atkPower = (atkForm and _calc_form_power(atkForm)) or out.f1_power
   if atkPower <= 0 then atkPower = out.f1_power end
+  local effMargin = math.min(atkMargin, math.floor(atkPower * 0.25))
+  local maxTargetPower = atkPower - effMargin
   local maxSol = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
   local atkArmyId = (maxSol and tostring(maxSol.armyId or maxSol.id or '')) or ''
 
@@ -10865,10 +10866,18 @@ local remAtk = math.max(0, atkLimit - out.rob_count)
 if remAtk <= 0 then return _enc(out) end
 if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end
 local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
-local maxTargetPower = f1PowerBase - atkMargin
 local atkForm = (st.GetMaxBattlePowerFreeAttackFormation and _safe_call(function() return st:GetMaxBattlePowerFreeAttackFormation() end, nil))
   or (st.GetAttackFormationByIndex and _safe_call(function() return st:GetAttackFormationByIndex(1) end, nil))
   or (af and af.GetOneArmyInfoByIndex and _safe_call(function() return af:GetOneArmyInfoByIndex(1) end, nil))
+local atkPower = 0
+if atkForm then
+  atkPower = tonumber(atkForm.power or atkForm.battlePower or atkForm.totalPower or 0) or 0
+  if atkPower <= 0 and atkForm.GetPower then atkPower = tonumber(_safe_call(function() return atkForm:GetPower() end, 0)) or 0 end
+  if atkPower <= 0 and atkForm.GetTotalPower then atkPower = tonumber(_safe_call(function() return atkForm:GetTotalPower() end, 0)) or 0 end
+end
+if atkPower <= 0 then atkPower = f1PowerBase end
+local effMargin = math.min(atkMargin, math.floor(atkPower * 0.25))
+local maxTargetPower = atkPower - effMargin
 local maxSol = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
 local atkArmyId = (maxSol and tostring(maxSol.armyId or maxSol.id or '')) or ''
 local candidates = {{}}
@@ -10903,7 +10912,7 @@ for _, c in ipairs(candidates) do
   if atkForm and st.TryAttackTrain then
     local tr = c.tr
     local okA, errA = pcall(function()
-      st:TryAttackTrain(tr.uuid, c.sid, atkForm, f1PowerBase, atkArmyId)
+      st:TryAttackTrain(tr.uuid, c.sid, atkForm, atkPower, atkArmyId)
     end)
     if not okA then table.insert(out.errors, 'TryAttackTrain(' .. tostring(tr.uuid) .. '): ' .. tostring(errA)) end
     table.insert(out.attacked, {{
