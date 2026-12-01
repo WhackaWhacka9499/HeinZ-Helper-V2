@@ -10848,6 +10848,7 @@ return _enc(out)
         f1_power_base = int(res.get("f1_power") or 0)
         rejected_attacks: list[dict[str, Any]] = []
         max_refresh_rounds = 4
+        consecutive_rejects = 0
         stop_hard = False
 
         for _round_idx in range(max_refresh_rounds + 1):
@@ -10874,7 +10875,7 @@ return _enc(out)
                 time.sleep(0.9)
 
             # Attack eligible trucks on the current page ONE AT A TIME with live rob_count verification
-            for _step in range(12):
+            for _step in range(6):
                 if rem_raids <= 0 or stop_hard:
                     break
                 seen_lua_arr = ",".join(f"['{u}']=true" for u in sorted(tried_uuids) if u)
@@ -10931,27 +10932,66 @@ if out.rob_before >= atkLimit then
   return _enc(out)
 end
 
-local function _form_has_heroes_local(form)
-  if type(form) ~= 'table' then return false, 0 end
+-- Official UIPVESceneView/LWMyStationDataManager contract:
+-- TryAttackTrain(trainUuid, trainServerId, curHeroes, formationPower, armyId)
+-- expects curHeroes as a PURE slot-indexed table (slot 1..5 -> heroUuid string)
+-- (NOT the full 21-field ArenaArmyFormationInfo object!).
+local function _build_cur_heroes(form)
+  local ch = {{}}
   local cnt = 0
-  if type(form.heroes) == 'table' then for _ in pairs(form.heroes) do cnt = cnt + 1 end end
-  if cnt > 0 then return true, cnt end
-  if type(form.heroUuids) == 'table' then for _ in pairs(form.heroUuids) do cnt = cnt + 1 end end
-  if cnt > 0 then return true, cnt end
-  if form.GetCurHeroes then
-    local ch = _safe_call(function() return form:GetCurHeroes() end, nil)
-    if type(ch) == 'table' then for _ in pairs(ch) do cnt = cnt + 1 end end
-    if cnt > 0 then return true, cnt end
+  if type(form) ~= 'table' then return ch, 0 end
+  if type(form.heroUuids) == 'table' then
+    for k, v in pairs(form.heroUuids) do
+      local idx = tonumber(k)
+      local u = tostring(v or '')
+      if idx and idx >= 1 and idx <= 5 and u ~= '' and u ~= '0' and not ch[idx] then
+        ch[idx] = u
+        cnt = cnt + 1
+      end
+    end
   end
-  return false, 0
+  if cnt == 0 and type(form.heroes) == 'table' then
+    for k, v in pairs(form.heroes) do
+      local kNum = tonumber(k)
+      local vNum = tonumber(v)
+      if kNum and kNum >= 1 and kNum <= 5 then
+        local u = (type(v) == 'table' and tostring(v.uuid or '')) or tostring(v or '')
+        if u ~= '' and u ~= '0' and not ch[kNum] then
+          ch[kNum] = u
+          cnt = cnt + 1
+        end
+      elseif vNum and vNum >= 1 and vNum <= 5 then
+        local u = tostring(k or '')
+        if u ~= '' and u ~= '0' and not ch[vNum] then
+          ch[vNum] = u
+          cnt = cnt + 1
+        end
+      end
+    end
+  end
+  if cnt == 0 and form.GetCurHeroes then
+    local rawCh = _safe_call(function() return form:GetCurHeroes() end, nil)
+    if type(rawCh) == 'table' then
+      for k, v in pairs(rawCh) do
+        local idx = tonumber(k)
+        local u = (type(v) == 'table' and tostring(v.uuid or '')) or tostring(v or '')
+        if idx and idx >= 1 and idx <= 5 and u ~= '' and u ~= '0' and not ch[idx] then
+          ch[idx] = u
+          cnt = cnt + 1
+        end
+      end
+    end
+  end
+  return ch, cnt
 end
 
-local atkForm, formSrc, formHCnt = nil, '', 0
+local atkForm, curHeroes, formSrc, formHCnt = nil, nil, '', 0
 local function _tryPick(cand, srcLbl)
   if atkForm then return end
-  local okH, hc = _form_has_heroes_local(cand)
-  if okH then
+  local ch, hc = _build_cur_heroes(cand)
+  if hc > 0 then
     atkForm = cand
+    curHeroes = ch
     formSrc = srcLbl
     formHCnt = hc
   end
@@ -10977,7 +11017,7 @@ if not atkForm and af and af.GetOneArmyInfoByIndex then
     _tryPick(_safe_call(function() return af:GetOneArmyInfoByIndex(idx) end, nil), 'army_' .. tostring(idx))
   end
 end
-if not atkForm then
+if not atkForm or not curHeroes then
   out.reason = 'no_populated_attack_formation'
   return _enc(out)
 end
@@ -10989,9 +11029,9 @@ if atkPower <= 0 and atkForm.GetPower then atkPower = tonumber(_safe_call(functi
 if atkPower <= 0 and atkForm.GetTotalPower then atkPower = tonumber(_safe_call(function() return atkForm:GetTotalPower() end, 0)) or 0 end
 if atkPower <= 0 and MarchUtil and MarchUtil.GetFormationPower then
   local hMap = {{}}
-  if hm and hm.GetHeroByUuid and type(atkForm.heroes) == 'table' then
-    for hk, hv in pairs(atkForm.heroes) do
-      local ho = hm:GetHeroByUuid(hk) or hm:GetHeroByUuid(hv)
+  if hm and hm.GetHeroByUuid then
+    for _, hUuid in pairs(curHeroes) do
+      local ho = hm:GetHeroByUuid(hUuid)
       if type(ho) == 'table' and ho.uuid then hMap[ho.uuid] = ho end
     end
   end
@@ -11075,12 +11115,9 @@ if not _G._HeinZTrainAtkHooked and SFSNetwork and type(SFSNetwork.HandleMessage)
 end
 
 local tr = pick.tr
-if td.SendTrainStatus then
-  pcall(function() td:SendTrainStatus(tr.uuid, pick.sid) end)
-end
 if st.TryAttackTrain then
   local okA, errA = pcall(function()
-    st:TryAttackTrain(tr.uuid, pick.sid, atkForm, atkPower, atkArmyId)
+    st:TryAttackTrain(tr.uuid, pick.sid, curHeroes, atkPower, atkArmyId)
   end)
   if not okA then
     table.insert(out.errors, 'TryAttackTrain(' .. tostring(tr.uuid) .. '): ' .. tostring(errA))
@@ -11143,6 +11180,7 @@ return _enc({ ok = true, rob_after = robNow, resp = _G._HeinZLastTrainAtk })
                 confirmed = (rob_after > rob_before) or (bool(srv_resp.get("received")) and not srv_err and bool(srv_resp.get("hasReward") or srv_resp.get("isWin")))
 
                 if confirmed:
+                    consecutive_rejects = 0
                     res["rob_count"] = max(int(res.get("rob_count") or 0), rob_after if rob_after > rob_before else (rob_before + 1))
                     rem_raids = max(0, atk_limit - int(res["rob_count"]))
                     res["remaining_raids"] = rem_raids
@@ -11153,6 +11191,7 @@ return _enc({ ok = true, rob_after = robNow, resp = _G._HeinZLastTrainAtk })
                         f"targetPow={tgt.get('targetPower')} vs atkPow={tgt.get('f1Power')})"
                     ]
                 else:
+                    consecutive_rejects += 1
                     rejected_attacks.append({
                         "uuid": t_uuid,
                         "serverId": tgt.get("serverId"),
@@ -11168,6 +11207,11 @@ return _enc({ ok = true, rob_after = robNow, resp = _G._HeinZLastTrainAtk })
                         res["rob_count"] = rob_after
                         rem_raids = 0
                         res["remaining_raids"] = 0
+                        stop_hard = True
+                    elif consecutive_rejects >= 3:
+                        res["detail_lines"] = list(res.get("detail_lines") or []) + [
+                            f"Stopping truck raids after {consecutive_rejects} consecutive server rejections (last err={srv_err or 'unchanged'})"
+                        ]
                         stop_hard = True
 
         res["raid_refreshes"] = raid_refreshes

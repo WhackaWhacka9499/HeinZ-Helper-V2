@@ -605,12 +605,22 @@ class TestBountyStealAndBreakout(unittest.TestCase):
             GetMaxBattlePowerFreeAttackFormation = function() return nil end,
             GetAttackFormationByIndex = function() return emptyAtk end,
             GetDefenceFormationByIndex = function(self, idx) return idx == 1 and popDef or nil end,
-            TryAttackTrain = function(self, uuid, sid, form, power, armyId)
+            TryAttackTrain = function(self, uuid, sid, curHeroes, power, armyId)
+              -- Verify official UIPVESceneView contract: curHeroes must be a pure { [1..5] = heroUuid } table (no metadata keys!)
               local hc = 0
-              if type(form) == "table" and type(form.heroes) == "table" then for _ in pairs(form.heroes) do hc = hc + 1 end end
-              table.insert(_G.__truck_log.calls, { uuid = tostring(uuid), heroes = hc })
-              -- Only increment rob count when formation has real heroes AND truck is not rejected
-              if hc > 0 and tostring(uuid) == "t_ok" then
+              local hasNonSlotKey = false
+              if type(curHeroes) == "table" then
+                for k, v in pairs(curHeroes) do
+                  if type(k) == "number" and k >= 1 and k <= 5 and type(v) == "string" and v ~= "" then
+                    hc = hc + 1
+                  else
+                    hasNonSlotKey = true
+                  end
+                end
+              end
+              table.insert(_G.__truck_log.calls, { uuid = tostring(uuid), heroes = hc, badKeys = hasNonSlotKey })
+              -- Only increment rob count when curHeroes is a clean slot->uuid map AND truck is not rejected
+              if hc > 0 and (not hasNonSlotKey) and tostring(uuid) == "t_ok" then
                 _G.__truck_log.rob = _G.__truck_log.rob + 1
               end
             end,
