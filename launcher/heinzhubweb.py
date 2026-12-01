@@ -11094,6 +11094,81 @@ return rjson.encode({{
             self.log(f"[Chat Bridge] Recalled message seq={seq_id} in {room_id}", "ok")
         return res
 
+    def send_chat_bridge_sticker(
+        self,
+        room_id: str,
+        emoji_id: int,
+        param: int = 0,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Send an official Last Z dynamic sticker (shelter_emoji, postType=334) live in-game."""
+        if not bool(getattr(self, "_enhanced_active", False)):
+            return {"ok": False, "error": "Activate Enhanced Mode to send Last Z stickers."}
+        mod = self._load_chat_bridge_mod()
+        if mod is None:
+            return {"ok": False, "error": "Chat bridge module unavailable."}
+        _running, target_pid, _proc, _lbl, _clean = self._resolve_client_context(pid)
+        if not target_pid:
+            return {"ok": False, "error": "No live Last Z client detected."}
+        res = mod.send_chat_sticker(target_pid, str(room_id or "").strip(), int(emoji_id or 0), param=int(param or 0))
+        if res.get("ok"):
+            self.log(f"[Chat Bridge] Sent sticker #{emoji_id} to {room_id}", "ok")
+        return res
+
+    def send_chat_bridge_image(
+        self,
+        room_id: str,
+        image_b64: str,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Stage a JPEG image into LocalChatImg and upload/send it via Last Z's native UploadImageManager."""
+        if not bool(getattr(self, "_enhanced_active", False)):
+            return {"ok": False, "error": "Activate Enhanced Mode to send chat images."}
+        mod = self._load_chat_bridge_mod()
+        if mod is None:
+            return {"ok": False, "error": "Chat bridge module unavailable."}
+        _running, target_pid, _proc, _lbl, _clean = self._resolve_client_context(pid)
+        if not target_pid:
+            return {"ok": False, "error": "No live Last Z client detected."}
+        res = mod.send_chat_image_base64(target_pid, str(room_id or "").strip(), str(image_b64 or ""))
+        if res.get("ok"):
+            self.log(f"[Chat Bridge] Uploading image ({res.get('cacheKey')}) to {room_id}", "ok")
+        return res
+
+    def trigger_chat_bridge_card_action(
+        self,
+        room_id: str,
+        seq_id: int,
+        action: str,
+        x: int = 0,
+        y: int = 0,
+        state_id: int = 0,
+        rally_uuid: str = "",
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute an interactive chat card action in-game (snap camera, reinforce HQ, or join open rally)."""
+        if not bool(getattr(self, "_enhanced_active", False)):
+            return {"ok": False, "error": "Activate Enhanced Mode to interact with shared chat cards."}
+        mod = self._load_chat_bridge_mod()
+        if mod is None:
+            return {"ok": False, "error": "Chat bridge module unavailable."}
+        _running, target_pid, _proc, _lbl, _clean = self._resolve_client_context(pid)
+        if not target_pid:
+            return {"ok": False, "error": "No live Last Z client detected."}
+        res = mod.trigger_chat_card_action(
+            target_pid,
+            str(room_id or "").strip(),
+            int(seq_id or 0),
+            str(action or "snap"),
+            x=int(x or 0),
+            y=int(y or 0),
+            state_id=int(state_id or 0),
+            rally_uuid=str(rally_uuid or "").strip(),
+        )
+        if res.get("ok"):
+            self.log(f"[Chat Bridge] {res.get('message') or action}", "ok")
+        return res
+
     def request_chat_bridge_history(
         self,
         room_id: str,

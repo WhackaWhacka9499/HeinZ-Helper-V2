@@ -6,9 +6,14 @@ Strictly read/send through the live authenticated ChatService WebSocket inside S
 
 from __future__ import annotations
 
+import base64
+import datetime
+import hashlib
 import importlib.util
+import io
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -347,13 +352,28 @@ def enrich_chat_message(m: dict[str, Any]) -> dict[str, Any]:
         rdata = att.get("data") if isinstance(att.get("data"), dict) else {}
         left = str(rdata.get("leftName") or "").strip()
         target = str(rdata.get("targetName") or "").strip()
-        sub = f"{left} vs {target}" if (left and target) else (left or target)
+        sub_parts = []
+        if left and target:
+            sub_parts.append(f"{left} vs {target}")
+        elif left or target:
+            sub_parts.append(left or target)
+        rally_info = m.get("rallyStatus") if isinstance(m.get("rallyStatus"), dict) else None
+        rally_uuid = str(att.get("uuid") or (rally_info.get("uuid") if rally_info else "") or "").strip()
+        rally_open = bool(rally_info and rally_info.get("open"))
+        if rally_info and rally_open:
+            rmem = int(rally_info.get("members") or 0)
+            rmax = int(rally_info.get("max") or 0)
+            sub_parts.append(f"Open ({rmem}/{rmax})" if rmax > 0 else "Open")
+        elif rally_uuid:
+            sub_parts.append("Ended")
         rich_card = {
             "kind": "rally",
-            "badge": "RALLY",
+            "badge": "RALLY OPEN" if rally_open else "RALLY",
             "iconKey": "alliance_team",
             "title": visible_text or "Shared Rally Invitation",
-            "subtitle": sub,
+            "subtitle": " | ".join(sub_parts),
+            "rallyUuid": rally_uuid,
+            "rallyOpen": rally_open,
         }
     elif post == 330 or "mailType" in att:
         rich_card = {
@@ -519,6 +539,22 @@ if type(cm.GetChatImgUrl) == "function" then
     if ok_iu and type(iu) == "string" then chatImgBase = iu end
 end
 local emojiNames = rawget(_G, "ChatEmojiNames")
+local ownedEmojis = {{}}
+do
+    for _, fid in ipairs({{1, 2, 3, 4, 5, 6, 7}}) do ownedEmojis[tostring(fid)] = true end
+    local ok_oe, oe = pcall(function()
+        return DataCenter and DataCenter.MarchEmojiDataManager and DataCenter.MarchEmojiDataManager.ownEmojiData
+    end)
+    if ok_oe and type(oe) == "table" then
+        for ek, _ in pairs(oe) do ownedEmojis[tostring(ek)] = true end
+    end
+end
+local ownedEmojiList = {{}}
+for ek, _ in pairs(ownedEmojis) do
+    local n = tonumber(ek)
+    if n then ownedEmojiList[#ownedEmojiList + 1] = n end
+end
+table.sort(ownedEmojiList)
 local myUid = tostring(cm.cur_gameuid or "")
 if myUid == "" and rawget(_G, "ChatInterface") and ChatInterface.getPlayerUid then
     local ok_u, u = pcall(function() return ChatInterface.getPlayerUid() end)
@@ -674,6 +710,36 @@ local function serialize_msg(m, rid)
         local ev = emojiNames[tonumber(eIdStr)]
         if type(ev) == "string" then resolvedEmoji = ev end
     end
+    local rallyStatus = nil
+    if (tonumber(m.post) or 0) == 56 then
+        local attStr = tostring(m.attachmentId or "")
+        local ruuid = attStr:match('"uuid"%s*:%s*"?([%w_%-]+)"?')
+        if ruuid and ruuid ~= "" then
+            local ok_w, war = pcall(function()
+                local wm = DataCenter and DataCenter.AllianceWarDataManager
+                if wm and wm.GetAllianceWarDataByUuid then
+                    return wm:GetAllianceWarDataByUuid(ruuid) or wm:GetAllianceWarDataByUuid(tonumber(ruuid))
+                end
+                return nil
+            end)
+            if ok_w and type(war) == "table" then
+                local mcnt = 0
+                if type(war.memberList) == "table" then
+                    for _ in pairs(war.memberList) do mcnt = mcnt + 1 end
+                end
+                rallyStatus = {{
+                    uuid = tostring(war.uuid or ruuid),
+                    open = true,
+                    members = mcnt,
+                    max = tonumber(war.assemblyMarchMax) or 0,
+                    targetPoint = tonumber(war.targetPointId or war.targetPos or war.targetPoint or war.pointId) or 0,
+                    serverId = tonumber(war.server or war.serverId) or 0,
+                }}
+            else
+                rallyStatus = {{ uuid = ruuid, open = false, members = 0, max = 0 }}
+            end
+        end
+    end
     return {{
         roomId = tostring(rid),
         seqId = tonumber(m.seqId) or 0,
@@ -692,6 +758,7 @@ local function serialize_msg(m, rid)
         imageInfo = imageInfo,
         imgBaseUrl = chatImgBase,
         resolvedEmoji = resolvedEmoji,
+        rallyStatus = rallyStatus,
         post = tonumber(m.post) or 0,
         group = tostring(m.group or ""),
         revert = tonumber(m.revert) or 0,
@@ -805,6 +872,7 @@ return _j_enc({{
     playerName = myName,
     allianceTag = myAlliance,
     serverId = myServer,
+    ownedEmojis = ownedEmojiList,
     rooms = rooms_out,
     messages = messages_by_room,
 }})
@@ -812,10 +880,11 @@ return _j_enc({{
     )
 
 
-def build_send_lua(room_id: str, text: str, to_uid: str | None = None) -> str:
+def build_send_lua(room_id: str, text: str, to_uid: str | None = None, post_type: int = 0) -> str:
     rid_q = _lua_quote(room_id)
     msg_q = _lua_quote(text)
     touid_lua = _lua_quote(to_uid) if to_uid else "nil"
+    pt_val = int(post_type or 0)
     return (
         _LUA_JSON_HELPER
         + f"""
@@ -836,7 +905,7 @@ local ok_send, err_send = pcall(function()
     cm:SendChatMsg({{
         roomId = rid,
         msg = {msg_q},
-        postType = 0,
+        postType = {pt_val},
         toUid = toUid,
     }})
 end)
@@ -846,8 +915,217 @@ end
 return _j_enc({{
     ok = true,
     roomId = rid,
+    postType = {pt_val},
     lastSeqId = rd and (tonumber(rd.lastSeqId) or 0) or 0,
 }})
+"""
+    )
+
+
+def build_send_image_lua(room_id: str, cache_key: str, width: int, height: int) -> str:
+    rid_q = _lua_quote(room_id)
+    uri_q = _lua_quote(cache_key)
+    w_i = max(1, int(width or 512))
+    h_i = max(1, int(height or 512))
+    return (
+        _LUA_JSON_HELPER
+        + f"""
+local cm = rawget(_G, "ChatManager2") and ChatManager2.Instance or nil
+if not cm or not cm.Room or not cm.OnChatImgPickEnd then
+    return _j_enc({{ ok = false, error = "ChatManager2 image uploader not ready" }})
+end
+if tonumber(cm.status) ~= 3 then
+    return _j_enc({{ ok = false, error = "In-game chat WebSocket is not connected (status=" .. tostring(cm.status) .. ")" }})
+end
+local rid = {rid_q}
+local rd = cm.Room.roomDatas and cm.Room.roomDatas[rid]
+if not rd then
+    return _j_enc({{ ok = false, error = "Room not found in ChatManager2: " .. rid }})
+end
+local ok_img, err_img = pcall(function()
+    cm:OnChatImgPickEnd(
+        {{ roomId = rid }},
+        {{ uri = {uri_q}, width = {w_i}, height = {h_i} }}
+    )
+end)
+if not ok_img then
+    return _j_enc({{ ok = false, error = "Image upload trigger failed: " .. tostring(err_img) }})
+end
+return _j_enc({{ ok = true, roomId = rid, uri = {uri_q}, width = {w_i}, height = {h_i} }})
+"""
+    )
+
+
+def build_card_action_lua(
+    room_id: str,
+    seq_id: int,
+    action: str,
+    x: int = 0,
+    y: int = 0,
+    state_id: int = 0,
+    rally_uuid: str = "",
+) -> str:
+    rid_q = _lua_quote(room_id)
+    act_q = _lua_quote(action)
+    ruuid_q = _lua_quote(rally_uuid)
+    seq_n = int(seq_id or 0)
+    tx = int(x or 0)
+    ty = int(y or 0)
+    tsrv = int(state_id or 0)
+    return (
+        _LUA_JSON_HELPER
+        + f"""
+local action = {act_q}
+local rid = {rid_q}
+local seq = {seq_n}
+local tx, ty, tsrv = {tx}, {ty}, {tsrv}
+local ruuid = {ruuid_q}
+
+local function find_msg()
+    local cm = rawget(_G, "ChatManager2") and ChatManager2.Instance or nil
+    local rd = cm and cm.Room and cm.Room.roomDatas and cm.Room.roomDatas[rid]
+    if not rd or type(rd.msgs) ~= "table" then return nil end
+    for i = #rd.msgs, 1, -1 do
+        local m = rd.msgs[i]
+        if m and (tonumber(m.seqId) or 0) == seq then return m end
+    end
+    return nil
+end
+
+local function jump_to_tile(x, y, srv)
+    if x <= 0 and y <= 0 then return false, "No coordinates available" end
+    if SceneManager and SceneManager.IsInWorld and not SceneManager:IsInWorld() then
+        local inPve = (LWBattleManager and LWBattleManager.isInBattle) or false
+        if not inPve and type(SceneManager.ChangeToWorld) == "function" then
+            pcall(SceneManager.ChangeToWorld)
+        end
+    end
+    local worldType = ForceChangeScene and ForceChangeScene.World or nil
+    local wp = nil
+    local ptIdx = 0
+    if SceneUtils then
+        if type(SceneUtils.TileXYToIndex) == "function" then
+            local okI, idx = pcall(SceneUtils.TileXYToIndex, x, y, worldType)
+            if okI and tonumber(idx) and tonumber(idx) > 0 then ptIdx = tonumber(idx) end
+        end
+        if type(SceneUtils.TileXYToWorld) == "function" then
+            local okW, v = pcall(SceneUtils.TileXYToWorld, x, y, worldType)
+            if okW and v ~= nil then wp = v end
+        end
+        if not wp and ptIdx > 0 and type(SceneUtils.TileIndexToWorld) == "function" then
+            local okW, v = pcall(SceneUtils.TileIndexToWorld, ptIdx, worldType)
+            if okW and v ~= nil then wp = v end
+        end
+    end
+    if not wp and TileCoordWorld and type(TileCoordWorld.TileXYToWorld) == "function" then
+        local okW, v = pcall(TileCoordWorld.TileXYToWorld, x, y)
+        if okW and v ~= nil then wp = v end
+    end
+    if ptIdx <= 0 and TileCoordWorld and type(TileCoordWorld.TileXYToIndex) == "function" then
+        local okI, idx = pcall(TileCoordWorld.TileXYToIndex, x, y)
+        if okI and tonumber(idx) and tonumber(idx) > 0 then ptIdx = tonumber(idx) end
+    end
+    local targetSid = (srv > 0) and srv or nil
+    if GoToUtil and type(GoToUtil.GotoWorldPos) == "function" and wp ~= nil then
+        local okG = pcall(GoToUtil.GotoWorldPos, wp, true, nil, nil, targetSid)
+        if okG then return true, "Snapped camera to (" .. x .. ", " .. y .. ")", ptIdx end
+    end
+    return false, "World camera jump unavailable", ptIdx
+end
+
+if action == "snap" then
+    local m = find_msg()
+    local post = m and (tonumber(m.post) or 0) or 0
+    if m and (post == 604 or post == 630 or post == 13) and rawget(_G, "ChatMessageHelper") and type(ChatMessageHelper.executeChatData) == "function" then
+        local ok_ex, err_ex = pcall(function() ChatMessageHelper.executeChatData(m) end)
+        if ok_ex then
+            return _j_enc({{ ok = true, action = "snap", method = "executeChatData", message = "Snapped camera in-game." }})
+        end
+    end
+    local ok_j, jmsg = jump_to_tile(tx, ty, tsrv)
+    return _j_enc({{ ok = ok_j, action = "snap", method = "GotoWorldPos", message = jmsg, error = ok_j and "" or jmsg }})
+
+elseif action == "reinforce" then
+    local ok_j, jmsg, ptIdx = jump_to_tile(tx, ty, tsrv)
+    local mu = rawget(_G, "MarchUtil")
+    local opened = false
+    if ptIdx and ptIdx > 0 and mu and type(mu.OnAssistanceOtherCity) == "function" then
+        local srvArg = (tsrv > 0) and tsrv or ((LuaEntry and LuaEntry.Player and LuaEntry.Player.GetCurServerId and LuaEntry.Player:GetCurServerId()) or 0)
+        local ok_a = pcall(function() mu.OnAssistanceOtherCity(ptIdx, srvArg) end)
+        if ok_a then opened = true end
+    end
+    if opened then
+        return _j_enc({{ ok = true, action = "reinforce", message = "Opened Reinforce HQ dialog at (" .. tx .. ", " .. ty .. ")." }})
+    elseif ok_j then
+        return _j_enc({{ ok = true, action = "reinforce", message = "Snapped camera to HQ (" .. tx .. ", " .. ty .. ") - tap HQ to reinforce." }})
+    else
+        return _j_enc({{ ok = false, action = "reinforce", error = jmsg or "Could not locate HQ tile." }})
+    end
+
+elseif action == "join_rally" then
+    local wm = DataCenter and DataCenter.AllianceWarDataManager
+    if not wm or not wm.GetAllianceWarDataByUuid then
+        return _j_enc({{ ok = false, action = "join_rally", error = "AllianceWarDataManager not ready." }})
+    end
+    local war = nil
+    if ruuid ~= "" then
+        war = wm:GetAllianceWarDataByUuid(ruuid) or wm:GetAllianceWarDataByUuid(tonumber(ruuid))
+    end
+    if type(war) ~= "table" then
+        return _j_enc({{ ok = false, action = "join_rally", error = "Rally is no longer open or has already departed." }})
+    end
+    local mcnt = 0
+    if type(war.memberList) == "table" then
+        for _ in pairs(war.memberList) do mcnt = mcnt + 1 end
+    end
+    local rmax = tonumber(war.assemblyMarchMax) or 0
+    if rmax > 0 and mcnt >= rmax then
+        return _j_enc({{ ok = false, action = "join_rally", error = "Rally is already full (" .. mcnt .. "/" .. rmax .. ")." }})
+    end
+    -- Pick first free squad not in march
+    local afm = DataCenter and DataCenter.ArmyFormationDataManager
+    local inMarch = {{}}
+    if afm and afm.GetInMarchArmyFormationUuids then
+        local im = afm:GetInMarchArmyFormationUuids()
+        if type(im) == "table" then
+            for k, v in pairs(im) do inMarch[tostring(v)] = true; inMarch[tostring(k)] = true end
+        end
+    end
+    local chosen = nil
+    if afm and afm.GetArmyFormationList then
+        for _, f in ipairs(afm:GetArmyFormationList() or {{}}) do
+            if f and f.uuid and not inMarch[tostring(f.uuid)] then
+                chosen = f
+                break
+            end
+        end
+    end
+    if not chosen then
+        return _j_enc({{ ok = false, action = "join_rally", error = "No free squad available to join rally." }})
+    end
+    local targetPt = tonumber(war.targetPointId or war.targetPos or war.targetPoint or war.pointId) or 0
+    local joinType = (MarchTargetType and MarchTargetType.JOIN_RALLY) or 6
+    local srvId = tonumber(war.server or war.serverId or tsrv) or 0
+    local mu = rawget(_G, "MarchUtil")
+    if mu and mu.SendCreateMarchMessage and targetPt > 0 and war.uuid then
+        local okM, errM = pcall(function()
+            mu.SendCreateMarchMessage(tonumber(chosen.uuid) or chosen.uuid, joinType, targetPt, war.uuid, 0, true, true, srvId)
+        end)
+        if okM then
+            return _j_enc({{ ok = true, action = "join_rally", message = "Dispatched squad to join rally!" }})
+        end
+        return _j_enc({{ ok = false, action = "join_rally", error = "Rally join failed: " .. tostring(errM) }})
+    elseif wm.JoinRally then
+        local okJ, errJ = pcall(function() wm:JoinRally(war.uuid) end)
+        if okJ then
+            return _j_enc({{ ok = true, action = "join_rally", message = "Joined rally in-game!" }})
+        end
+        return _j_enc({{ ok = false, action = "join_rally", error = "Rally join failed: " .. tostring(errJ) }})
+    end
+    return _j_enc({{ ok = false, action = "join_rally", error = "Rally join dispatch unavailable." }})
+end
+
+return _j_enc({{ ok = false, error = "Unknown card action: " .. tostring(action) }})
 """
     )
 
@@ -1042,6 +1320,213 @@ def send_chat_message(
         return {"ok": False, "error": f"Invalid JSON from SendChatMsg: {exc}"}
 
 
+def send_chat_sticker(
+    pid: int,
+    room_id: str,
+    emoji_id: int,
+    *,
+    param: int = 0,
+    min_interval_sec: float = MIN_SEND_INTERVAL_SEC,
+    eval_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    if not pid or int(pid) <= 0:
+        return {"ok": False, "error": "No live game client PID selected."}
+    rid = str(room_id or "").strip()
+    if not rid:
+        return {"ok": False, "error": "roomId is required."}
+    try:
+        eid = int(emoji_id)
+    except Exception:
+        return {"ok": False, "error": "Invalid emojiId."}
+    if eid not in _SHELTER_EMOJI_NAMES:
+        return {"ok": False, "error": f"Unsupported Last Z sticker ID: {eid}"}
+
+    eparam = int(param or 0)
+    if eid == 4 and eparam <= 0:
+        eparam = random.randint(1, 6)
+    expr = f"<e:{eid};{eparam}/>" if eparam > 0 else f"<e:{eid}/>"
+
+    now = time.monotonic()
+    with _SEND_LOCK:
+        prev = _LAST_SEND_BY_PID.get(int(pid), 0.0)
+        delta = now - prev
+        if prev > 0.0 and delta < min_interval_sec:
+            wait_s = round(min_interval_sec - delta, 2)
+            return {
+                "ok": False,
+                "code": "RATE_LIMITED",
+                "error": f"Rate limited. Wait {wait_s}s before sending another sticker.",
+                "retryAfterSec": wait_s,
+            }
+        _LAST_SEND_BY_PID[int(pid)] = now
+
+    lua = build_send_lua(rid, expr, post_type=334)
+    fn = eval_fn or _load_client_discovery().frida_eval_lua
+    ok, raw = fn(int(pid), lua)
+    if not ok:
+        return {"ok": False, "error": str(raw or "Frida Lua evaluation failed.")}
+    try:
+        res = json.loads(raw)
+        if isinstance(res, dict):
+            res["emojiId"] = eid
+            res["param"] = eparam
+            res["expr"] = expr
+        return res
+    except Exception as exc:
+        return {"ok": False, "error": f"Invalid JSON from SendChatMsg(sticker): {exc}"}
+
+
+def _resolve_local_chat_img_root() -> Path:
+    user_prof = os.environ.get("USERPROFILE", "").strip()
+    if user_prof:
+        return Path(user_prof) / "AppData" / "LocalLow" / "ReadyGo" / "LastZ" / "LocalChatImg"
+    return _get_data_cache_dir() / "LocalChatImg"
+
+
+def stage_chat_image_for_upload(
+    raw_bytes: bytes,
+    local_chat_img_root: Path | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Save full + _small JPEG into Last Z's LocalChatImg/YYYYMMDD/<md5>.jpg for UploadImageManager."""
+    if not raw_bytes:
+        return False, {"error": "Image data is empty."}
+    if len(raw_bytes) > 6 * 1024 * 1024:
+        return False, {"error": "Image exceeds 6 MB maximum size."}
+
+    width, height = 512, 512
+    full_jpg: bytes
+    small_jpg: bytes
+    try:
+        from PIL import Image as PilImage
+
+        with PilImage.open(io.BytesIO(raw_bytes)) as im:
+            im = im.convert("RGB")
+            im.thumbnail((1024, 1024), PilImage.Resampling.LANCZOS)
+            width, height = im.size
+            buf_full = io.BytesIO()
+            im.save(buf_full, format="JPEG", quality=86, optimize=True)
+            full_jpg = buf_full.getvalue()
+
+            im_small = im.copy()
+            im_small.thumbnail((512, 512), PilImage.Resampling.LANCZOS)
+            buf_small = io.BytesIO()
+            im_small.save(buf_small, format="JPEG", quality=82, optimize=True)
+            small_jpg = buf_small.getvalue()
+    except ImportError:
+        # Fallback when Pillow is not bundled inside frozen HeinZ.exe: accept raw JPEG directly
+        if not (raw_bytes[:2] == b"\xff\xd8"):
+            return False, {"error": "Please select a JPEG (.jpg) image (or convert PNG to JPG)."}
+        full_jpg = raw_bytes
+        small_jpg = raw_bytes
+    except Exception as exc:
+        return False, {"error": f"Unsupported or corrupt image file: {exc}"}
+
+    day_str = datetime.datetime.now().strftime("%Y%m%d")
+    digest = hashlib.md5(full_jpg).hexdigest()
+    root = local_chat_img_root or _resolve_local_chat_img_root()
+    day_dir = root / day_str
+    day_dir.mkdir(parents=True, exist_ok=True)
+    full_path = day_dir / f"{digest}.jpg"
+    small_path = day_dir / f"{digest}_small.jpg"
+    full_path.write_bytes(full_jpg)
+    small_path.write_bytes(small_jpg)
+    cache_key = f"{day_str}/{digest}.jpg"
+    return True, {
+        "cacheKey": cache_key,
+        "fullPath": str(full_path),
+        "width": int(width),
+        "height": int(height),
+        "bytes": len(full_jpg),
+    }
+
+
+def send_chat_image_base64(
+    pid: int,
+    room_id: str,
+    image_b64: str,
+    *,
+    min_interval_sec: float = MIN_SEND_INTERVAL_SEC,
+    eval_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+    local_chat_img_root: Path | None = None,
+) -> dict[str, Any]:
+    if not pid or int(pid) <= 0:
+        return {"ok": False, "error": "No live game client PID selected."}
+    rid = str(room_id or "").strip()
+    if not rid:
+        return {"ok": False, "error": "roomId is required."}
+    raw_s = str(image_b64 or "").strip()
+    if "," in raw_s and raw_s.lower().startswith("data:image/"):
+        raw_s = raw_s.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(raw_s, validate=True)
+    except Exception:
+        return {"ok": False, "error": "Invalid base64 image payload."}
+
+    now = time.monotonic()
+    with _SEND_LOCK:
+        prev = _LAST_SEND_BY_PID.get(int(pid), 0.0)
+        delta = now - prev
+        if prev > 0.0 and delta < min_interval_sec:
+            wait_s = round(min_interval_sec - delta, 2)
+            return {"ok": False, "code": "RATE_LIMITED", "error": f"Wait {wait_s}s before sending another image."}
+        _LAST_SEND_BY_PID[int(pid)] = now
+
+    ok_st, st = stage_chat_image_for_upload(raw_bytes, local_chat_img_root=local_chat_img_root)
+    if not ok_st:
+        return {"ok": False, "error": str(st.get("error") or "Image staging failed.")}
+
+    lua = build_send_image_lua(rid, st["cacheKey"], st["width"], st["height"])
+    fn = eval_fn or _load_client_discovery().frida_eval_lua
+    ok, raw = fn(int(pid), lua)
+    if not ok:
+        return {"ok": False, "error": str(raw or "Frida Lua evaluation failed.")}
+    try:
+        res = json.loads(raw)
+        if isinstance(res, dict):
+            res["cacheKey"] = st["cacheKey"]
+            res["width"] = st["width"]
+            res["height"] = st["height"]
+        return res
+    except Exception as exc:
+        return {"ok": False, "error": f"Invalid JSON from image upload: {exc}"}
+
+
+def trigger_chat_card_action(
+    pid: int,
+    room_id: str,
+    seq_id: int,
+    action: str,
+    *,
+    x: int = 0,
+    y: int = 0,
+    state_id: int = 0,
+    rally_uuid: str = "",
+    eval_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    if not pid or int(pid) <= 0:
+        return {"ok": False, "error": "No live game client PID selected."}
+    act = str(action or "").strip().lower()
+    if act not in ("snap", "reinforce", "join_rally"):
+        return {"ok": False, "error": f"Unsupported card action: {act}"}
+    lua = build_card_action_lua(
+        str(room_id or "").strip(),
+        int(seq_id or 0),
+        act,
+        x=int(x or 0),
+        y=int(y or 0),
+        state_id=int(state_id or 0),
+        rally_uuid=str(rally_uuid or "").strip(),
+    )
+    fn = eval_fn or _load_client_discovery().frida_eval_lua
+    ok, raw = fn(int(pid), lua)
+    if not ok:
+        return {"ok": False, "error": str(raw or "Frida Lua evaluation failed.")}
+    try:
+        return json.loads(raw)
+    except Exception as exc:
+        return {"ok": False, "error": f"Invalid JSON from card action: {exc}"}
+
+
 class ChatBridgeRelay:
     """Opt-in background relay bridging live in-game chats to CommunityZ."""
 
@@ -1192,6 +1677,7 @@ class ChatBridgeRelay:
                 "playerName": str(snap.get("playerName") or ""),
                 "allianceTag": str(snap.get("allianceTag") or ""),
                 "serverId": int(snap.get("serverId") or 0),
+                "ownedEmojis": list(snap.get("ownedEmojis") or [1, 2, 3, 4, 5, 6, 7]),
                 "channels": channels,
                 "allowWebSend": bool(cfg.get("allow_web_send", True)),
                 "rooms": rooms,
@@ -1257,6 +1743,33 @@ class ChatBridgeRelay:
                     continue
                 if action == "revert":
                     sres = revert_chat_message(pid, rid, seq_val, eval_fn=self._eval_fn)
+                elif action == "sticker":
+                    sres = send_chat_sticker(
+                        pid,
+                        rid,
+                        int(item.get("emojiId") or 0),
+                        param=int(item.get("param") or 0),
+                        eval_fn=self._eval_fn,
+                    )
+                elif action == "image":
+                    sres = send_chat_image_base64(
+                        pid,
+                        rid,
+                        str(item.get("imageBase64") or ""),
+                        eval_fn=self._eval_fn,
+                    )
+                elif action == "card_action":
+                    sres = trigger_chat_card_action(
+                        pid,
+                        rid,
+                        seq_val,
+                        str(item.get("cardAction") or "snap"),
+                        x=int(item.get("x") or 0),
+                        y=int(item.get("y") or 0),
+                        state_id=int(item.get("stateId") or 0),
+                        rally_uuid=str(item.get("rallyUuid") or ""),
+                        eval_fn=self._eval_fn,
+                    )
                 else:
                     sres = send_chat_message(pid, rid, txt, eval_fn=self._eval_fn)
                 if sres.get("ok"):

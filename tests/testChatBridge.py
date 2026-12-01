@@ -246,6 +246,68 @@ class TestChatBridge(unittest.TestCase):
         self.assertIn("ChatRevert", captured[0])
         self.assertIn("msgSeq = seq", captured[0])
 
+    def test_send_sticker_auto_rolls_joy_dice_and_uses_post_334(self) -> None:
+        captured: list[str] = []
+
+        def fake_eval(_pid: int, lua: str) -> tuple[bool, str]:
+            captured.append(lua)
+            return True, json.dumps({"ok": True, "roomId": "alliance_702_demo", "postType": 334})
+
+        res = self.cb.send_chat_sticker(9994, "alliance_702_demo", 4, min_interval_sec=0.0, eval_fn=fake_eval)
+        self.assertTrue(res["ok"])
+        self.assertIn(res["param"], (1, 2, 3, 4, 5, 6))
+        self.assertRegex(res["expr"], r"^<e:4;[1-6]/>$")
+        self.assertIn("postType = 334", captured[0])
+
+    def test_stage_and_send_chat_image_writes_local_chat_img_and_triggers_upload(self) -> None:
+        # Minimal valid JPEG bytes (SOI + EOI) or Pillow-generated 4x4 image
+        try:
+            from PIL import Image
+            import io
+
+            buf = io.BytesIO()
+            Image.new("RGB", (16, 12), color=(200, 100, 40)).save(buf, format="PNG")
+            raw_bytes = buf.getvalue()
+        except ImportError:
+            raw_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+        import base64
+
+        b64_uri = "data:image/png;base64," + base64.b64encode(raw_bytes).decode("ascii")
+        img_root = Path(self._tmp.name) / "LocalChatImg"
+        captured: list[str] = []
+
+        def fake_eval(_pid: int, lua: str) -> tuple[bool, str]:
+            captured.append(lua)
+            return True, json.dumps({"ok": True, "roomId": "alliance_702_demo", "uri": "staged.jpg"})
+
+        res = self.cb.send_chat_image_base64(
+            9995,
+            "alliance_702_demo",
+            b64_uri,
+            min_interval_sec=0.0,
+            eval_fn=fake_eval,
+            local_chat_img_root=img_root,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue((img_root / res["cacheKey"]).is_file())
+        self.assertIn("OnChatImgPickEnd", captured[0])
+
+    def test_trigger_chat_card_actions_generate_snap_reinforce_and_join_rally_lua(self) -> None:
+        seen: list[str] = []
+
+        def fake_eval(_pid: int, lua: str) -> tuple[bool, str]:
+            seen.append(lua)
+            return True, json.dumps({"ok": True, "message": "ok"})
+
+        r1 = self.cb.trigger_chat_card_action(9996, "alliance_702_demo", 10, "snap", x=435, y=304, state_id=695, eval_fn=fake_eval)
+        r2 = self.cb.trigger_chat_card_action(9996, "alliance_702_demo", 11, "reinforce", x=332, y=136, state_id=702, eval_fn=fake_eval)
+        r3 = self.cb.trigger_chat_card_action(9996, "alliance_702_demo", 12, "join_rally", rally_uuid="987654", eval_fn=fake_eval)
+        self.assertTrue(r1["ok"] and r2["ok"] and r3["ok"])
+        self.assertIn("executeChatData", seen[0])
+        self.assertIn("OnAssistanceOtherCity", seen[1])
+        self.assertIn("SendCreateMarchMessage", seen[2])
+
 
 if __name__ == "__main__":
     unittest.main()
