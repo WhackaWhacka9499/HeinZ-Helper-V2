@@ -1558,11 +1558,31 @@ _G._GTAMenuInputGuard = _G._GTAMenuInputGuard or {
     blocked = false,
     saved = {},
     dragging = false,
+    prevLmb = false,
     startMouseX = 0,
     startMouseY = 0,
     startPosX = 18,
     startPosY = -50,
+    dragScale = 1.0,
+    dragMaxX = 1544,
+    dragMinY = -540,
 }
+
+local function _gtaSetPerFrameUpdate(enable)
+    local umg = UpdateManager and UpdateManager.GetInstance and UpdateManager:GetInstance()
+    if not umg then return end
+    if _G._GTAMenuUpdateFn and umg.RemoveUpdate then
+        pcall(function() umg:RemoveUpdate(_G._GTAMenuUpdateFn) end)
+        _G._GTAMenuUpdateFn = nil
+    end
+    if enable and umg.AddUpdate then
+        local fn = function()
+            if _G._GTAMenuTickInput then pcall(_G._GTAMenuTickInput) end
+        end
+        _G._GTAMenuUpdateFn = fn
+        pcall(function() umg:AddUpdate(fn) end)
+    end
+end
 
 local _GTA_BLOCKED_CAM_COMPS = {
     MobileTouchCamera = true,
@@ -1626,19 +1646,37 @@ function _G._GTAMenuTickInput()
     if not (inp and rtu) then return end
     local mp = inp.mousePosition
     if not mp then return end
-    local mp2 = CS.UnityEngine.Vector2(mp.x, mp.y)
 
+    -- Fast path while actively dragging: zero GetComponent/Raycast calls, pure 60-144fps position update!
+    local lmbHeld = (inp.GetMouseButton and inp.GetMouseButton(0)) == true
+    local lmbDown = lmbHeld and (not g.prevLmb)
+    g.prevLmb = lmbHeld
+
+    if g.dragging then
+        if lmbHeld then
+            local sf = g.dragScale or 1.0
+            local nx = g.startPosX + (mp.x - g.startMouseX) / sf
+            local ny = g.startPosY + (mp.y - g.startMouseY) / sf
+            if nx < 0 then nx = 0 elseif nx > (g.dragMaxX or 1544) then nx = g.dragMaxX or 1544 end
+            if ny > 0 then ny = 0 elseif ny < (g.dragMinY or -540) then ny = g.dragMinY or -540 end
+            w.rootRt.anchoredPosition = CS.UnityEngine.Vector2(nx, ny)
+            st.posX = nx
+            st.posY = ny
+            _G._GTAMenuSetWorldInputBlocked(true)
+            return
+        else
+            g.dragging = false
+        end
+    end
+
+    local mp2 = CS.UnityEngine.Vector2(mp.x, mp.y)
     local overMenu = false
     pcall(function()
         overMenu = rtu.RectangleContainsScreenPoint(w.rootRt, mp2, nil) == true
     end)
 
     -- Header drag-to-move (exclude right-side [-][+][X] button strip of 104px)
-    -- Use held-state edge detection (not GetMouseButtonDown) so 50ms DelayInvoke ticks never miss a click!
-    local lmbHeld = (inp.GetMouseButton and inp.GetMouseButton(0)) == true
-    local lmbDown = lmbHeld and (not g.prevLmb)
-    g.prevLmb = lmbHeld
-    if lmbDown and w.hdrRt and not IsNull(w.hdrRt) then
+    if lmbDown and overMenu and w.hdrRt and not IsNull(w.hdrRt) then
         local overHdr = false
         pcall(function() overHdr = rtu.RectangleContainsScreenPoint(w.hdrRt, mp2, nil) == true end)
         if overHdr then
@@ -1649,6 +1687,19 @@ function _G._GTAMenuTickInput()
             -- hdrRt pivot is (0,1), so lp.x is 0..W; buttons start at W-98
             local inButtons = (okLp and lp and lp.x and lp.x >= ((w.width or 376) - 104))
             if not inButtons then
+                local sf = 1.0
+                local cGo = _G._HeinZOverlayCanvasGo
+                if cGo and not IsNull(cGo) then
+                    pcall(function()
+                        local cv = cGo:GetComponent(typeof(CS.UnityEngine.Canvas))
+                        if cv and cv.scaleFactor and cv.scaleFactor > 0 then sf = cv.scaleFactor end
+                    end)
+                end
+                local scrW = (CS.UnityEngine.Screen and CS.UnityEngine.Screen.width or 1920) / sf
+                local scrH = (CS.UnityEngine.Screen and CS.UnityEngine.Screen.height or 1080) / sf
+                g.dragScale = sf
+                g.dragMaxX = math.max(0, scrW - (w.width or 376))
+                g.dragMinY = -math.max(0, scrH - (w.height or 540))
                 g.dragging = true
                 g.startMouseX = mp.x
                 g.startMouseY = mp.y
@@ -1656,34 +1707,6 @@ function _G._GTAMenuTickInput()
                 g.startPosX = ap.x
                 g.startPosY = ap.y
             end
-        end
-    end
-
-    if g.dragging then
-        if lmbHeld then
-            local sf = 1.0
-            local cGo = _G._HeinZOverlayCanvasGo
-            if cGo and not IsNull(cGo) then
-                pcall(function()
-                    local cv = cGo:GetComponent(typeof(CS.UnityEngine.Canvas))
-                    if cv and cv.scaleFactor and cv.scaleFactor > 0 then sf = cv.scaleFactor end
-                end)
-            end
-            local dx = (mp.x - g.startMouseX) / sf
-            local dy = (mp.y - g.startMouseY) / sf
-            local nx = g.startPosX + dx
-            local ny = g.startPosY + dy
-            local scrW = (CS.UnityEngine.Screen and CS.UnityEngine.Screen.width or 1920) / sf
-            local scrH = (CS.UnityEngine.Screen and CS.UnityEngine.Screen.height or 1080) / sf
-            local mw = w.width or 376
-            local mh = w.height or 540
-            if nx < 0 then nx = 0 elseif nx > (scrW - mw) then nx = math.max(0, scrW - mw) end
-            if ny > 0 then ny = 0 elseif ny < -(scrH - mh) then ny = -math.max(0, scrH - mh) end
-            w.rootRt.anchoredPosition = CS.UnityEngine.Vector2(nx, ny)
-            st.posX = nx
-            st.posY = ny
-        else
-            g.dragging = false
         end
     end
 
@@ -1707,9 +1730,11 @@ function _G.ToggleGTAMenu(forceState)
         if #(st.hqList or {}) == 0 then
             _G.HeinZIndexLoadedHQs(st.activeServerId)
         end
+        _gtaSetPerFrameUpdate(true)
     else
         st.isTyping = false
         if _G._GTAMenuInputGuard then _G._GTAMenuInputGuard.dragging = false end
+        _gtaSetPerFrameUpdate(false)
         pcall(_G._GTAMenuSetWorldInputBlocked, false)
     end
     pcall(_G.RefreshGTAMenuUI)
