@@ -10373,12 +10373,27 @@ return _enc(out)
             sync_parts.append(
                 "local td = DataCenter and DataCenter.LWTrainDataManager; "
                 "if td then if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end; "
-                "if td.TryGetTrainList then pcall(function() td:TryGetTrainList(false) end) end end"
+                "if td.TryGetTrainList then pcall(function() td:TryGetTrainList(true) end) end end"
             )
         sync_parts.append("return _enc({ok=true, synced_station=needSt})")
         sync_res = _eval_json(cd, pid, "; ".join(sync_parts), timeout=6.0)
         if claimed_pre > 0 or sync_res.get("synced_station") or atk_enabled:
-            time.sleep(1.0 if (claimed_pre > 0 or sync_res.get("synced_station")) else 0.75)
+            time.sleep(1.0 if (claimed_pre > 0 or sync_res.get("synced_station")) else 0.9)
+    elif dry_run and atk_enabled:
+        # Read-only enemy truck list refresh so dry-run previews live cross-state targets with state/rarity filters
+        dry_sync = _eval_json(
+            cd,
+            pid,
+            "local td = DataCenter and DataCenter.LWTrainDataManager; local n = 0; "
+            "if td then local cur = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {}) or {}; "
+            "for _ in pairs(cur) do n = n + 1 end; "
+            "if n == 0 then if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end; "
+            "if td.TryGetTrainList then pcall(function() td:TryGetTrainList(true) end) end end end; "
+            "return _enc({ok=true, had=n})",
+            timeout=6.0,
+        )
+        if int(dry_sync.get("had") or 0) == 0:
+            time.sleep(1.0)
 
     # Phase 2A: Iterative reroll step-by-step (only waiting briefly between actual server rerolls so updated quality arrives)
     rerolled_log: list[dict[str, Any]] = []
@@ -10693,8 +10708,14 @@ out.skipped_other_state = 0
 out.skipped_low_rarity = 0
 out.attack_target_server_id = atkTargetSid
 out.attack_min_quality = atkMinQuality
-if atkEnabled and atkTargetSid > 0 and snap.serverId > 0 and atkTargetSid == snap.serverId then
-  table.insert(out.detail_lines, string.format('Truck raid blocked: S%d is your home server of origin (same-server raids forbidden)', snap.serverId))
+local _pOrigin = LuaEntry and LuaEntry.Player
+local homeSid = (_pOrigin and _pOrigin.GetSelfServerId and tonumber(_safe_call(function() return _pOrigin:GetSelfServerId() end, 0)))
+  or (_pOrigin and _pOrigin.GetOriginServerId and tonumber(_safe_call(function() return _pOrigin:GetOriginServerId() end, 0)))
+  or tonumber(snap.serverId or 0) or 0
+if homeSid <= 0 then homeSid = tonumber(snap.serverId or 0) or 0 end
+out.self_server = homeSid
+if atkEnabled and atkTargetSid > 0 and homeSid > 0 and atkTargetSid == homeSid then
+  table.insert(out.detail_lines, string.format('Truck raid blocked: S%d is your home server of origin (same-server raids forbidden)', homeSid))
 elseif atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
   if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end
   local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
@@ -10717,7 +10738,7 @@ elseif atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
       local tPow = tonumber(tr.power or tr.totalPower or tr.formationPower or 0) or 0
       local tQual = tonumber(tr.quality or tr.color or tr.level or 1) or 1
       local noReward = (tr.hasReward == false) or (tr.isRobbed == true) or (tr.completeness ~= nil and (tonumber(tr.completeness) or 0) <= 0)
-      if tSid <= 0 or (snap.serverId > 0 and tSid == snap.serverId) then
+      if tSid <= 0 or (homeSid > 0 and tSid == homeSid) then
         out.skipped_same_state = out.skipped_same_state + 1
       elseif atkTargetSid > 0 and tSid ~= atkTargetSid then
         out.skipped_other_state = out.skipped_other_state + 1
@@ -10829,7 +10850,12 @@ local af = DataCenter and DataCenter.ArmyFormationDataManager
 local p = LuaEntry and LuaEntry.Player
 local selfSid = 0
 if p then
-  local okS, sv = pcall(function() return (p.GetCurServerId and p:GetCurServerId()) or p.serverId or 0 end)
+  local okS, sv = pcall(function()
+    return (p.GetSelfServerId and p:GetSelfServerId())
+      or (p.GetOriginServerId and p:GetOriginServerId())
+      or (p.GetCurServerId and p:GetCurServerId())
+      or p.serverId or 0
+  end)
   if okS then selfSid = tonumber(sv or 0) or 0 end
 end
 if not st or not td then return _enc(out) end
@@ -21084,7 +21110,7 @@ SEASON_THEMES_BY_PLAYSET: dict[int, dict[str, Any]] = {
         "theme_name": "Dinosaur Origin",
         "biome": "Prehistoric Rainforest",
         "resistance_building": "Resistance Lab",
-        "generator_building": "Fernleaf Nursery",
+        "generator_building": "Bio Greenhouse / Fernleaf Nursery",
         "primary_resources": ["Dino Scales", "Fernleaf", "Ancient Dino Eggs", "Fossils"],
         "theme_categories": [
             "season_pass",
@@ -21094,10 +21120,11 @@ SEASON_THEMES_BY_PLAYSET: dict[int, dict[str, Any]] = {
             "season_influence",
             "season_trial",
             "fossil_album",
+            "snowman_mania",
             "present_and_lucky",
         ],
         "key_mechanics": [
-            "Resistance Lab and Fernleaf Nursery progression",
+            "Bio Greenhouse I-IV, Mastery Hall, and Resistance progression",
             "Fossil Album collection and stage milestone chests",
             "Hatch of Legends, Ancient Dinosaur bosses, and Dinosaur Siege",
             "Trade Hubs Mon/Wed/Fri 11:00-12:00 UTC-2 (13:00-14:00 UTC)",

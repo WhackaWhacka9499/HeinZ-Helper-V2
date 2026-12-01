@@ -1831,7 +1831,7 @@ def _build_auto_pin_lua(pin: str) -> str:
     )
 
 
-def _run_enhanced_auto_pin_worker(pid: int, pin: str, timeout_sec: float = 60.0) -> str:
+def _run_enhanced_auto_pin_worker(pid: int, pin: str, timeout_sec: float = 90.0) -> str:
     """Wait for Enhanced-mode xlua readiness and submit the transient in-memory PIN Lua hook."""
     if not pin or int(pid or 0) <= 0:
         return "SKIPPED"
@@ -1851,6 +1851,7 @@ def _run_enhanced_auto_pin_worker(pid: int, pin: str, timeout_sec: float = 60.0)
                 ok, res = cd.frida_eval_lua(int(pid), lua_code, timeout=3.0, retries=0)
                 res_str = str(res or "")
                 if ok and res_str in ("DONE", "SUBMITTED_UIPIN", "SUBMITTED_UIPINCODE", "SUBMITTED_NET"):
+                    _LOGGER.info("Auto-PIN worker completed for PID %s with status=%s", pid, res_str)
                     return res_str
         except Exception as exc:
             _LOGGER.debug("Auto-PIN eval attempt failed for PID %s: %s", pid, exc)
