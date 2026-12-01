@@ -1626,10 +1626,11 @@ function _G._GTAMenuTickInput()
     if not (inp and rtu) then return end
     local mp = inp.mousePosition
     if not mp then return end
+    local mp2 = CS.UnityEngine.Vector2(mp.x, mp.y)
 
     local overMenu = false
     pcall(function()
-        overMenu = rtu.RectangleContainsScreenPoint(w.rootRt, mp, nil) == true
+        overMenu = rtu.RectangleContainsScreenPoint(w.rootRt, mp2, nil) == true
     end)
 
     -- Header drag-to-move (exclude right-side [-][+][X] button strip of 104px)
@@ -1639,10 +1640,10 @@ function _G._GTAMenuTickInput()
     g.prevLmb = lmbHeld
     if lmbDown and w.hdrRt and not IsNull(w.hdrRt) then
         local overHdr = false
-        pcall(function() overHdr = rtu.RectangleContainsScreenPoint(w.hdrRt, mp, nil) == true end)
+        pcall(function() overHdr = rtu.RectangleContainsScreenPoint(w.hdrRt, mp2, nil) == true end)
         if overHdr then
             local okLp, lp = pcall(function()
-                local ok2, pt = rtu.ScreenPointToLocalPointInRectangle(w.hdrRt, mp, nil)
+                local ok2, pt = rtu.ScreenPointToLocalPointInRectangle(w.hdrRt, mp2, nil)
                 return ok2 and pt or nil
             end)
             -- hdrRt pivot is (0,1), so lp.x is 0..W; buttons start at W-98
