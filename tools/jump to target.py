@@ -27,19 +27,68 @@ def build_jump_lua(x: int, y: int, srv_id: int = 0) -> str:
         end
     end
 
-    local pos = nil
-    if Vector3 and type(Vector3.New) == "function" then
-        pos = Vector3.New(tx, ty, 0)
-    elseif CS and CS.UnityEngine and CS.UnityEngine.Vector3 then
-        pos = CS.UnityEngine.Vector3(tx, ty, 0)
-    elseif Vector2 and type(Vector2.New) == "function" then
-        pos = Vector2.New(tx, ty)
-    elseif CS and CS.UnityEngine and CS.UnityEngine.Vector2 then
-        pos = CS.UnityEngine.Vector2(tx, ty)
-    elseif UnityEngine and UnityEngine.Vector2 and type(UnityEngine.Vector2.New) == "function" then
-        pos = UnityEngine.Vector2.New(tx, ty)
-    else
-        pos = {{ x = tx, y = ty, z = 0 }}
+    local worldType = ForceChangeScene and ForceChangeScene.World or nil
+    local worldPos = nil
+
+    local function _is_valid_world_pos(v)
+        if v == nil then return false end
+        local okV, vx, vy, vz = pcall(function() return v.x, v.y, v.z end)
+        if not okV then return false end
+        vx = tonumber(vx) or 0
+        vz = tonumber(vz) or 0
+        return (vx ~= 0 or vz ~= 0)
+    end
+
+    -- 1. Official Last Z tile-to-3D-world converters (X-Z ground plane, NOT raw (tx, ty, 0) which slams camera to map edge)
+    if SceneUtils then
+        if not worldPos and type(SceneUtils.TileXYToWorld) == "function" then
+            local okW, wp = pcall(SceneUtils.TileXYToWorld, tx, ty, worldType)
+            if okW and _is_valid_world_pos(wp) then worldPos = wp end
+        end
+        if not worldPos and type(SceneUtils.TileXYToIndex) == "function" and type(SceneUtils.TileIndexToWorld) == "function" then
+            local okI, idx = pcall(SceneUtils.TileXYToIndex, tx, ty, worldType)
+            if okI and tonumber(idx) and tonumber(idx) > 0 then
+                local okW, wp = pcall(SceneUtils.TileIndexToWorld, idx, worldType)
+                if okW and _is_valid_world_pos(wp) then worldPos = wp end
+            end
+        end
+    end
+    if not worldPos and TileCoordWorld then
+        if type(TileCoordWorld.TileXYToWorld) == "function" then
+            local okW, wp = pcall(TileCoordWorld.TileXYToWorld, tx, ty)
+            if okW and _is_valid_world_pos(wp) then worldPos = wp end
+        end
+        if not worldPos and type(TileCoordWorld.TileXYToIndex) == "function" and type(TileCoordWorld.TileIndexToWorld) == "function" then
+            local okI, idx = pcall(TileCoordWorld.TileXYToIndex, tx, ty)
+            if okI and tonumber(idx) and tonumber(idx) > 0 then
+                local okW, wp = pcall(TileCoordWorld.TileIndexToWorld, idx)
+                if okW and _is_valid_world_pos(wp) then worldPos = wp end
+            end
+        end
+    end
+    if not worldPos then
+        local w0 = SceneManager and SceneManager.World
+        if w0 and type(w0.TileXYToWorld) == "function" then
+            local okW, wp = pcall(function() return w0:TileXYToWorld(tx, ty) end)
+            if okW and _is_valid_world_pos(wp) then worldPos = wp end
+        end
+    end
+
+    local pos = worldPos
+    if not pos then
+        if Vector3 and type(Vector3.New) == "function" then
+            pos = Vector3.New(tx, ty, 0)
+        elseif CS and CS.UnityEngine and CS.UnityEngine.Vector3 then
+            pos = CS.UnityEngine.Vector3(tx, ty, 0)
+        elseif Vector2 and type(Vector2.New) == "function" then
+            pos = Vector2.New(tx, ty)
+        elseif CS and CS.UnityEngine and CS.UnityEngine.Vector2 then
+            pos = CS.UnityEngine.Vector2(tx, ty)
+        elseif UnityEngine and UnityEngine.Vector2 and type(UnityEngine.Vector2.New) == "function" then
+            pos = UnityEngine.Vector2.New(tx, ty)
+        else
+            pos = {{ x = tx, y = ty, z = 0 }}
+        end
     end
 
     local jumped = false
@@ -66,9 +115,16 @@ def build_jump_lua(x: int, y: int, srv_id: int = 0) -> str:
 
     if not jumped and (targetSid == nil or showSid <= 0 or showSid == targetSid) then
         local w = SceneManager and SceneManager.World
-        if w and w.Camera and w.Lookat and w.TileXYToWorld then
-            pcall(function() w:Lookat(w:TileXYToWorld(tx, ty)) end)
-            jumped = true
+        local lookTarget = worldPos or (w and w.TileXYToWorld and pcall(function() return w:TileXYToWorld(tx, ty) end) and w:TileXYToWorld(tx, ty)) or nil
+        if w and lookTarget then
+            if type(w.AutoLookat) == "function" then
+                local okA = pcall(function() w:AutoLookat(lookTarget) end)
+                if okA then jumped = true end
+            end
+            if not jumped and type(w.Lookat) == "function" then
+                local okL = pcall(function() w:Lookat(lookTarget) end)
+                if okL then jumped = true end
+            end
         end
     end
 

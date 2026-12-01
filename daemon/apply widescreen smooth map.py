@@ -1207,7 +1207,7 @@ function _G.RefreshMasterOverlayUI()
         barRect.sizeDelta = CS.UnityEngine.Vector2(1060, 32)
     end
     local newText = string.format(
-        "<b><color=#38BDF8>LAST Z PC</color></b>  |  <b>[F1] Map:</b> %s  |  <b>[F2] Zom:</b> %s  |  <b>[F3] Res:</b> %s  |  <b>[F4] Boom:</b> %s  |  <b>[F5] HQs:</b> %s  |  <b>[F6] Full Load:</b> %s  |  <color=#94A3B8>[Home]</color>",
+        "<b><color=#38BDF8>LAST Z PC</color></b>  |  <b>[F1] Map:</b> %s  |  <b>[F2] Zom:</b> %s  |  <b>[F3] Res:</b> %s  |  <b>[F4] Boom:</b> %s  |  <b>[F5] HQs:</b> %s  |  <b>[F6] Full Load:</b> %s  |  <color=#FBBF24>[INS] Menu</color>  |  <color=#94A3B8>[Home]</color>",
         _overlayBadge(t.masterEnabled),
         _overlayBadge(t.showZombies),
         _overlayBadge(t.showResources),
@@ -1218,6 +1218,753 @@ function _G.RefreshMasterOverlayUI()
     if _G._MasterLastOverlayText ~= newText then
         tmp.text = newText
         _G._MasterLastOverlayText = newText
+    end
+end
+
+-- =============================================================================
+-- GTA 5-STYLE UNITY CANVAS POP-UP MENU + ACCURATE SNAP CAMERA + STATE HQ SEARCH
+-- =============================================================================
+_G._GTAMenuState = _G._GTAMenuState or {
+    open = false,
+    tab = "search",       -- "search" | "map" | "quick" | "ui"
+    alpha = 0.88,         -- CanvasGroup transparency (0.25 .. 1.00)
+    stateInput = "",
+    activeServerId = 0,
+    searchQuery = "",
+    hqList = {},
+    filtered = {},
+    page = 1,
+    pageSize = 8,
+    statusText = "Enter a State # or search loaded HQs.",
+    loadingState = false,
+    loadingSid = 0,
+    isTyping = false,
+}
+
+local function _gtaIsValidWorldPos(v)
+    if v == nil then return false end
+    local okV, vx, vy, vz = pcall(function() return v.x, v.y, v.z end)
+    if not okV then return false end
+    return ((tonumber(vx) or 0) ~= 0 or (tonumber(vz) or 0) ~= 0)
+end
+
+-- Official tile-to-3D-world converter + safe camera snap (never passes raw (tx,ty,0) into X-Z plane)
+function _G.HeinZSnapCameraToTile(tx, ty, targetSid)
+    tx = math.floor(tonumber(tx) or 0)
+    ty = math.floor(tonumber(ty) or 0)
+    local srv = math.floor(tonumber(targetSid) or 0)
+    local sidArg = (srv > 0) and srv or nil
+
+    if SceneManager and SceneManager.IsInWorld and not SceneManager:IsInWorld() then
+        local inPve = (LWBattleManager and LWBattleManager.isInBattle) or false
+        if not inPve and type(SceneManager.ChangeToWorld) == "function" then
+            pcall(SceneManager.ChangeToWorld)
+        end
+    end
+
+    local worldType = ForceChangeScene and ForceChangeScene.World or nil
+    local worldPos = nil
+    if SceneUtils then
+        if not worldPos and type(SceneUtils.TileXYToWorld) == "function" then
+            local okW, wp = pcall(SceneUtils.TileXYToWorld, tx, ty, worldType)
+            if okW and _gtaIsValidWorldPos(wp) then worldPos = wp end
+        end
+        if not worldPos and type(SceneUtils.TileXYToIndex) == "function" and type(SceneUtils.TileIndexToWorld) == "function" then
+            local okI, idx = pcall(SceneUtils.TileXYToIndex, tx, ty, worldType)
+            if okI and tonumber(idx) and tonumber(idx) > 0 then
+                local okW, wp = pcall(SceneUtils.TileIndexToWorld, idx, worldType)
+                if okW and _gtaIsValidWorldPos(wp) then worldPos = wp end
+            end
+        end
+    end
+    if not worldPos and TileCoordWorld then
+        if type(TileCoordWorld.TileXYToWorld) == "function" then
+            local okW, wp = pcall(TileCoordWorld.TileXYToWorld, tx, ty)
+            if okW and _gtaIsValidWorldPos(wp) then worldPos = wp end
+        end
+        if not worldPos and type(TileCoordWorld.TileXYToIndex) == "function" and type(TileCoordWorld.TileIndexToWorld) == "function" then
+            local okI, idx = pcall(TileCoordWorld.TileXYToIndex, tx, ty)
+            if okI and tonumber(idx) and tonumber(idx) > 0 then
+                local okW, wp = pcall(TileCoordWorld.TileIndexToWorld, idx)
+                if okW and _gtaIsValidWorldPos(wp) then worldPos = wp end
+            end
+        end
+    end
+    if not worldPos then
+        local w0 = SceneManager and SceneManager.World
+        if w0 and type(w0.TileXYToWorld) == "function" then
+            local okW, wp = pcall(function() return w0:TileXYToWorld(tx, ty) end)
+            if okW and _gtaIsValidWorldPos(wp) then worldPos = wp end
+        end
+    end
+
+    local jumped = false
+    if worldPos and GoToUtil and type(GoToUtil.GotoWorldPos) == "function" then
+        local okG = pcall(GoToUtil.GotoWorldPos, worldPos, true, nil, nil, sidArg)
+        if okG then jumped = true end
+    end
+    if not jumped and worldPos then
+        local w = SceneManager and SceneManager.World
+        if w then
+            if type(w.AutoLookat) == "function" then
+                local okA = pcall(function() w:AutoLookat(worldPos) end)
+                if okA then jumped = true end
+            end
+            if not jumped and type(w.Lookat) == "function" then
+                local okL = pcall(function() w:Lookat(worldPos) end)
+                if okL then jumped = true end
+            end
+        end
+    end
+    local wpm = DataCenter and DataCenter.WorldPointManager
+    if wpm and type(wpm.DoSendViewRequest) == "function" then
+        local showSid = (type(wpm.GetShowServerId) == "function" and tonumber(wpm:GetShowServerId() or 0)) or tonumber(wpm.aoiServerId or 0) or 0
+        if sidArg == nil or showSid <= 0 or showSid == sidArg then
+            pcall(function() wpm:DoSendViewRequest(tx, ty, 1, sidArg or (showSid > 0 and showSid or nil)) end)
+        end
+    end
+    return jumped
+end
+
+-- Index all loaded Player HQs (pointType == 6) on the current or requested state for instant search
+function _G.HeinZIndexLoadedHQs(filterServerId)
+    local st = _G._GTAMenuState
+    local wpm = DataCenter and DataCenter.WorldPointManager
+    local wantSid = math.floor(tonumber(filterServerId) or 0)
+    local out = {}
+    if wpm and type(wpm.allViewPoints) == "table" then
+        local nowTs = os.time()
+        for ptIdx, entry in pairs(wpm.allViewPoints) do
+            if type(entry) == "table" then
+                local pi = entry.pointInfo or entry
+                local pType = tonumber(entry.pointType or (pi and (pi.pointType or pi.PointType)) or -1) or -1
+                if pType == 6 then
+                    local pSid = tonumber((pi and (pi.serverId or pi.srcServerId)) or entry.serverId or 0) or 0
+                    if wantSid <= 0 or pSid <= 0 or pSid == wantSid then
+                        local bInfo = pi and (pi.playerBuilding or pi.cityInfo or pi.ownerInfo or pi._parsedCity) or nil
+                        if (not bInfo) and pi and pi.extraInfo and PBController and PBController.ParsePbFromBytes then
+                            local okPb, pb = pcall(PBController.ParsePbFromBytes, pi.extraInfo, "protobuf.WorldPointCity")
+                            if okPb and type(pb) == "table" then
+                                bInfo = pb
+                                pi._parsedCity = pb
+                            end
+                        end
+                        local name = tostring((bInfo and (bInfo.name or bInfo.playerName or bInfo.nickName)) or (pi and (pi.ownerName or pi.name)) or "")
+                        local tag = tostring((bInfo and (bInfo.abbr or bInfo.allianceAbbr or bInfo.alAbbr)) or (pi and (pi.abbr or pi.allianceAbbr)) or "")
+                        local lv = tonumber((bInfo and (bInfo.level or bInfo.hqLevel or bInfo.cityLevel)) or (pi and pi.level) or 0) or 0
+                        local shieldEnd = tonumber((bInfo and (bInfo.shieldTime or bInfo.protectTime)) or (pi and pi.shieldTime) or 0) or 0
+                        local shielded = (shieldEnd > nowTs)
+                        local px, py = entry._px, entry._py
+                        if px == nil or py == nil then
+                            px, py = FastIndexToXY(tonumber(ptIdx) or tonumber(pi and pi.pointId) or 0)
+                        end
+                        if name ~= "" or lv > 0 then
+                            table.insert(out, {
+                                name = name ~= "" and name or ("Base #" .. tostring(ptIdx)),
+                                tag = tag,
+                                lv = lv,
+                                x = math.floor(tonumber(px) or 0),
+                                y = math.floor(tonumber(py) or 0),
+                                serverId = pSid > 0 and pSid or wantSid,
+                                shielded = shielded,
+                                searchKey = string.lower((tag ~= "" and ("[" .. tag .. "] ") or "") .. name .. " hq" .. tostring(lv) .. " " .. tostring(px) .. "," .. tostring(py)),
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b)
+        if a.lv ~= b.lv then return a.lv > b.lv end
+        return a.name < b.name
+    end)
+    st.hqList = out
+    _G.HeinZFilterHQSearch(st.searchQuery)
+    return #out
+end
+
+function _G.HeinZFilterHQSearch(query)
+    local st = _G._GTAMenuState
+    st.searchQuery = tostring(query or "")
+    local q = string.lower(st.searchQuery):gsub("^%s+", ""):gsub("%s+$", "")
+    local filtered = {}
+    for i = 1, #(st.hqList or {}) do
+        local h = st.hqList[i]
+        if q == "" or string.find(h.searchKey, q, 1, true) then
+            table.insert(filtered, h)
+        end
+    end
+    st.filtered = filtered
+    st.page = 1
+    return #filtered
+end
+
+-- Switch to chosen state -> trigger headless full-state HQ load -> populate HQ list for instant Search & Jump
+function _G.HeinZGoToStateAndLoadHQs(stateNum)
+    local st = _G._GTAMenuState
+    local targetSid = math.floor(tonumber(stateNum) or 0)
+    local p = LuaEntry and LuaEntry.Player
+    local homeSid = (p and p.GetSelfServerId and tonumber(p:GetSelfServerId() or 0)) or (p and tonumber(p.serverId or 0)) or 0
+    if targetSid <= 0 then
+        targetSid = homeSid
+    end
+    st.activeServerId = targetSid
+    st.stateInput = targetSid > 0 and tostring(targetSid) or ""
+    st.loadingState = true
+    st.loadingSid = targetSid
+    st.statusText = string.format("Switching to State #%d & loading HQs...", targetSid)
+
+    if SceneManager and SceneManager.IsInWorld and not SceneManager:IsInWorld() then
+        local inPve = (LWBattleManager and LWBattleManager.isInBattle) or false
+        if not inPve and type(SceneManager.ChangeToWorld) == "function" then
+            pcall(SceneManager.ChangeToWorld)
+        end
+    end
+
+    if targetSid > 0 and homeSid > 0 and targetSid ~= homeSid then
+        if CrossServerUtil and type(CrossServerUtil.OnCrossServer) == "function" then
+            pcall(CrossServerUtil.OnCrossServer, targetSid, 0)
+        end
+    elseif targetSid > 0 and homeSid > 0 and targetSid == homeSid then
+        local wpm = DataCenter and DataCenter.WorldPointManager
+        local curShow = (wpm and wpm.GetShowServerId and tonumber(wpm:GetShowServerId() or 0)) or homeSid
+        if curShow ~= homeSid and CrossServerUtil and type(CrossServerUtil.OnBackSelfServer) == "function" then
+            pcall(CrossServerUtil.OnBackSelfServer)
+        end
+    end
+
+    local tmInst = TimerManager and TimerManager:GetInstance()
+    local function _kickSweepAndIndex()
+        if _G.TriggerFullMapLoad then
+            pcall(_G.TriggerFullMapLoad, true)
+        end
+        local function _pollIndex(attempt)
+            local cnt = _G.HeinZIndexLoadedHQs(targetSid)
+            local fls = _G._FullMapLoadState or {}
+            if fls.active and (attempt or 0) < 35 then
+                st.statusText = string.format("State #%d: %d HQs indexed (%d/%d)...", targetSid, cnt, fls.done or 0, fls.total or 0)
+                pcall(_G.RefreshGTAMenuUI)
+                if tmInst then tmInst:DelayInvoke(function() _pollIndex((attempt or 0) + 1) end, 0.8) end
+            else
+                st.loadingState = false
+                st.statusText = string.format("State #%d ready: %d HQs loaded.", targetSid, cnt)
+                pcall(_G.RefreshGTAMenuUI)
+            end
+        end
+        if tmInst then
+            tmInst:DelayInvoke(function() _pollIndex(1) end, 0.9)
+        else
+            local cnt = _G.HeinZIndexLoadedHQs(targetSid)
+            st.loadingState = false
+            st.statusText = string.format("State #%d ready: %d HQs loaded.", targetSid, cnt)
+            pcall(_G.RefreshGTAMenuUI)
+        end
+    end
+
+    if tmInst then
+        tmInst:DelayInvoke(_kickSweepAndIndex, 0.7)
+    else
+        _kickSweepAndIndex()
+    end
+    pcall(_G.RefreshGTAMenuUI)
+    return true
+end
+
+function _G.SetGTAMenuAlpha(newAlpha)
+    local st = _G._GTAMenuState
+    local a = math.max(0.25, math.min(1.0, tonumber(newAlpha) or 0.88))
+    st.alpha = math.floor(a * 100 + 0.5) / 100
+    local cg = _G._GTAMenuCanvasGroup
+    if cg and not IsNull(cg) then
+        pcall(function() cg.alpha = st.alpha end)
+    end
+    pcall(_G.RefreshGTAMenuUI)
+    return st.alpha
+end
+
+function _G.ToggleGTAMenu(forceState)
+    local st = _G._GTAMenuState
+    if forceState ~= nil then
+        st.open = not not forceState
+    else
+        st.open = not st.open
+    end
+    if st.open then
+        if st.activeServerId <= 0 then
+            local p = LuaEntry and LuaEntry.Player
+            local curSid = (p and p.GetCurServerId and tonumber(p:GetCurServerId() or 0)) or (p and tonumber(p.serverId or 0)) or 0
+            st.activeServerId = curSid
+            if st.stateInput == "" and curSid > 0 then st.stateInput = tostring(curSid) end
+        end
+        if #(st.hqList or {}) == 0 then
+            _G.HeinZIndexLoadedHQs(st.activeServerId)
+        end
+    else
+        st.isTyping = false
+    end
+    pcall(_G.RefreshGTAMenuUI)
+    return st.open
+end
+
+local function _gtaResolveFont(um)
+    if _G._GTAMenuFont and not IsNull(_G._GTAMenuFont) then return _G._GTAMenuFont end
+    local ok, tmps = pcall(function()
+        return um and um.container and um.container:GetComponentsInChildren(typeof(CS.TMPro.TextMeshProUGUI), true)
+    end)
+    if ok and tmps and tmps.Length > 0 and tmps[0].font then
+        _G._GTAMenuFont = tmps[0].font
+        return _G._GTAMenuFont
+    end
+    return nil
+end
+
+local function _gtaMakePanel(name, parent, layer, x, y, w, h, color)
+    local go = CS.UnityEngine.GameObject(name)
+    go.layer = layer
+    go.transform:SetParent(parent, false)
+    local rt = go:AddComponent(typeof(CS.UnityEngine.RectTransform))
+    rt.anchorMin = CS.UnityEngine.Vector2(0, 1)
+    rt.anchorMax = CS.UnityEngine.Vector2(0, 1)
+    rt.pivot = CS.UnityEngine.Vector2(0, 1)
+    rt.anchoredPosition = CS.UnityEngine.Vector2(x, y)
+    rt.sizeDelta = CS.UnityEngine.Vector2(w, h)
+    local img = go:AddComponent(typeof(CS.UnityEngine.UI.Image))
+    img.color = color
+    return go, rt, img
+end
+
+local function _gtaMakeLabel(name, parent, layer, font, text, size, color, align, x, y, w, h)
+    local go = CS.UnityEngine.GameObject(name)
+    go.layer = layer
+    go.transform:SetParent(parent, false)
+    local rt = go:AddComponent(typeof(CS.UnityEngine.RectTransform))
+    rt.anchorMin = CS.UnityEngine.Vector2(0, 1)
+    rt.anchorMax = CS.UnityEngine.Vector2(0, 1)
+    rt.pivot = CS.UnityEngine.Vector2(0, 1)
+    rt.anchoredPosition = CS.UnityEngine.Vector2(x, y)
+    rt.sizeDelta = CS.UnityEngine.Vector2(w, h)
+    local tmp = go:AddComponent(typeof(CS.TMPro.TextMeshProUGUI))
+    if font then tmp.font = font end
+    tmp.fontSize = size
+    tmp.color = color
+    tmp.alignment = align or CS.TMPro.TextAlignmentOptions.MidlineLeft
+    tmp.enableWordWrapping = false
+    tmp.raycastTarget = false
+    tmp.text = text or ""
+    return go, tmp
+end
+
+local function _gtaMakeButton(name, parent, layer, font, label, x, y, w, h, bgColor, textColor, onClick)
+    local go, rt, img = _gtaMakePanel(name, parent, layer, x, y, w, h, bgColor)
+    local btn = go:AddComponent(typeof(CS.UnityEngine.UI.Button))
+    btn.targetGraphic = img
+    local _, tmp = _gtaMakeLabel("Label", go.transform, layer, font, label, 12.5, textColor or CS.UnityEngine.Color(0.95, 0.97, 1, 1), CS.TMPro.TextAlignmentOptions.Center, 4, 0, w - 8, h)
+    if type(onClick) == "function" then
+        btn.onClick:AddListener(function() pcall(onClick) end)
+    end
+    return go, btn, img, tmp
+end
+
+local function _gtaMakeInput(name, parent, layer, font, placeholder, initialVal, x, y, w, h, onChanged)
+    local go, rt, img = _gtaMakePanel(name, parent, layer, x, y, w, h, CS.UnityEngine.Color(0.08, 0.11, 0.17, 0.95))
+    local inp = go:AddComponent(typeof(CS.TMPro.TMP_InputField))
+    local vpGo = CS.UnityEngine.GameObject("Viewport")
+    vpGo.layer = layer
+    vpGo.transform:SetParent(go.transform, false)
+    local vpRt = vpGo:AddComponent(typeof(CS.UnityEngine.RectTransform))
+    vpRt.anchorMin = CS.UnityEngine.Vector2.zero
+    vpRt.anchorMax = CS.UnityEngine.Vector2.one
+    vpRt.offsetMin = CS.UnityEngine.Vector2(8, 2)
+    vpRt.offsetMax = CS.UnityEngine.Vector2(-8, -2)
+    vpGo:AddComponent(typeof(CS.UnityEngine.UI.RectMask2D))
+
+    local phGo = CS.UnityEngine.GameObject("Placeholder")
+    phGo.layer = layer
+    phGo.transform:SetParent(vpGo.transform, false)
+    local phRt = phGo:AddComponent(typeof(CS.UnityEngine.RectTransform))
+    phRt.anchorMin = CS.UnityEngine.Vector2.zero
+    phRt.anchorMax = CS.UnityEngine.Vector2.one
+    phRt.offsetMin = CS.UnityEngine.Vector2.zero
+    phRt.offsetMax = CS.UnityEngine.Vector2.zero
+    local phTmp = phGo:AddComponent(typeof(CS.TMPro.TextMeshProUGUI))
+    if font then phTmp.font = font end
+    phTmp.fontSize = 12.5
+    phTmp.color = CS.UnityEngine.Color(0.55, 0.62, 0.74, 0.85)
+    phTmp.alignment = CS.TMPro.TextAlignmentOptions.MidlineLeft
+    phTmp.text = placeholder or ""
+
+    local txGo = CS.UnityEngine.GameObject("Text")
+    txGo.layer = layer
+    txGo.transform:SetParent(vpGo.transform, false)
+    local txRt = txGo:AddComponent(typeof(CS.UnityEngine.RectTransform))
+    txRt.anchorMin = CS.UnityEngine.Vector2.zero
+    txRt.anchorMax = CS.UnityEngine.Vector2.one
+    txRt.offsetMin = CS.UnityEngine.Vector2.zero
+    txRt.offsetMax = CS.UnityEngine.Vector2.zero
+    local txTmp = txGo:AddComponent(typeof(CS.TMPro.TextMeshProUGUI))
+    if font then txTmp.font = font end
+    txTmp.fontSize = 12.5
+    txTmp.color = CS.UnityEngine.Color(0.96, 0.98, 1.0, 1.0)
+    txTmp.alignment = CS.TMPro.TextAlignmentOptions.MidlineLeft
+
+    inp.textViewport = vpRt
+    inp.textComponent = txTmp
+    inp.placeholder = phTmp
+    inp.targetGraphic = img
+    inp.text = tostring(initialVal or "")
+    inp.onSelect:AddListener(function() _G._GTAMenuState.isTyping = true end)
+    inp.onDeselect:AddListener(function() _G._GTAMenuState.isTyping = false end)
+    if type(onChanged) == "function" then
+        inp.onValueChanged:AddListener(function(val) pcall(onChanged, val) end)
+    end
+    return go, inp
+end
+
+function _G.RefreshGTAMenuUI()
+    local st = _G._GTAMenuState
+    local um = UIManager and UIManager:GetInstance()
+    if not um or not um.m_topCanvas or IsNull(um.m_topCanvas) then return end
+    local parentRect = um.m_topCanvas
+    local uiLayer = parentRect.gameObject and parentRect.gameObject.layer or 5
+    local rootGo = _G._GTAMenuRootGo
+
+    if not st.open then
+        if rootGo and not IsNull(rootGo) and rootGo.activeSelf then
+            rootGo:SetActive(false)
+        end
+        return
+    end
+
+    local font = _gtaResolveFont(um)
+    local W = 376
+    local H = 540
+
+    if not rootGo or IsNull(rootGo) then
+        local existing = parentRect:Find("HeinZGTAPopupMenu")
+        if existing and not IsNull(existing) then
+            CS.UnityEngine.Object.Destroy(existing.gameObject)
+        end
+
+        rootGo = CS.UnityEngine.GameObject("HeinZGTAPopupMenu")
+        rootGo.layer = uiLayer
+        rootGo.transform:SetParent(parentRect, false)
+        local rRt = rootGo:AddComponent(typeof(CS.UnityEngine.RectTransform))
+        rRt.anchorMin = CS.UnityEngine.Vector2(0, 1)
+        rRt.anchorMax = CS.UnityEngine.Vector2(0, 1)
+        rRt.pivot = CS.UnityEngine.Vector2(0, 1)
+        rRt.anchoredPosition = CS.UnityEngine.Vector2(18, -50)
+        rRt.sizeDelta = CS.UnityEngine.Vector2(W, H)
+
+        local bgImg = rootGo:AddComponent(typeof(CS.UnityEngine.UI.Image))
+        bgImg.color = CS.UnityEngine.Color(0.04, 0.06, 0.10, 0.94)
+        local cg = rootGo:AddComponent(typeof(CS.UnityEngine.CanvasGroup))
+        cg.alpha = st.alpha or 0.88
+
+        -- GTA 5 Classic Top Header Banner (Deep Cobalt / Royal Blue strip)
+        local hdrGo = _gtaMakePanel("Header", rootGo.transform, uiLayer, 0, 0, W, 46, CS.UnityEngine.Color(0.09, 0.28, 0.56, 0.98))
+        local _, hdrTitle = _gtaMakeLabel("Title", hdrGo.transform, uiLayer, font, "<b>HEINZ INTERACTION MENU</b>", 15, CS.UnityEngine.Color(1, 1, 1, 1), CS.TMPro.TextAlignmentOptions.MidlineLeft, 12, -2, 235, 24)
+        local _, hdrSub = _gtaMakeLabel("Sub", hdrGo.transform, uiLayer, font, "GTA-Style In-Game Control", 10.5, CS.UnityEngine.Color(0.75, 0.88, 1.0, 0.95), CS.TMPro.TextAlignmentOptions.MidlineLeft, 12, -24, 235, 18)
+
+        -- Quick Transparency [-] [+] + [X] Close right inside Header
+        _gtaMakeButton("AlphaMinus", hdrGo.transform, uiLayer, font, "-", W - 98, -10, 26, 26, CS.UnityEngine.Color(0.05, 0.12, 0.24, 0.92), nil, function()
+            _G.SetGTAMenuAlpha((_G._GTAMenuState.alpha or 0.88) - 0.15)
+        end)
+        _gtaMakeButton("AlphaPlus", hdrGo.transform, uiLayer, font, "+", W - 68, -10, 26, 26, CS.UnityEngine.Color(0.05, 0.12, 0.24, 0.92), nil, function()
+            _G.SetGTAMenuAlpha((_G._GTAMenuState.alpha or 0.88) + 0.15)
+        end)
+        _gtaMakeButton("CloseBtn", hdrGo.transform, uiLayer, font, "X", W - 36, -10, 28, 26, CS.UnityEngine.Color(0.55, 0.14, 0.18, 0.95), nil, function()
+            _G.ToggleGTAMenu(false)
+        end)
+
+        -- Tab Bar (4 clean tabs: SEARCH | MAP | QUICK | UI)
+        local tabDefs = {
+            { id = "search", label = "SEARCH" },
+            { id = "map",    label = "MAP" },
+            { id = "quick",  label = "QUICK" },
+            { id = "ui",     label = "UI" },
+        }
+        local tabBtns = {}
+        local tabW = math.floor((W - 16) / #tabDefs)
+        for ti, td in ipairs(tabDefs) do
+            local tx = 8 + (ti - 1) * tabW
+            local _, _, tImg, tLbl = _gtaMakeButton("Tab_" .. td.id, rootGo.transform, uiLayer, font, td.label, tx, -52, tabW - 4, 28, CS.UnityEngine.Color(0.10, 0.14, 0.22, 0.95), nil, function()
+                _G._GTAMenuState.tab = td.id
+                if td.id == "search" and #(_G._GTAMenuState.hqList or {}) == 0 then
+                    _G.HeinZIndexLoadedHQs(_G._GTAMenuState.activeServerId)
+                end
+                pcall(_G.RefreshGTAMenuUI)
+            end)
+            tabBtns[td.id] = { img = tImg, lbl = tLbl }
+        end
+
+        -- Status Footer Strip
+        local footGo = _gtaMakePanel("Footer", rootGo.transform, uiLayer, 0, -(H - 28), W, 28, CS.UnityEngine.Color(0.06, 0.09, 0.15, 0.96))
+        local _, footTmp = _gtaMakeLabel("FooterText", footGo.transform, uiLayer, font, st.statusText, 11, CS.UnityEngine.Color(0.70, 0.82, 0.96, 1), CS.TMPro.TextAlignmentOptions.MidlineLeft, 10, 0, W - 20, 28)
+
+        -- =====================================================================
+        -- TAB 1 CONTAINER: SEARCH (State Picker -> Load HQ List -> Search -> Jump)
+        -- =====================================================================
+        local searchPane = _gtaMakePanel("Pane_search", rootGo.transform, uiLayer, 8, -86, W - 16, H - 120, CS.UnityEngine.Color(0, 0, 0, 0))
+        local pw = W - 16
+
+        _gtaMakeLabel("LblState", searchPane.transform, uiLayer, font, "<b>STATE #</b>", 11.5, CS.UnityEngine.Color(0.65, 0.82, 1, 1), CS.TMPro.TextAlignmentOptions.MidlineLeft, 0, 0, 62, 28)
+        local _, stateInp = _gtaMakeInput("InputState", searchPane.transform, uiLayer, font, "State #", st.stateInput, 64, 0, 88, 28, function(val)
+            _G._GTAMenuState.stateInput = tostring(val or "")
+        end)
+        _gtaMakeButton("BtnLoadState", searchPane.transform, uiLayer, font, "Go & Load HQs", 156, 0, 122, 28, CS.UnityEngine.Color(0.12, 0.44, 0.78, 0.96), nil, function()
+            _G.HeinZGoToStateAndLoadHQs(_G._GTAMenuState.stateInput)
+        end)
+        _gtaMakeButton("BtnHomeState", searchPane.transform, uiLayer, font, "Home", 282, 0, pw - 282, 28, CS.UnityEngine.Color(0.16, 0.24, 0.36, 0.95), nil, function()
+            local p = LuaEntry and LuaEntry.Player
+            local hSid = (p and p.GetSelfServerId and tonumber(p:GetSelfServerId() or 0)) or 0
+            _G.HeinZGoToStateAndLoadHQs(hSid)
+        end)
+
+        local _, searchInp = _gtaMakeInput("InputSearch", searchPane.transform, uiLayer, font, "Search player, [TAG], HQ30, or x,y...", st.searchQuery, 0, -34, pw - 74, 28, function(val)
+            _G.HeinZFilterHQSearch(val)
+            pcall(_G.RefreshGTAMenuUI)
+        end)
+        _gtaMakeButton("BtnReindex", searchPane.transform, uiLayer, font, "Index", pw - 70, -34, 70, 28, CS.UnityEngine.Color(0.14, 0.36, 0.26, 0.95), nil, function()
+            local cnt = _G.HeinZIndexLoadedHQs(_G._GTAMenuState.activeServerId)
+            _G._GTAMenuState.statusText = string.format("Indexed %d HQs from memory.", cnt)
+            pcall(_G.RefreshGTAMenuUI)
+        end)
+
+        -- 8 Clickable HQ Result Rows
+        local resultRows = {}
+        for ri = 1, 8 do
+            local ry = -68 - (ri - 1) * 38
+            local rowGo, rowBtn, rowImg, rowTmp = _gtaMakeButton("HQRow_" .. ri, searchPane.transform, uiLayer, font, "", 0, ry, pw, 34, CS.UnityEngine.Color(0.09, 0.12, 0.19, 0.92), CS.UnityEngine.Color(0.95, 0.97, 1, 1), function()
+                local curSt = _G._GTAMenuState
+                local idx = ((curSt.page - 1) * curSt.pageSize) + ri
+                local item = curSt.filtered and curSt.filtered[idx]
+                if item then
+                    local okJ = _G.HeinZSnapCameraToTile(item.x, item.y, item.serverId)
+                    curSt.statusText = string.format("%s (%d, %d) S%d %s", item.name, item.x, item.y, item.serverId or 0, okJ and "[SNAPPED]" or "[RETRY]")
+                    pcall(_G.RefreshGTAMenuUI)
+                end
+            end)
+            rowTmp.alignment = CS.TMPro.TextAlignmentOptions.MidlineLeft
+            rowTmp.fontSize = 11.8
+            resultRows[ri] = { go = rowGo, tmp = rowTmp, img = rowImg }
+        end
+
+        -- Paging Footer inside Search Pane
+        local _, pageInfoTmp = _gtaMakeLabel("PageInfo", searchPane.transform, uiLayer, font, "0 HQs", 11.5, CS.UnityEngine.Color(0.70, 0.80, 0.94, 1), CS.TMPro.TextAlignmentOptions.Center, 84, -376, pw - 168, 28)
+        _gtaMakeButton("BtnPrevPage", searchPane.transform, uiLayer, font, "< Prev", 0, -376, 80, 28, CS.UnityEngine.Color(0.13, 0.18, 0.28, 0.95), nil, function()
+            local curSt = _G._GTAMenuState
+            if curSt.page > 1 then curSt.page = curSt.page - 1; pcall(_G.RefreshGTAMenuUI) end
+        end)
+        _gtaMakeButton("BtnNextPage", searchPane.transform, uiLayer, font, "Next >", pw - 80, -376, 80, 28, CS.UnityEngine.Color(0.13, 0.18, 0.28, 0.95), nil, function()
+            local curSt = _G._GTAMenuState
+            local maxP = math.max(1, math.ceil(#(curSt.filtered or {}) / curSt.pageSize))
+            if curSt.page < maxP then curSt.page = curSt.page + 1; pcall(_G.RefreshGTAMenuUI) end
+        end)
+
+        -- =====================================================================
+        -- TAB 2 CONTAINER: MAP (World Layers & Overhaul Toggles)
+        -- =====================================================================
+        local mapPane = _gtaMakePanel("Pane_map", rootGo.transform, uiLayer, 8, -86, pw, H - 120, CS.UnityEngine.Color(0, 0, 0, 0))
+        local mapDefs = {
+            { field = "masterEnabled", label = "Master World Overhaul [F1]", world = true },
+            { field = "showZombies",   label = "Wandering Zombies [F2]",     world = true },
+            { field = "showResources", label = "Resource Tiles [F3]",        world = true },
+            { field = "showBoomers",   label = "Boomers & Bosses [F4]",      world = true },
+            { field = "showHQs",       label = "Player HQs & Bases [F5]",    world = true },
+            { field = "showOverlay",   label = "Top-Center HUD Bar [Home]",  world = false },
+        }
+        local mapRowTmps = {}
+        for mi, md in ipairs(mapDefs) do
+            local my = -(mi - 1) * 42
+            local _, _, _, mTmp = _gtaMakeButton("MapRow_" .. md.field, mapPane.transform, uiLayer, font, md.label, 0, my, pw, 36, CS.UnityEngine.Color(0.09, 0.13, 0.21, 0.94), nil, function()
+                if _G._MasterToggles then
+                    _G._MasterToggles[md.field] = not _G._MasterToggles[md.field]
+                    if md.world and _G.ApplyToggleChangeImmediate then
+                        pcall(_G.ApplyToggleChangeImmediate)
+                    else
+                        pcall(_G.RefreshMasterOverlayUI)
+                    end
+                    _G._GTAMenuState.statusText = md.label .. " => " .. (_G._MasterToggles[md.field] and "ON" or "OFF")
+                    pcall(_G.RefreshGTAMenuUI)
+                end
+            end)
+            mTmp.alignment = CS.TMPro.TextAlignmentOptions.MidlineLeft
+            mapRowTmps[md.field] = { tmp = mTmp, label = md.label }
+        end
+        _gtaMakeButton("MapBtnFullLoad", mapPane.transform, uiLayer, font, "Trigger Full Map Load [F6]", 0, -(#mapDefs * 42 + 6), pw, 38, CS.UnityEngine.Color(0.12, 0.44, 0.78, 0.96), nil, function()
+            if _G.TriggerFullMapLoad then pcall(_G.TriggerFullMapLoad, true) end
+            _G._GTAMenuState.statusText = "Full Map Load triggered!"
+            pcall(_G.RefreshGTAMenuUI)
+        end)
+
+        -- =====================================================================
+        -- TAB 3 CONTAINER: QUICK (Easy-to-Run In-Game Commands)
+        -- =====================================================================
+        local quickPane = _gtaMakePanel("Pane_quick", rootGo.transform, uiLayer, 8, -86, pw, H - 120, CS.UnityEngine.Color(0, 0, 0, 0))
+        local quickCmds = {
+            {
+                label = "Jump to Own Base HQ",
+                fn = function()
+                    local p = LuaEntry and LuaEntry.Player
+                    local wp = p and p.GetMainWorldPos and p:GetMainWorldPos()
+                    if wp and GoToUtil and GoToUtil.GotoWorldPos then
+                        pcall(GoToUtil.GotoWorldPos, wp, true)
+                        _G._GTAMenuState.statusText = "Jumped to your Home Base HQ."
+                    else
+                        _G._GTAMenuState.statusText = "Home Base position unavailable."
+                    end
+                end,
+            },
+            {
+                label = "Return to Home State",
+                fn = function()
+                    if CrossServerUtil and CrossServerUtil.OnBackSelfServer then
+                        pcall(CrossServerUtil.OnBackSelfServer)
+                        _G._GTAMenuState.statusText = "Returning to home state..."
+                    end
+                end,
+            },
+            {
+                label = "Switch to World Map View",
+                fn = function()
+                    if SceneManager and SceneManager.ChangeToWorld then
+                        pcall(SceneManager.ChangeToWorld)
+                        _G._GTAMenuState.statusText = "Switched to World Map."
+                    end
+                end,
+            },
+            {
+                label = "Switch to City View",
+                fn = function()
+                    if SceneManager and SceneManager.ChangeToCity then
+                        pcall(SceneManager.ChangeToCity)
+                        _G._GTAMenuState.statusText = "Switched to City View."
+                    end
+                end,
+            },
+            {
+                label = "Refresh / Re-Index Loaded HQs",
+                fn = function()
+                    local cnt = _G.HeinZIndexLoadedHQs(_G._GTAMenuState.activeServerId)
+                    _G._GTAMenuState.statusText = string.format("Re-indexed %d HQs from cache.", cnt)
+                end,
+            },
+            {
+                label = "Save World Map Cache to Disk",
+                fn = function()
+                    local wpm = DataCenter and DataCenter.WorldPointManager
+                    local sid = (wpm and wpm.GetShowServerId and tonumber(wpm:GetShowServerId() or 0)) or _G._GTAMenuState.activeServerId or 0
+                    if sid > 0 and _G.SaveWorldCacheToDisk then
+                        pcall(_G.SaveWorldCacheToDisk, sid, true)
+                        _G._GTAMenuState.statusText = string.format("Saved State #%d cache to disk.", sid)
+                    end
+                end,
+            },
+            {
+                label = "Close Stuck In-Game Popups",
+                fn = function()
+                    local uim = UIManager and UIManager:GetInstance()
+                    if uim and uim.CloseAllPopupWindow then pcall(function() uim:CloseAllPopupWindow() end) end
+                    _G._GTAMenuState.statusText = "Closed active popups."
+                end,
+            },
+        }
+        for qi, qc in ipairs(quickCmds) do
+            local qy = -(qi - 1) * 44
+            local _, _, _, qTmp = _gtaMakeButton("QuickBtn_" .. qi, quickPane.transform, uiLayer, font, qc.label, 0, qy, pw, 38, CS.UnityEngine.Color(0.11, 0.16, 0.26, 0.95), nil, function()
+                pcall(qc.fn)
+                pcall(_G.RefreshGTAMenuUI)
+            end)
+            qTmp.alignment = CS.TMPro.TextAlignmentOptions.MidlineLeft
+        end
+
+        -- =====================================================================
+        -- TAB 4 CONTAINER: UI (Transparency Presets & Hotkey Guide)
+        -- =====================================================================
+        local uiPane = _gtaMakePanel("Pane_ui", rootGo.transform, uiLayer, 8, -86, pw, H - 120, CS.UnityEngine.Color(0, 0, 0, 0))
+        local _, alphaLbl = _gtaMakeLabel("AlphaVal", uiPane.transform, uiLayer, font, "Menu Opacity: 88%", 13, CS.UnityEngine.Color(0.95, 0.97, 1, 1), CS.TMPro.TextAlignmentOptions.MidlineLeft, 0, 0, pw, 28)
+        local presets = { 0.30, 0.50, 0.70, 0.85, 1.00 }
+        local pbW = math.floor((pw - 16) / #presets)
+        for pi, pv in ipairs(presets) do
+            _gtaMakeButton("AlphaP_" .. pi, uiPane.transform, uiLayer, font, string.format("%d%%", math.floor(pv * 100)), (pi - 1) * (pbW + 4), -34, pbW, 34, CS.UnityEngine.Color(0.12, 0.24, 0.42, 0.95), nil, function()
+                _G.SetGTAMenuAlpha(pv)
+                _G._GTAMenuState.statusText = string.format("Menu opacity set to %d%%", math.floor(pv * 100))
+            end)
+        end
+        _gtaMakeLabel("HotkeysHelp", uiPane.transform, uiLayer, font, "<b>HOTKEYS</b>\n[INS]   Open / Close GTA Pop-Up Menu\n[F1-F5] Map Overhaul & Entity Layers\n[F6]    Full State Map Load\n[Home]  Toggle Top-Center Status Bar", 12, CS.UnityEngine.Color(0.78, 0.86, 0.96, 1), CS.TMPro.TextAlignmentOptions.TopLeft, 4, -84, pw - 8, 130)
+
+        _G._GTAMenuRootGo = rootGo
+        _G._GTAMenuCanvasGroup = cg
+        _G._GTAMenuWidgets = {
+            hdrTitle = hdrTitle,
+            hdrSub = hdrSub,
+            tabBtns = tabBtns,
+            footTmp = footTmp,
+            panes = { search = searchPane, map = mapPane, quick = quickPane, ui = uiPane },
+            stateInp = stateInp,
+            searchInp = searchInp,
+            resultRows = resultRows,
+            pageInfoTmp = pageInfoTmp,
+            mapRowTmps = mapRowTmps,
+            alphaLbl = alphaLbl,
+        }
+    end
+
+    if not rootGo.activeSelf then rootGo:SetActive(true) end
+    rootGo.transform:SetAsLastSibling()
+
+    local cg = _G._GTAMenuCanvasGroup
+    if cg and not IsNull(cg) then cg.alpha = st.alpha or 0.88 end
+
+    local w = _G._GTAMenuWidgets
+    if not w then return end
+
+    -- Update header & footer
+    local sidTxt = (st.activeServerId and st.activeServerId > 0) and ("State #" .. tostring(st.activeServerId)) or "Current State"
+    w.hdrSub.text = string.format("%s  |  Opacity %d%%  |  [INS]", sidTxt, math.floor((st.alpha or 0.88) * 100))
+    w.footTmp.text = tostring(st.statusText or "")
+    if w.alphaLbl then
+        w.alphaLbl.text = string.format("<b>Menu Opacity:</b> %d%% (Transparent <-> Solid)", math.floor((st.alpha or 0.88) * 100))
+    end
+
+    -- Highlight active tab & toggle pane visibility
+    for tid, paneGo in pairs(w.panes) do
+        local isAct = (tid == st.tab)
+        if paneGo and not IsNull(paneGo) and paneGo.activeSelf ~= isAct then
+            paneGo:SetActive(isAct)
+        end
+        local tb = w.tabBtns[tid]
+        if tb and tb.img and not IsNull(tb.img) then
+            tb.img.color = isAct and CS.UnityEngine.Color(0.15, 0.48, 0.85, 0.98) or CS.UnityEngine.Color(0.10, 0.14, 0.22, 0.92)
+        end
+    end
+
+    -- Update Search Tab HQ result rows
+    if st.tab == "search" then
+        local list = st.filtered or {}
+        local total = #list
+        local maxP = math.max(1, math.ceil(total / st.pageSize))
+        if st.page > maxP then st.page = maxP end
+        local startIdx = (st.page - 1) * st.pageSize
+        w.pageInfoTmp.text = string.format("%d HQs  (Pg %d/%d)", total, st.page, maxP)
+        for ri = 1, 8 do
+            local row = w.resultRows[ri]
+            local item = list[startIdx + ri]
+            if item then
+                if not row.go.activeSelf then row.go:SetActive(true) end
+                local tagPart = (item.tag and item.tag ~= "") and ("<color=#38BDF8>[" .. item.tag .. "]</color> ") or ""
+                local shPart = item.shielded and "<color=#60A5FA>SHD</color>" or "<color=#F87171>OPEN</color>"
+                row.tmp.text = string.format("%s<b>%s</b> <color=#FBBF24>HQ%d</color>  (%d,%d)  %s", tagPart, item.name, item.lv, item.x, item.y, shPart)
+            else
+                if row.go.activeSelf then row.go:SetActive(false) end
+            end
+        end
+    elseif st.tab == "map" and _G._MasterToggles then
+        for field, info in pairs(w.mapRowTmps) do
+            local on = (_G._MasterToggles[field] ~= false)
+            info.tmp.text = string.format("%s   %s", info.label, on and "<color=#4ADE80>[ON]</color>" or "<color=#F87171>[OFF]</color>")
+        end
     end
 end
 
@@ -5309,13 +6056,14 @@ if TimerManager then
     local kc = CS.UnityEngine.KeyCode
     local inp = CS.UnityEngine.Input
     local KEY_BINDINGS = {
-        { code = kc.F1,   field = "masterEnabled", isWorldToggle = true },
-        { code = kc.F2,   field = "showZombies",   isWorldToggle = true },
-        { code = kc.F3,   field = "showResources", isWorldToggle = true },
-        { code = kc.F4,   field = "showBoomers",   isWorldToggle = true },
-        { code = kc.F5,   field = "showHQs",       isWorldToggle = true },
-        { code = kc.F6,   field = "__fullMapLoad", isFullLoad = true },
-        { code = kc.Home, field = "showOverlay",   isWorldToggle = false },
+        { code = kc.F1,     field = "masterEnabled", isWorldToggle = true },
+        { code = kc.F2,     field = "showZombies",   isWorldToggle = true },
+        { code = kc.F3,     field = "showResources", isWorldToggle = true },
+        { code = kc.F4,     field = "showBoomers",   isWorldToggle = true },
+        { code = kc.F5,     field = "showHQs",       isWorldToggle = true },
+        { code = kc.F6,     field = "__fullMapLoad", isFullLoad = true },
+        { code = kc.Home,   field = "showOverlay",   isWorldToggle = false },
+        { code = kc.Insert, field = "__gtaMenu",     isGtaMenu = true },
     }
 
     local function _pollHotkeysWork()
@@ -5331,12 +6079,17 @@ if TimerManager then
             end
             if not hasLatched then return end
         end
+        local isTypingInMenu = (_G._GTAMenuState and _G._GTAMenuState.isTyping == true)
         for i = 1, #KEY_BINDINGS do
             local b = KEY_BINDINGS[i]
             local isDown = inp.GetKey(b.code) or (inp.GetKeyDown and inp.GetKeyDown(b.code))
             if isDown and not prev[b.field] then
                 prev[b.field] = true
-                if b.isFullLoad then
+                if b.isGtaMenu then
+                    if _G.ToggleGTAMenu then pcall(_G.ToggleGTAMenu) end
+                elseif isTypingInMenu then
+                    -- Suppress function hotkeys while typing in State/Search input boxes
+                elseif b.isFullLoad then
                     if _G.TriggerFullMapLoad then
                         pcall(_G.TriggerFullMapLoad, true)
                     end
@@ -5346,6 +6099,9 @@ if TimerManager then
                         _G.ApplyToggleChangeImmediate()
                     else
                         pcall(_G.RefreshMasterOverlayUI)
+                    end
+                    if _G._GTAMenuState and _G._GTAMenuState.open and _G.RefreshGTAMenuUI then
+                        pcall(_G.RefreshGTAMenuUI)
                     end
                 end
             elseif not isDown and prev[b.field] then

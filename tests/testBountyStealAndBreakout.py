@@ -772,6 +772,113 @@ class TestBountyStealAndBreakout(unittest.TestCase):
             )
             self.assertEqual(rt_home.get("attacked") or [], [])
 
+    # ------------------------------------------------------------------
+    # R8: Snap Camera Official 3D World Conversion + GTA 5 Unity Canvas Menu
+    # ------------------------------------------------------------------
+    def test_snap_camera_converts_tile_to_3d_world_xz_plane(self) -> None:
+        from lupa import LuaRuntime
+
+        jmod = _load_module("jump_to_target_snap_test", "tools/jump to target.py")
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(r"""
+        _G._gotoCalls = {}
+        _G._viewReqs = {}
+        _G.ForceChangeScene = { World = 2 }
+        _G.SceneManager = { IsInWorld = function() return true end, World = {} }
+        _G.SceneUtils = {
+          TileXYToWorld = function(tx, ty, wtype)
+            return { x = tx * 6.0, y = 0.0, z = ty * 6.0, _src = "SceneUtils.TileXYToWorld", _wtype = wtype }
+          end,
+        }
+        _G.GoToUtil = {
+          GotoWorldPos = function(pos, flag, a, b, sid)
+            table.insert(_G._gotoCalls, { x = pos.x, y = pos.y, z = pos.z, src = pos._src, wtype = pos._wtype, sid = sid })
+          end,
+        }
+        _G.DataCenter = {
+          WorldPointManager = {
+            GetShowServerId = function() return 695 end,
+            DoSendViewRequest = function(self, tx, ty, lod, sid)
+              table.insert(_G._viewReqs, { tx = tx, ty = ty, sid = sid })
+            end,
+          },
+        }
+        """)
+        res = lua.execute(jmod.build_jump_lua(412, 688, 695))
+        self.assertIn("JUMP_OK: 412, 688 (Server 695)", str(res))
+        self.assertEqual(lua.eval("_G._gotoCalls[1].src"), "SceneUtils.TileXYToWorld")
+        # Must pass true 3D X-Z world coords (z != 0, y == 0), NEVER raw (412, 688, 0)!
+        self.assertAlmostEqual(float(lua.eval("_G._gotoCalls[1].x")), 412.0 * 6.0)
+        self.assertAlmostEqual(float(lua.eval("_G._gotoCalls[1].y")), 0.0)
+        self.assertAlmostEqual(float(lua.eval("_G._gotoCalls[1].z")), 688.0 * 6.0)
+        self.assertEqual(int(lua.eval("_G._gotoCalls[1].sid")), 695)
+
+    def test_gta_canvas_menu_lua_syntax_state_hq_search_and_transparency(self) -> None:
+        from lupa import LuaRuntime
+        import re
+
+        ws_mod = _load_module("widescreen_gta_menu_test", "daemon/apply widescreen smooth map.py")
+        master_lua = str(ws_mod.MASTER_LUA_CODE)
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        # 1. Verify entire 7500+ line MASTER_LUA_CODE compiles cleanly with ZERO Lua syntax errors!
+        compiled = lua.compile(master_lua)
+        self.assertIsNotNone(compiled)
+
+        # 2. Extract and run the GTA Menu logic helpers (SnapCamera, IndexLoadedHQs, FilterHQSearch, GoToState, Alpha)
+        m_start = master_lua.find("_G._GTAMenuState = _G._GTAMenuState or")
+        m_end = master_lua.find("local function _gtaResolveFont", m_start)
+        self.assertGreater(m_start, 0)
+        self.assertGreater(m_end, m_start)
+        snippet = master_lua[m_start:m_end]
+
+        lua.execute(r"""
+        _G._calls = { cross = {}, back = 0, fullLoad = 0, gotoCalls = {} }
+        _G.IsNull = function(o) return o == nil end
+        _G.FastIndexToXY = function(idx) return (idx % 1000), math.floor(idx / 1000) end
+        _G.ForceChangeScene = { World = 2 }
+        _G.LuaEntry = { Player = { GetSelfServerId = function() return 702 end, GetCurServerId = function() return 702 end, serverId = 702 } }
+        _G.SceneManager = { IsInWorld = function() return true end, World = {} }
+        _G.SceneUtils = { TileXYToWorld = function(tx, ty) return { x = tx * 6.0, y = 0.0, z = ty * 6.0 } end }
+        _G.GoToUtil = { GotoWorldPos = function(pos, flag, a, b, sid) table.insert(_G._calls.gotoCalls, { x = pos.x, y = pos.y, z = pos.z, sid = sid }) end }
+        _G.CrossServerUtil = {
+          OnCrossServer = function(sid, mode) table.insert(_G._calls.cross, sid) end,
+          OnBackSelfServer = function() _G._calls.back = _G._calls.back + 1 end,
+        }
+        _G.TriggerFullMapLoad = function() _G._calls.fullLoad = _G._calls.fullLoad + 1 end
+        _G.RefreshGTAMenuUI = function() end
+        _G.DataCenter = {
+          WorldPointManager = {
+            GetShowServerId = function() return 695 end,
+            DoSendViewRequest = function() end,
+            allViewPoints = {
+              [688412] = { pointType = 6, serverId = 695, _px = 412, _py = 688, pointInfo = { pointType = 6, serverId = 695, playerBuilding = { name = "TargetAlpha", abbr = "WAR", level = 32, shieldTime = 0 } } },
+              [300200] = { pointType = 6, serverId = 695, _px = 200, _py = 300, pointInfo = { pointType = 6, serverId = 695, playerBuilding = { name = "PeaceFarmer", abbr = "FRM", level = 24, shieldTime = 9999999999 } } },
+            },
+          },
+        }
+        """)
+        lua.execute(snippet)
+
+        # Go to State 695 -> cross + full map load + index HQs
+        self.assertTrue(bool(lua.eval("_G.HeinZGoToStateAndLoadHQs(695)")))
+        self.assertEqual(int(lua.eval("_G._calls.cross[1]")), 695)
+        self.assertEqual(int(lua.eval("_G._calls.fullLoad")), 1)
+        self.assertEqual(int(lua.eval("#_G._GTAMenuState.hqList")), 2)
+
+        # Live Search Bar filtering by name / tag
+        self.assertEqual(int(lua.eval("_G.HeinZFilterHQSearch('war')")), 1)
+        self.assertEqual(str(lua.eval("_G._GTAMenuState.filtered[1].name")), "TargetAlpha")
+
+        # Snap Camera to found target -> true 3D X-Z world coords!
+        self.assertTrue(bool(lua.eval("_G.HeinZSnapCameraToTile(412, 688, 695)")))
+        self.assertAlmostEqual(float(lua.eval("_G._calls.gotoCalls[1].z")), 688.0 * 6.0)
+        self.assertEqual(int(lua.eval("_G._calls.gotoCalls[1].sid")), 695)
+
+        # Transparency clamping (0.25 .. 1.00)
+        self.assertAlmostEqual(float(lua.eval("_G.SetGTAMenuAlpha(0.10)")), 0.25)
+        self.assertAlmostEqual(float(lua.eval("_G.SetGTAMenuAlpha(0.55)")), 0.55)
+        self.assertAlmostEqual(float(lua.eval("_G.SetGTAMenuAlpha(2.00)")), 1.00)
+
 
 if __name__ == "__main__":
     unittest.main()
