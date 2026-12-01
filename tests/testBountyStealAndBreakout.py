@@ -565,6 +565,213 @@ class TestBountyStealAndBreakout(unittest.TestCase):
         self.assertGreaterEqual(int(res.get("raid_refreshes") or 0), 1)
         self.assertEqual(int(bridge.lua.eval("#_G.__truck_log.attacks")), 3)
 
+    # ------------------------------------------------------------------
+    # R5: Hero Battlefield Scan-First Highest 100%-Completable Chapter
+    # ------------------------------------------------------------------
+    def test_hero_battlefield_scan_first_picks_highest_100pct_chapter_and_locks(self) -> None:
+        env = r"""
+        _G.__hb_locks = {}
+        _G.PveEntrance = { LandingOperation = 1 }
+        _G.HeroUtils = { GetHeroPower = function(h) return tonumber(h and h.power or 0) or 0 end }
+        local heroes = {
+          { uuid = "h1", heroId = 201, camp = 2, power = 1000000 },
+          { uuid = "h2", heroId = 202, camp = 2, power = 900000 },
+          { uuid = "h3", heroId = 203, camp = 2, power = 800000 },
+          { uuid = "h4", heroId = 204, camp = 2, power = 700000 },
+          { uuid = "h5", heroId = 205, camp = 2, power = 600000 },
+        }
+        _G.MarchUtil = {
+          GetHeroMaxSoldiers = function() return 3000 end,
+          GetCampAddParam = function() return 1.0 end,
+          GetFormationPower = function() return 12000000 end, -- Post-equip power = 12M
+        }
+        local maps = {
+          [1] = { chapter = 1, power = 5000000, trigger = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20} },
+          [2] = { chapter = 2, power = 10000000, trigger = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20} },
+          [3] = { chapter = 3, power = 11000000, trigger = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20} },
+          [4] = { chapter = 4, power = 11800000, trigger = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20} }, -- 12M < 11.8M*1.05 (12.39M) -> NOT 100% safe!
+          [5] = { chapter = 5, power = 15000000, trigger = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20} },
+        }
+        _G.DataCenter = {
+          HeroDataManager = { GetAllHeroList = function() return heroes end },
+          TowerClimbingManager = { GetSelfArmys = function() return { [1001] = 3000 } end },
+          LandingOperationsDataManager = {
+            data = {
+              GetTargetChapter = function() return 0 end,
+              GetCampChapter = function() return 5 end,
+              GetUnlockChapter = function() return 5 end,
+            },
+            IsCanQuickFight = function() return true end,
+            GetMapByCamp = function(self, camp, ch) return ch and maps[ch] or maps end,
+            SendTargetChapter = function(self, camp, ch)
+              table.insert(_G.__hb_locks, { camp = camp, ch = ch })
+            end,
+          },
+        }
+        """
+        bridge = _PersistentLuaBridge(env)
+        scan = ba._scan_hero_battlefield_chapters(bridge, 5001, camp=2, prefill=True, lock_target=True, safety_ratio=1.05)
+        self.assertTrue(scan.get("ok"))
+        self.assertEqual(scan.get("our_power"), 12000000)
+        # Highest chapter where 12M >= power * 1.05 is Chapter 3 (11M * 1.05 = 11.55M <= 12M), NOT Ch 4 or Ch 5!
+        self.assertEqual(scan.get("best_completable_ch"), 3)
+        self.assertEqual(scan.get("selected_target_ch"), 3)
+        self.assertEqual(scan.get("selected_ch_levels"), 20)
+        self.assertTrue(scan.get("can_quick_fight"))
+        self.assertTrue(scan.get("sent_target_lock"))
+        self.assertEqual(int(bridge.lua.eval("_G.__hb_locks[1].ch")), 3)
+
+    # ------------------------------------------------------------------
+    # R6: Account Daily & Seasonal Completion Tracker + Anti-Repeat Lock
+    # ------------------------------------------------------------------
+    def test_account_completion_probe_and_utc2_antirepeat_lock(self) -> None:
+        import tempfile
+
+        env = r"""
+        _G.LuaEntry = { Player = { GetUid = function() return "uid_702" end, GetName = function() return "Heinzy" end, GetSelfServerId = function() return 702 end } }
+        _G.DataCenter = {
+          TaskDataManager = {
+            GetDailyTaskList = function() return { { state = 2 }, { state = 1 } } end,
+            GetDailyBoxList = function() return { { state = 2 } } end,
+            GetAchievementList = function() return {} end,
+            GetChapterTaskList = function() return {} end,
+          },
+          VipDataManager = {
+            CanGetDailyVipPoint = function() return false end,
+            CanGetDailyFreeReward = function() return false end,
+          },
+          MailDataManager = { GetAllMailList = function() return {} end },
+          ActDispatchTaskDataManager = {
+            GetTodayStealNum = function() return 5 end,
+            GetDispatchSetting = function() return 5 end,
+          },
+          LWMyStationDataManager = {
+            GetDepartureCount = function() return 4, 4 end,
+            GetRobCount = function() return 2 end,
+          },
+          LandingOperationsDataManager = {
+            data = {},
+            IsOpen = function() return true end,
+            IsCanQuickFight = function() return true end,
+            IsCampUnlock = function() return true end,
+            IsCampCanFight = function(self, c) return c == 1 end,
+            IsCampFailedThisPeriod = function() return false end,
+          },
+        }
+        """
+        bridge = _PersistentLuaBridge(env)
+        res = ba.inspect_account_completion_status(bridge, 6001, include_seasonal=False)
+        self.assertTrue(res.get("ok"))
+        by_key = {it["key"]: it for it in (res.get("items") or [])}
+        self.assertEqual(by_key["bounty_steal"]["status"], "done")
+        self.assertEqual(by_key["vip_store_rewards"]["status"], "done")
+        self.assertEqual(by_key["daily_claims"]["status"], "pending")
+        self.assertEqual(by_key["daily_claims"]["remaining"], 1)
+        self.assertEqual(by_key["trucks"]["status"], "pending")
+        self.assertEqual(by_key["hero_battlefield"]["status"], "pending")
+
+        # Verify UTC-2 persistent anti-repeat lock in multi client bot
+        mcb = _load_module("mcb_completion_test", "tools/multi client bot.py")
+        with tempfile.TemporaryDirectory() as tmpd:
+            st_path = Path(tmpd) / "account completion state.json"
+            self.assertFalse(mcb.is_task_completed_today("main", "bounty_steal", now_ts=1764590000.0, path=st_path)[0])
+            recorded = mcb.record_task_completion_from_result(
+                "main",
+                "bounty_steal",
+                {"ok": True, "today_steals": 5, "max_steals": 5, "stolen": []},
+                now_ts=1764590000.0,
+                path=st_path,
+            )
+            self.assertTrue(recorded)
+            done_same_day, detail = mcb.is_task_completed_today("main", "bounty_steal", now_ts=1764590100.0, path=st_path)
+            self.assertTrue(done_same_day)
+            self.assertIn("5/5", detail)
+            # Next UTC-2 day automatically expires the lock!
+            done_next_day, _ = mcb.is_task_completed_today("main", "bounty_steal", now_ts=1764590000.0 + 86400.0, path=st_path)
+            self.assertFalse(done_next_day)
+            # Reset clears lock immediately
+            mcb.reset_account_completion_for_day("main", path=st_path)
+            self.assertFalse(mcb.is_task_completed_today("main", "bounty_steal", now_ts=1764590100.0, path=st_path)[0])
+
+    # ------------------------------------------------------------------
+    # R7: Target State Pinning, D..S Rarity / 1..6 Level, Hard Home-Server Block
+    # ------------------------------------------------------------------
+    def test_bounty_and_trucks_target_state_rarity_and_hard_same_server_block(self) -> None:
+        # 1. Bounty plunder pinned to home state (702) -> HARD BLOCKED (0 crosses, 0 steals)
+        b_home = _PersistentLuaBridge(self._make_bounty_env())
+        with patch.object(ba, "ensure_world_scene", return_value={"ok": True}), \
+             patch.object(ba, "invalidate_world_scene_cache", return_value=None), \
+             patch.object(ba.time, "sleep", return_value=None):
+            res_home = ba.run_bounty_steal(
+                b_home, 7001, {},
+                {"bounty_steal": {"target_server_id": 702, "cross_state_only": False, "min_rarity": "D", "min_level": 1}},
+                dry_run=False,
+            )
+            self.assertEqual(res_home.get("reason"), "same_server_forbidden")
+            self.assertEqual(int(b_home.lua.eval("#_G.__calls.cross")), 0)
+            self.assertEqual(int(b_home.lua.eval("#_G.__calls.steals")), 0)
+
+            # 2. Bounty plunder pinned to foreign state 709 with rarity A (color>=3) & min_level=3 -> ONLY crosses 709 and includes Lv3 Purple!
+            res_pin = ba.run_bounty_steal(
+                b_home, 7001, {},
+                {"bounty_steal": {"target_server_id": 709, "min_rarity": "A", "min_level": 3}},
+                dry_run=True,
+            )
+            self.assertTrue(res_pin.get("ok"))
+            self.assertEqual(res_pin.get("target_server"), 709)
+            self.assertEqual(len(res_pin.get("candidates") or []), 3)  # Lv6 Orange + Lv5 Orange + Lv3 Purple
+
+        # 3. Truck raid pinned to specific state (709) + rarity S (quality>=5) + hard block on home state (702)
+        env_t = r"""
+        _G.__truck_log = { attacks = {} }
+        _G.LuaEntry = { Player = { GetCurServerId = function() return 702 end, serverId = 702, gold = 5000 } }
+        local hero1 = { uuid = "h1", heroId = 101 }
+        _G.MarchUtil = { GetFormationPower = function() return 134000000 end }
+        local form1 = { index = 1, uuid = "f1", heroes = { ["h1"] = 1 }, totalSoldierNum = 10000 }
+        local enemies = {
+          { uuid = "home_s5", serverId = 702, quality = 5, power = 5000000, hasReward = true },
+          { uuid = "s705_s5", serverId = 705, quality = 5, power = 5000000, hasReward = true },
+          { uuid = "s709_a4", serverId = 709, quality = 4, power = 5000000, hasReward = true },
+          { uuid = "s709_s5", serverId = 709, quality = 5, power = 8000000, hasReward = true },
+        }
+        _G.DataCenter = {
+          HeroDataManager = { GetHeroByUuid = function() return hero1 end },
+          ArmyManager = { GetSelfMaxPowerSoldier = function() return { armyId = 1001 } end },
+          ArmyFormationDataManager = { GetOneArmyInfoByIndex = function() return form1 end, GetCurSoldierNum = function() return 10000 end },
+          ItemData = { GetItemCount = function() return 0 end },
+          LWTrainDataManager = { SetFilterLocalServer = function() end, TryGetTrainList = function() end, GetEnemyTruckList = function() return enemies end },
+          LWMyStationDataManager = {
+            GetMyTrains = function() return {} end,
+            GetMySpareTrains = function() return {} end,
+            GetDepartureCount = function() return 4, 4 end,
+            GetRobCount = function() return #_G.__truck_log.attacks end,
+            GetDefenceFormationByIndex = function() return form1 end,
+            GetMaxBattlePowerFreeAttackFormation = function() return form1 end,
+            TryAttackTrain = function(self, uuid, sid) table.insert(_G.__truck_log.attacks, { uuid = tostring(uuid), sid = tonumber(sid) }) end,
+          },
+        }
+        """
+        bt = _PersistentLuaBridge(env_t)
+        with patch.object(ba.time, "sleep", return_value=None):
+            # Target state 709 + min_rarity S -> ONLY raids s709_s5 (skips home 702, skips 705, skips 709 Q4)
+            rt = ba.run_trucks(
+                bt, 7002, {},
+                {"trucks": {"attack_enabled": True, "attack_daily_limit": 4, "attack_cross_state_only": False, "attack_target_server_id": 709, "attack_min_rarity": "S"}},
+                dry_run=True,
+            )
+            self.assertEqual([a["uuid"] for a in (rt.get("attacked") or [])], ["s709_s5"])
+            self.assertGreaterEqual(int(rt.get("skipped_same_state") or 0), 1)
+            self.assertGreaterEqual(int(rt.get("skipped_other_state") or 0), 1)
+            self.assertGreaterEqual(int(rt.get("skipped_low_rarity") or 0), 1)
+
+            # Target home state 702 -> HARD BLOCKED (0 attacks!)
+            rt_home = ba.run_trucks(
+                bt, 7002, {},
+                {"trucks": {"attack_enabled": True, "attack_daily_limit": 4, "attack_cross_state_only": False, "attack_target_server_id": 702, "attack_min_rarity": "D"}},
+                dry_run=True,
+            )
+            self.assertEqual(rt_home.get("attacked") or [], [])
+
 
 if __name__ == "__main__":
     unittest.main()

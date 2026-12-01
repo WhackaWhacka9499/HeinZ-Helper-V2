@@ -9504,25 +9504,40 @@ def run_bounty_steal(
     dry_run: bool = False,
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Headlessly sweep ONE foreign state via 64x90 grid and plunder Golden Lv5+ bounties without camera Lookat or home cache bleed."""
-    bs_cfg = cfg.get("bounty_steal") or {}
-    cross_only = bool(bs_cfg.get("cross_state_only", True))
-    only_golden = bool(bs_cfg.get("only_golden", True))
-    min_color = int(bs_cfg.get("min_color", 4))
-    min_level = int(bs_cfg.get("min_level", 5))
+    """Headlessly sweep ONE foreign state via 64x90 grid and plunder matching bounties without camera Lookat or home cache bleed.
+
+    Hard safety invariant: NEVER plunders bounties from the player's own home server of origin.
+    Supports pinning a specific foreign `target_server_id` (0 = auto-rotate matched foreign states),
+    minimum bounty rarity (`min_rarity` D..S / `min_color` 0..4), and minimum bounty level (1..6).
+    """
+    bs_cfg = dict(cfg.get("bounties") or {})
+    bs_cfg.update(cfg.get("bounty_steal") or {})
+    # Hard invariant: NEVER plunder from same-server of origin
+    cross_only = True
+    rarity_to_color = {"D": 0, "C": 1, "B": 2, "A": 3, "S": 4}
+    raw_rarity = str(bs_cfg.get("min_rarity") or "").strip().upper()
+    if raw_rarity in rarity_to_color:
+        min_color = rarity_to_color[raw_rarity]
+        only_golden = min_color >= 4
+    else:
+        only_golden = bool(bs_cfg.get("only_golden", True))
+        min_color = max(0, min(4, int(bs_cfg.get("min_color", 4 if only_golden else 0))))
+    min_level = max(1, min(6, int(bs_cfg.get("min_level", 5))))
     max_steals = int(bs_cfg.get("max_daily_steals", 5))
+    pinned_target_sid = max(0, int(bs_cfg.get("target_server_id", 0) or 0))
 
     with _HZ_BRIDGE_LOCK:
         prev_target_sid = int(_BOUNTY_STEAL_LAST_SID.get(int(pid), 0) or 0)
 
     lua = f"""
 local dryRun = {str(dry_run).lower()}
-local crossOnly = {str(cross_only).lower()}
+local crossOnly = true
 local onlyGolden = {str(only_golden).lower()}
 local minColorCfg = {min_color}
 local minLevel = {min_level}
 local maxStealsCfg = {max_steals}
 local prevTargetSid = {prev_target_sid}
+local pinnedTargetSid = {pinned_target_sid}
 
 local p = LuaEntry and LuaEntry.Player
 local snap = _get_player_snapshot()
@@ -9535,6 +9550,9 @@ local out = {{
   dry_run = dryRun,
   self_server = homeSid,
   target_server = 0,
+  pinned_target_server = pinnedTargetSid,
+  min_color = minColorCfg,
+  min_level = minLevel,
   today_steals = 0,
   max_steals = 0,
   matched_servers = {{}},
@@ -9542,10 +9560,18 @@ local out = {{
   candidates = {{}},
   stolen = {{}},
   skipped_same_state = 0,
+  skipped_other_state = 0,
   skipped_low_tier = 0,
   errors = {{}},
   detail_lines = {{}},
 }}
+
+-- Hard invariant: NEVER plunder own home server of origin
+if pinnedTargetSid > 0 and homeSid > 0 and pinnedTargetSid == homeSid then
+  out.reason = 'same_server_forbidden'
+  table.insert(out.detail_lines, string.format('Plunder blocked: S%d is your home server of origin (same-server plunder is forbidden)', homeSid))
+  return _enc(out)
+end
 
 local dm = DataCenter and DataCenter.ActDispatchTaskDataManager
 if not dm then
@@ -9567,17 +9593,16 @@ if (not dryRun) and out.today_steals >= out.max_steals then
 end
 
 local minGolden = minColorCfg
-if ItemColor and type(ItemColor) == 'table' then
+if minColorCfg >= 4 and ItemColor and type(ItemColor) == 'table' then
   minGolden = tonumber(ItemColor.ORANGE or minColorCfg) or minColorCfg
 end
-if not onlyGolden then minGolden = 0 end
 
--- Collect foreign match servers via pairs() (dm.matchServers is sparse integer-keyed)
+-- Collect foreign match servers via pairs() (dm.matchServers is sparse integer-keyed; ALWAYS exclude homeSid)
 local foreignSids = {{}}
 if type(dm.matchServers) == 'table' then
   for sid, active in pairs(dm.matchServers) do
     local nsid = tonumber(sid) or 0
-    if active and nsid > 0 and (not crossOnly or nsid ~= homeSid) then
+    if active and nsid > 0 and (homeSid <= 0 or nsid ~= homeSid) then
       table.insert(foreignSids, nsid)
     end
   end
@@ -9587,7 +9612,9 @@ out.matched_servers = foreignSids
 
 local lastSid = prevTargetSid > 0 and prevTargetSid or (tonumber(_G.__hzBountyStealLastSid or 0) or 0)
 local targetSid = 0
-if #foreignSids > 0 then
+if pinnedTargetSid > 0 then
+  targetSid = pinnedTargetSid
+elseif #foreignSids > 0 then
   for _, sid in ipairs(foreignSids) do
     if sid > lastSid then
       targetSid = sid
@@ -9632,11 +9659,11 @@ return _enc(out)
     steal_errors: list[str] = list(base_res.get("errors") or [])
     steal_lines: list[str] = list(base_res.get("detail_lines") or [])
 
-    if base_res.get("reason") == "daily_steal_limit_reached":
+    if base_res.get("reason") in ("daily_steal_limit_reached", "same_server_forbidden"):
         base_res["action"] = "none"
         return base_res
 
-    if target_sid > 0:
+    if target_sid > 0 and pinned_target_sid == 0:
         with _HZ_BRIDGE_LOCK:
             _BOUNTY_STEAL_LAST_SID[int(pid)] = target_sid
 
@@ -9657,7 +9684,7 @@ return _enc(out)
                 f"Plundered bounty: uuid={st_item.get('uuid')} S{st_item.get('serverId')} color={st_item.get('color')} lv={st_item.get('level')}"
             )
 
-    if not foreign_sids and cross_only_val:
+    if not foreign_sids and target_sid <= 0:
         base_res["reason"] = "no_foreign_match_servers"
         if not steal_lines:
             steal_lines.append("Plunder skipped: no foreign match servers available")
@@ -9987,21 +10014,22 @@ return _enc({{ok=true, sent=#sectors}})
                     else:
                         empty_ticks = 0
 
-                # Rank isolated type-22 points and plunder (ONLY when not dry_run)
+                # Rank isolated type-22 points and plunder (ONLY when not dry_run; NEVER same-server)
                 collect_lua = (
                     f"local minGolden = {min_golden_val}\n"
                     f"local minLevel = {min_level_val}\n"
-                    f"local crossOnly = {str(cross_only_val).lower()}\n"
+                    f"local crossOnly = true\n"
                     f"local doSteal = {str(not dry_run).lower()}\n"
                     f"local rem = {rem}\n"
                     f"local homeSid = {home_sid}\n"
+                    f"local pinnedTargetSid = {pinned_target_sid}\n"
                 ) + r"""
 local p = LuaEntry and LuaEntry.Player
 local myUid = (p and p.GetUid) and tostring(p:GetUid() or '') or ''
 if homeSid <= 0 and p and p.GetSelfServerId then
   homeSid = tonumber(_safe_call(function() return p:GetSelfServerId() end, 0)) or 0
 end
-local scanned, sameStateCnt, lowTierCnt = 0, 0, 0
+local scanned, sameStateCnt, otherStateCnt, lowTierCnt = 0, 0, 0, 0
 local cands = {}
 local seenCands = {}
 local bucket = _G.__hzForeignBountyPoints or {}
@@ -10029,8 +10057,10 @@ for _, entry in pairs(bucket) do
       local sid = tonumber((info and (info.serverId or info.srcServerId)) or entry.serverId or dmInfo.serverId or 0) or 0
       local sameState = (homeSid > 0 and sid == homeSid) or (sid == 0)
       local samePlayer = (myUid ~= '' and tostring(dmInfo.ownerUid or dmInfo.uid or '') == myUid)
-      if crossOnly and (sameState or samePlayer) then
+      if sameState or samePlayer then
         sameStateCnt = sameStateCnt + 1
+      elseif pinnedTargetSid > 0 and sid ~= pinnedTargetSid then
+        otherStateCnt = otherStateCnt + 1
       else
         local cfgId = tostring(dmInfo.cfgId or dmInfo.missionId or '')
         local row = (LocalController and LocalController.instance and TableName and TableName.LwDispatchTask)
@@ -10230,8 +10260,16 @@ def run_trucks(
     claim_completed = bool(tr_cfg.get("claim_completed", True))
     atk_enabled = bool(tr_cfg.get("attack_enabled", True))
     atk_limit = int(tr_cfg.get("attack_daily_limit", 4))
-    atk_cross_only = bool(tr_cfg.get("attack_cross_state_only", True))
+    # Hard invariant: NEVER attack trucks from same-server of origin
+    atk_cross_only = True
     atk_margin = int(tr_cfg.get("attack_power_margin_below_f1", 20_000_000))
+    atk_target_sid = max(0, int(tr_cfg.get("attack_target_server_id", 0) or 0))
+    truck_rarity_to_q = {"D": 1, "C": 2, "B": 3, "A": 4, "S": 5}
+    raw_tr_rarity = str(tr_cfg.get("attack_min_rarity") or "").strip().upper()
+    if raw_tr_rarity in truck_rarity_to_q:
+        atk_min_quality = truck_rarity_to_q[raw_tr_rarity]
+    else:
+        atk_min_quality = max(1, min(5, int(tr_cfg.get("attack_min_quality", 1) or 1)))
 
     slots_lua = "{" + ",".join(f"{{q={s['quality']},f={s['formation']}}}" for s in slots) + "}"
 
@@ -10413,8 +10451,10 @@ local rerollItems = {str(reroll_items).lower()}
 local rerollDiamonds = {str(reroll_diamonds).lower()}
 local atkEnabled = {str(atk_enabled).lower()}
 local atkLimit = {atk_limit}
-local atkCrossOnly = {str(atk_cross_only).lower()}
+local atkCrossOnly = true
 local atkMargin = {atk_margin}
+local atkTargetSid = {atk_target_sid}
+local atkMinQuality = {atk_min_quality}
 
 local snap = _get_player_snapshot()
 local dismissed = {{}}
@@ -10646,10 +10686,16 @@ end
 
 out.remaining_slots = math.max(0, cfgMax - usedSlotIdx)
 
--- Cross-state Truck Raids (exact 5-arg TryAttackTrain(trainUuid, trainServerId, formation, formationPower, armyId))
+-- Cross-state Truck Raids (exact 5-arg TryAttackTrain; NEVER attacks same-server of origin)
 out.remaining_raids = 0
 out.skipped_no_reward = 0
-if atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
+out.skipped_other_state = 0
+out.skipped_low_rarity = 0
+out.attack_target_server_id = atkTargetSid
+out.attack_min_quality = atkMinQuality
+if atkEnabled and atkTargetSid > 0 and snap.serverId > 0 and atkTargetSid == snap.serverId then
+  table.insert(out.detail_lines, string.format('Truck raid blocked: S%d is your home server of origin (same-server raids forbidden)', snap.serverId))
+elseif atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
   if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end
   local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
   out.enemy_trucks_seen = 0
@@ -10671,8 +10717,12 @@ if atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
       local tPow = tonumber(tr.power or tr.totalPower or tr.formationPower or 0) or 0
       local tQual = tonumber(tr.quality or tr.color or tr.level or 1) or 1
       local noReward = (tr.hasReward == false) or (tr.isRobbed == true) or (tr.completeness ~= nil and (tonumber(tr.completeness) or 0) <= 0)
-      if atkCrossOnly and (tSid <= 0 or (snap.serverId > 0 and tSid == snap.serverId)) then
+      if tSid <= 0 or (snap.serverId > 0 and tSid == snap.serverId) then
         out.skipped_same_state = out.skipped_same_state + 1
+      elseif atkTargetSid > 0 and tSid ~= atkTargetSid then
+        out.skipped_other_state = out.skipped_other_state + 1
+      elseif tQual < atkMinQuality then
+        out.skipped_low_rarity = out.skipped_low_rarity + 1
       elseif noReward then
         out.skipped_no_reward = out.skipped_no_reward + 1
       elseif maxTargetPower <= 0 or tPow <= 0 or tPow > maxTargetPower then
@@ -10753,7 +10803,9 @@ return _enc(out)
             raid_pass_lua = f"""
 local atkLimit = {atk_limit}
 local atkMargin = {atk_margin}
-local atkCrossOnly = {"true" if atk_cross_only else "false"}
+local atkCrossOnly = true
+local atkTargetSid = {atk_target_sid}
+local atkMinQuality = {atk_min_quality}
 local f1PowerBase = {int(res.get("f1_power") or 0)}
 local alreadyAttacked = {{{seen_lua_arr}}}
 local out = {{
@@ -10761,6 +10813,8 @@ local out = {{
   rob_count = 0,
   enemy_trucks_seen = 0,
   skipped_same_state = 0,
+  skipped_other_state = 0,
+  skipped_low_rarity = 0,
   skipped_too_strong = 0,
   skipped_no_reward = 0,
   attacked = {{}},
@@ -10779,6 +10833,7 @@ if p then
   if okS then selfSid = tonumber(sv or 0) or 0 end
 end
 if not st or not td then return _enc(out) end
+if atkTargetSid > 0 and selfSid > 0 and atkTargetSid == selfSid then return _enc(out) end
 out.rob_count = st.GetRobCount and (tonumber(_safe_call(function() return st:GetRobCount() end, 0)) or 0) or 0
 local remAtk = math.max(0, atkLimit - out.rob_count)
 if remAtk <= 0 then return _enc(out) end
@@ -10798,8 +10853,12 @@ for _, tr in pairs(enemies) do
     local tPow = tonumber(tr.power or tr.totalPower or tr.formationPower or 0) or 0
     local tQual = tonumber(tr.quality or tr.color or tr.level or 1) or 1
     local noReward = (tr.hasReward == false) or (tr.isRobbed == true) or (tr.completeness ~= nil and (tonumber(tr.completeness) or 0) <= 0)
-    if atkCrossOnly and (tSid <= 0 or (selfSid > 0 and tSid == selfSid)) then
+    if tSid <= 0 or (selfSid > 0 and tSid == selfSid) then
       out.skipped_same_state = out.skipped_same_state + 1
+    elseif atkTargetSid > 0 and tSid ~= atkTargetSid then
+      out.skipped_other_state = out.skipped_other_state + 1
+    elseif tQual < atkMinQuality then
+      out.skipped_low_rarity = out.skipped_low_rarity + 1
     elseif noReward then
       out.skipped_no_reward = out.skipped_no_reward + 1
     elseif maxTargetPower <= 0 or tPow <= 0 or tPow > maxTargetPower then
@@ -12401,6 +12460,177 @@ return _enc({ ok = true })
     }
 
 
+def _scan_hero_battlefield_chapters(
+    cd: Any,
+    pid: int,
+    camp: int,
+    prefill: bool = True,
+    lock_target: bool = False,
+    safety_ratio: float = 1.05,
+) -> dict[str, Any]:
+    """Scan all selectable Hero Battlefield chapters using post-equip top-5 squad power to find the highest 100%-completable chapter."""
+    scan_lua = (
+        f"local camp = {int(camp)}\n"
+        f"local doPrefill = {'true' if prefill else 'false'}\n"
+        f"local doLock = {'true' if lock_target else 'false'}\n"
+        f"local safetyRatio = {float(safety_ratio):.4f}\n"
+    ) + r"""
+local out = {
+  ok = true,
+  camp = camp,
+  our_power = 0,
+  camp_ch = 0,
+  unlock_ch = 0,
+  cur_target_ch = 0,
+  highest_selectable_ch = 0,
+  best_completable_ch = 0,
+  selected_target_ch = 0,
+  selected_ch_power = 0,
+  selected_ch_levels = 0,
+  power_ratio = 0,
+  can_quick_fight = false,
+  sent_target_lock = false,
+  scanned_chapters = 0,
+}
+local lo = DataCenter and DataCenter.LandingOperationsDataManager
+local hd = DataCenter and DataCenter.HeroDataManager
+if not lo or not lo.data then
+  out.ok = false
+  out.reason = "lo_missing"
+  return _enc(out)
+end
+
+out.can_quick_fight = (lo.IsCanQuickFight and _safe_call(function() return lo:IsCanQuickFight() end, false)) and true or false
+out.cur_target_ch = tonumber(lo.data.GetTargetChapter and lo.data:GetTargetChapter(camp) or 0) or 0
+out.camp_ch = tonumber(lo.data.GetCampChapter and lo.data:GetCampChapter(camp) or 0) or 1
+out.unlock_ch = tonumber(lo.data.GetUnlockChapter and lo.data:GetUnlockChapter(camp) or 0) or out.camp_ch
+
+-- Build the exact top-5 heroes for this camp (now wearing top-5 weapons/armors) and compute post-equip squad power
+local realHeroesByUuid = {}
+local uuids = {}
+local sumHeroPow = 0
+if hd then
+  local selected = {}
+  if doPrefill and hd.GetAllHeroList then
+    for _, h in pairs(hd:GetAllHeroList()) do
+      if type(h) == "table" and tonumber(h.camp or 0) == camp then
+        table.insert(selected, h)
+      end
+    end
+    table.sort(selected, function(a, b)
+      local pa = tonumber((HeroUtils and HeroUtils.GetHeroPower and HeroUtils.GetHeroPower(a)) or a.power or 0) or 0
+      local pb = tonumber((HeroUtils and HeroUtils.GetHeroPower and HeroUtils.GetHeroPower(b)) or b.power or 0) or 0
+      return pa > pb
+    end)
+  else
+    local curH = (lo.GetBattleHeroByCamp and _safe_call(function() return lo:GetBattleHeroByCamp(camp) end, nil)) or {}
+    for i = 1, 5 do
+      if curH[i] then
+        local hu = type(curH[i]) == "table" and curH[i].uuid or curH[i]
+        local hObj = hd.GetHeroByUuid and _safe_call(function() return hd:GetHeroByUuid(hu) end, nil)
+        if type(hObj) == "table" then table.insert(selected, hObj) end
+      end
+    end
+  end
+  for i = 1, math.min(5, #selected) do
+    local h = selected[i]
+    if h and h.uuid then
+      realHeroesByUuid[h.uuid] = h
+      table.insert(uuids, h.uuid)
+      sumHeroPow = sumHeroPow + (tonumber((HeroUtils and HeroUtils.GetHeroPower and HeroUtils.GetHeroPower(h)) or h.power or 0) or 0)
+    end
+  end
+end
+
+local squadPower = 0
+if #uuids > 0 and MarchUtil and MarchUtil.GetFormationPower then
+  local cap = (MarchUtil.GetHeroMaxSoldiers and PveEntrance and PveEntrance.LandingOperation)
+    and (tonumber(_safe_call(function() return MarchUtil.GetHeroMaxSoldiers(uuids, PveEntrance.LandingOperation) end, 0)) or 0) or 0
+  local rawArmy = DataCenter and DataCenter.TowerClimbingManager and _safe_call(function() return DataCenter.TowerClimbingManager:GetSelfArmys(cap) end, nil) or {}
+  local loArmyMap = {}
+  for ak, av in pairs(rawArmy) do
+    local cnt = math.floor(tonumber(av) or 0)
+    if cnt > 0 then loArmyMap[tostring(ak)] = cnt end
+  end
+  local campParam = 0
+  if MarchUtil.GetCampAddParam then
+    campParam = tonumber(_safe_call(function() return MarchUtil.GetCampAddParam(realHeroesByUuid) end, 0)) or 0
+  end
+  local okP, pVal = pcall(function() return MarchUtil.GetFormationPower(realHeroesByUuid, loArmyMap, 1, campParam) end)
+  if okP and tonumber(pVal) and tonumber(pVal) > 0 then
+    squadPower = math.ceil(tonumber(pVal))
+  end
+end
+if squadPower <= 0 and lo.data.GetCampArmyPower then
+  squadPower = math.ceil(tonumber(_safe_call(function() return lo.data:GetCampArmyPower(camp) end, 0)) or 0)
+end
+if squadPower <= 0 then squadPower = math.ceil(sumHeroPow) end
+out.our_power = squadPower
+
+-- Scan all selectable chapters 1..maxValidCh (never exceeding camp_ch or highest existing map to avoid E100172)
+local maps = (lo.GetMapByCamp and _safe_call(function() return lo:GetMapByCamp(camp) end, nil)) or {}
+local maxProbe = math.max(out.camp_ch, 1)
+local highestExisting = 0
+local bestCh = 0
+local bestPow = 0
+local bestLvls = 0
+local firstValidCh = 0
+local firstValidPow = 0
+local firstValidLvls = 0
+
+for chIdx = 1, maxProbe do
+  local m = (lo.GetMapByCamp and _safe_call(function() return lo:GetMapByCamp(camp, chIdx) end, nil)) or maps[chIdx]
+  if type(m) == "table" and type(m.trigger) == "table" and #m.trigger > 0 then
+    out.scanned_chapters = out.scanned_chapters + 1
+    highestExisting = chIdx
+    local chPow = tonumber(m.power or m.fightpower or m.recommendPower or 0) or 0
+    local chLvls = #m.trigger
+    if firstValidCh == 0 then
+      firstValidCh = chIdx
+      firstValidPow = chPow
+      firstValidLvls = chLvls
+    end
+    if chPow <= 0 or (squadPower > 0 and squadPower >= (chPow * safetyRatio)) then
+      bestCh = chIdx
+      bestPow = chPow
+      bestLvls = chLvls
+    end
+  end
+end
+
+if bestCh == 0 then
+  bestCh = firstValidCh > 0 and firstValidCh or math.max(1, math.min(out.camp_ch, highestExisting > 0 and highestExisting or out.camp_ch))
+  bestPow = firstValidPow
+  bestLvls = firstValidLvls
+end
+
+out.highest_selectable_ch = highestExisting > 0 and highestExisting or out.camp_ch
+out.best_completable_ch = bestCh
+
+local finalCh = out.cur_target_ch > 0 and out.cur_target_ch or bestCh
+if out.cur_target_ch > 0 then
+  local curM = (lo.GetMapByCamp and _safe_call(function() return lo:GetMapByCamp(camp, out.cur_target_ch) end, nil)) or maps[out.cur_target_ch]
+  if type(curM) == "table" then
+    bestPow = tonumber(curM.power or curM.fightpower or curM.recommendPower or bestPow) or bestPow
+    bestLvls = type(curM.trigger) == "table" and #curM.trigger or bestLvls
+  end
+end
+
+out.selected_target_ch = finalCh
+out.selected_ch_power = bestPow
+out.selected_ch_levels = bestLvls
+out.power_ratio = (bestPow > 0 and squadPower > 0) and (math.floor((squadPower / bestPow) * 1000) / 1000) or 1.0
+
+if doLock and out.cur_target_ch <= 0 and bestCh > 0 and lo.SendTargetChapter then
+  local okL = pcall(function() lo:SendTargetChapter(camp, bestCh) end)
+  out.sent_target_lock = okL and true or false
+end
+
+return _enc(out)
+"""
+    return _eval_json(cd, pid, scan_lua, timeout=8.0)
+
+
 def run_hero_battlefield(
     cd: Any,
     pid: int,
@@ -12566,38 +12796,43 @@ return _enc(out)
             if dry_run:
                 f_rep["stopped_reason"] = "dry_run_preview"
                 f_rep["top_heroes"] = c_info.get("top_heroes")
+                f_rep["chapter_scan"] = _scan_hero_battlefield_chapters(
+                    cd, pid, camp, prefill=prefill, lock_target=False
+                )
                 faction_results[c_key] = f_rep
                 continue
 
-            # Equip top 5 weapons (slots 1,2) and top 5 armors (slots 3,4) onto this camp's 5 heroes
+            # 1. Equip top 5 weapons (slots 1,2) and top 5 armors (slots 3,4) onto this camp's 5 heroes FIRST
             if has_gear_snapshot:
                 f_rep["gear_equip"] = _equip_breakout_gear_for_camp(cd, pid, camp, prefill=prefill)
 
-            # Ensure Target Chapter is locked in on the server before launching PVE battles
-            # (HeroBattleSetTargetChapter rejects unlockChapter=curCampChapter+1 with E100172;
-            # valid target chapter at start of period is curCampChapter, e.g. 1..curCampChapter).
-            if int(c_info.get("target_chapter") or 0) <= 0:
-                init_ch_lua = (
-                    f"local camp = {camp}\n"
-                ) + r"""
-local lo = DataCenter and DataCenter.LandingOperationsDataManager
-if not lo or not lo.data then return _enc({ ok = false, reason = 'lo_missing' }) end
-local curT = tonumber(lo.data.GetTargetChapter and lo.data:GetTargetChapter(camp) or 0) or 0
-local campCh = tonumber(lo.data.GetCampChapter and lo.data:GetCampChapter(camp) or 0) or 1
-if curT <= 0 and campCh > 0 and lo.SendTargetChapter then
-  pcall(function() lo:SendTargetChapter(camp, campCh) end)
-  return _enc({ ok = true, sent = true, target_ch = campCh })
-end
-return _enc({ ok = true, sent = false, target_ch = curT > 0 and curT or campCh })
-"""
-                init_res = _eval_json(cd, pid, init_ch_lua, timeout=6.0)
-                if init_res.get("sent"):
+            # 2. Scan all selectable chapters with post-equip top-5 squad power to pick highest 100%-completable chapter
+            scan_res: dict[str, Any] = {}
+            need_target_lock = int(c_info.get("target_chapter") or 0) <= 0
+            if has_gear_snapshot or need_target_lock:
+                scan_res = _scan_hero_battlefield_chapters(
+                    cd,
+                    pid,
+                    camp,
+                    prefill=prefill,
+                    lock_target=need_target_lock,
+                    safety_ratio=float(hcfg.get("min_clear_power_ratio", 1.05) or 1.05),
+                )
+                f_rep["chapter_scan"] = scan_res
+                if scan_res.get("sent_target_lock"):
                     time.sleep(0.7)
 
-            for _ in range(max_battles):
+            # 3. Speed-run through Quick Deploy if available (covers full 20-level chapter when Quick Deploy is unlocked)
+            quick_available = bool(use_quick_deploy and scan_res.get("can_quick_fight"))
+            ch_levels = int(scan_res.get("selected_ch_levels") or 0)
+            effective_max_battles = max(max_battles, min(25, ch_levels)) if (quick_available and ch_levels > 0) else max_battles
+
+            for _ in range(effective_max_battles):
                 step_lua = (
                     f"local camp = {camp}\n"
                     f"local doPrefill = {'true' if prefill else 'false'}\n"
+                    f"local useQuickDeploy = {'true' if use_quick_deploy else 'false'}\n"
+                    f"local scannedBestCh = {int(scan_res.get('selected_target_ch') or 0)}\n"
                 ) + r"""
 local out = { ok = true, sent = false, reason = "" }
 local lo = DataCenter and DataCenter.LandingOperationsDataManager
@@ -12758,7 +12993,7 @@ local curUnlockLev = lo and lo.data and lo.data.curUnlockLev and tonumber(lo.dat
 local curCampLvl = tonumber(lo.data.GetCampLevel and lo.data:GetCampLevel(camp) or 0) or 0
 local campCh = tonumber(lo.data.GetCampChapter and lo.data:GetCampChapter(camp) or 0) or 1
 local curCh = tonumber(lo.data.GetTargetChapter and lo.data:GetTargetChapter(camp) or 0) or 0
-local targetCh = curCh > 0 and curCh or math.max(campCh, 1)
+local targetCh = curCh > 0 and curCh or (scannedBestCh > 0 and scannedBestCh or math.max(campCh, 1))
 
 local maps = (lo.GetMapByCamp and lo:GetMapByCamp(camp)) or {}
 local pltMgr = PveLevelTemplateManager or (DataCenter and DataCenter.PveLevelTemplateManager)
@@ -12807,10 +13042,11 @@ if DataCenter and DataCenter.OverlordManager and FormationSetting and FormationS
   local okO, rawO = pcall(function() return DataCenter.OverlordManager:GetSettingUUID(FormationSetting.LandingOperation, camp) end)
   if okO and rawO then oUuidNum = tonumber(rawO) or 0 end
 end
-local canQuick = (lo.IsCanQuickFight and _safe_call(function() return lo:IsCanQuickFight() end, false)) and true or false
+local canQuick = (useQuickDeploy and lo.IsCanQuickFight and _safe_call(function() return lo:IsCanQuickFight() end, false)) and true or false
 
 local okSend, errSend = pcall(function()
   if lo.SetSelectCamp then lo:SetSelectCamp(camp) end
+  if canQuick and lo.SetAuToState then pcall(function() lo:SetAuToState(true) end) end
   if lo.SendTargetChapter and targetCh > 0 and curCh <= 0 then
     pcall(function() lo:SendTargetChapter(camp, targetCh) end)
   end
@@ -23984,6 +24220,478 @@ TASK_HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
     "standalone_npc": _with_task_telemetry("standalone_npc")(run_standalone_npc_step),
     "saga_boss": _with_task_telemetry("saga_boss")(run_saga_kill_step),
 }
+
+
+def inspect_account_completion_status(
+    cd: Any,
+    pid: int,
+    include_seasonal: bool = True,
+) -> dict[str, Any]:
+    """Read-only live snapshot of what daily, seasonal, and max-claim activities are done vs pending for this account."""
+    from datetime import datetime, timedelta, timezone
+
+    tz_utc2 = timezone(timedelta(hours=-2))
+    now_dt = datetime.now(tz_utc2)
+    game_day_utc2 = now_dt.strftime("%Y-%m-%d")
+    next_reset = (now_dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    reset_in_sec = max(0, int((next_reset - now_dt).total_seconds()))
+
+    probe_lua = r"""
+local out = {
+  ok = true,
+  uid = "",
+  player_name = "",
+  server_id = 0,
+  daily_tasks_claimable = 0,
+  daily_boxes_claimable = 0,
+  achievements_claimable = 0,
+  chapter_tasks_claimable = 0,
+  vip_points_claimable = 0,
+  vip_daily_claimable = 0,
+  store_free_claimable = 0,
+  mail_claimable = 0,
+  alliance_tech_left = 0,
+  alliance_gifts_claimable = 0,
+  alliance_red_packets = 0,
+  bounty_steals_used = 0,
+  bounty_steals_max = 5,
+  trucks_sent = 0,
+  trucks_max = 4,
+  trucks_raided = 0,
+  trucks_raid_max = 4,
+  hb_open = false,
+  hb_camps_unlocked = 0,
+  hb_camps_can_fight = 0,
+  hb_camps_done = 0,
+  hb_can_quick = false,
+  radar_pending = 0,
+  recruit_free = 0,
+  arena_free_left = 0,
+  fp_claimable = 0,
+}
+
+local p = LuaEntry and LuaEntry.Player
+if p then
+  out.uid = tostring((p.GetUid and _safe_call(function() return p:GetUid() end, "")) or p.uid or "")
+  out.player_name = tostring((p.GetName and _safe_call(function() return p:GetName() end, "")) or p.name or "")
+  out.server_id = tonumber((p.GetSelfServerId and _safe_call(function() return p:GetSelfServerId() end, 0))
+    or (p.GetCurServerId and _safe_call(function() return p:GetCurServerId() end, 0)) or p.serverId or 0) or 0
+end
+
+local dc = DataCenter
+if not dc then return _enc(out) end
+
+-- 1. Daily Tasks, Boxes, Achievements, Chapter Tasks
+pcall(function()
+  local tm = dc.TaskDataManager
+  if tm then
+    local dt = (tm.GetDailyTaskList and _safe_call(function() return tm:GetDailyTaskList() end, nil)) or tm.dailyTasks or {}
+    if type(dt) == "table" then
+      for _, t in pairs(dt) do
+        if type(t) == "table" and tonumber(t.state or t.status or 0) == 1 then
+          out.daily_tasks_claimable = out.daily_tasks_claimable + 1
+        end
+      end
+    end
+    local db = (tm.GetDailyBoxList and _safe_call(function() return tm:GetDailyBoxList() end, nil)) or tm.dailyBoxes or {}
+    if type(db) == "table" then
+      for _, b in pairs(db) do
+        if type(b) == "table" and tonumber(b.state or b.status or 0) == 1 then
+          out.daily_boxes_claimable = out.daily_boxes_claimable + 1
+        end
+      end
+    end
+    local ach = (tm.GetAchievementList and _safe_call(function() return tm:GetAchievementList() end, nil)) or tm.achievements or {}
+    if type(ach) == "table" then
+      for _, a in pairs(ach) do
+        if type(a) == "table" and tonumber(a.state or a.status or 0) == 1 then
+          out.achievements_claimable = out.achievements_claimable + 1
+        end
+      end
+    end
+    local ch = (tm.GetChapterTaskList and _safe_call(function() return tm:GetChapterTaskList() end, nil)) or {}
+    if type(ch) == "table" then
+      for _, c in pairs(ch) do
+        if type(c) == "table" and tonumber(c.state or c.status or 0) == 1 then
+          out.chapter_tasks_claimable = out.chapter_tasks_claimable + 1
+        end
+      end
+    end
+  end
+end)
+
+-- 2. VIP & Store Freebies
+pcall(function()
+  local vm = dc.VipDataManager or dc.VIPDataManager
+  if vm then
+    if vm.CanGetDailyVipPoint and _safe_call(function() return vm:CanGetDailyVipPoint() end, false) then
+      out.vip_points_claimable = 1
+    elseif vm.IsCanGetDailyPoint and _safe_call(function() return vm:IsCanGetDailyPoint() end, false) then
+      out.vip_points_claimable = 1
+    end
+    if vm.CanGetDailyFreeReward and _safe_call(function() return vm:CanGetDailyFreeReward() end, false) then
+      out.vip_daily_claimable = 1
+    elseif vm.IsCanGetFreeGift and _safe_call(function() return vm:IsCanGetFreeGift() end, false) then
+      out.vip_daily_claimable = 1
+    end
+  end
+  local gm = dc.GiftBagDataManager or dc.RechargeDataManager
+  if gm and gm.GetFreeGiftCount then
+    out.store_free_claimable = tonumber(_safe_call(function() return gm:GetFreeGiftCount() end, 0)) or 0
+  end
+end)
+
+-- 3. Mail Claims
+pcall(function()
+  local mm = dc.MailDataManager
+  if mm then
+    local list = (mm.GetAllMailList and _safe_call(function() return mm:GetAllMailList() end, nil)) or mm.mailList or mm.allMails or {}
+    if type(list) == "table" then
+      for _, m in pairs(list) do
+        if type(m) == "table" then
+          local hasRew = (m.hasReward == true) or (type(m.rewards) == "table" and next(m.rewards) ~= nil) or (tonumber(m.rewardStatus or 0) == 1)
+          local claimed = (m.isGetReward == true) or (m.rewarded == true) or (tonumber(m.rewardStatus or 0) == 2)
+          if hasRew and not claimed then
+            out.mail_claimable = out.mail_claimable + 1
+          end
+        end
+      end
+    end
+  end
+end)
+
+-- 4. Alliance Daily (Tech Donations + Gifts + Red Packets)
+pcall(function()
+  local at = dc.AllianceTechDataManager or dc.AllianceScienceManager
+  if at then
+    local cnt = (at.GetDonateCount and _safe_call(function() return at:GetDonateCount() end, nil)) or at.donateCount or at.leftDonateCount
+    if cnt ~= nil then out.alliance_tech_left = math.max(0, tonumber(cnt) or 0) end
+  end
+  local ag = dc.AllianceGiftDataManager or dc.AllianceManager
+  if ag then
+    local gList = (ag.GetGiftList and _safe_call(function() return ag:GetGiftList() end, nil)) or ag.giftList or {}
+    if type(gList) == "table" then
+      for _, g in pairs(gList) do
+        if type(g) == "table" and not g.isClaimed and tonumber(g.state or 0) ~= 2 then
+          out.alliance_gifts_claimable = out.alliance_gifts_claimable + 1
+        end
+      end
+    end
+  end
+  local rp = dc.RedPacketDataManager or dc.AllianceRedPacketManager
+  if rp and rp.GetCanGrabCount then
+    out.alliance_red_packets = tonumber(_safe_call(function() return rp:GetCanGrabCount() end, 0)) or 0
+  end
+end)
+
+-- 5. Bounty Plunder
+pcall(function()
+  local dm = dc.ActDispatchTaskDataManager
+  if dm then
+    out.bounty_steals_used = tonumber((dm.GetTodayStealNum and _safe_call(function() return dm:GetTodayStealNum() end, 0)) or 0) or 0
+    if dm.GetDispatchSetting then
+      out.bounty_steals_max = tonumber(_safe_call(function() return dm:GetDispatchSetting("steal_count") end, 5)) or 5
+    end
+  end
+end)
+
+-- 6. Intercity Trade Trucks
+pcall(function()
+  local st = dc.LWMyStationDataManager
+  if st then
+    if st.GetDepartureCount then
+      local okD, d1, d2 = pcall(function() return st:GetDepartureCount() end)
+      if okD then
+        out.trucks_sent = tonumber(d1 or 0) or 0
+        if tonumber(d2 or 0) and tonumber(d2) > 0 then out.trucks_max = tonumber(d2) end
+      end
+    end
+    out.trucks_raided = tonumber((st.GetRobCount and _safe_call(function() return st:GetRobCount() end, 0)) or 0) or 0
+  end
+end)
+
+-- 7. Hero Battlefield
+pcall(function()
+  local lo = dc.LandingOperationsDataManager
+  if lo and lo.data then
+    out.hb_open = (lo.IsOpen and _safe_call(function() return lo:IsOpen() end, false)) and true or false
+    out.hb_can_quick = (lo.IsCanQuickFight and _safe_call(function() return lo:IsCanQuickFight() end, false)) and true or false
+    for camp = 1, 3 do
+      local unl = (lo.IsCampUnlock and _safe_call(function() return lo:IsCampUnlock(camp) end, false)) and true or false
+      if unl then
+        out.hb_camps_unlocked = out.hb_camps_unlocked + 1
+        local canF = (lo.IsCampCanFight and _safe_call(function() return lo:IsCampCanFight(camp) end, false)) and true or false
+        local failed = (lo.IsCampFailedThisPeriod and _safe_call(function() return lo:IsCampFailedThisPeriod(camp) end, false)) and true or false
+        if canF and not failed then
+          out.hb_camps_can_fight = out.hb_camps_can_fight + 1
+        else
+          out.hb_camps_done = out.hb_camps_done + 1
+        end
+      end
+    end
+  end
+end)
+
+-- 8. Radar Missions
+pcall(function()
+  local rm = dc.RadarDataManager or dc.RadarManager
+  if rm then
+    local evs = (rm.GetAllEvents and _safe_call(function() return rm:GetAllEvents() end, nil)) or rm.events or rm.eventList or {}
+    if type(evs) == "table" then
+      for _, ev in pairs(evs) do
+        if type(ev) == "table" and tonumber(ev.state or ev.status or 0) <= 2 then
+          out.radar_pending = out.radar_pending + 1
+        end
+      end
+    end
+  end
+end)
+
+-- 9. Hero Recruitment (Free draws)
+pcall(function()
+  local rec = dc.RecruitDataManager or dc.HeroRecruitManager
+  if rec then
+    if rec.GetFreeRecruitCount then
+      out.recruit_free = tonumber(_safe_call(function() return rec:GetFreeRecruitCount() end, 0)) or 0
+    elseif rec.HasFreeRecruit and _safe_call(function() return rec:HasFreeRecruit() end, false) then
+      out.recruit_free = 1
+    end
+  end
+end)
+
+-- 10. Arena Daily Free Attempts
+pcall(function()
+  local ar = dc.ArenaDataManager or dc.PeakArenaDataManager
+  if ar then
+    local left = (ar.GetLeftFreeChallengeCount and _safe_call(function() return ar:GetLeftFreeChallengeCount() end, nil))
+      or (ar.GetFreeChallengeCount and _safe_call(function() return ar:GetFreeChallengeCount() end, nil))
+      or ar.freeCount
+    if left ~= nil then out.arena_free_left = math.max(0, tonumber(left) or 0) end
+  end
+end)
+
+-- 11. Full Preparedness Claimable Boxes
+pcall(function()
+  local fp = dc.ActPersonalArmsDataManager or dc.PersonalArmsDataManager
+  if fp and fp.GetCanClaimBoxCount then
+    out.fp_claimable = tonumber(_safe_call(function() return fp:GetCanClaimBoxCount() end, 0)) or 0
+  end
+end)
+
+return _enc(out)
+"""
+    raw = _eval_json(cd, pid, probe_lua, timeout=8.0)
+    if not raw.get("ok"):
+        return {
+            "ok": False,
+            "error": raw.get("error") or "account_completion_probe_failed",
+            "game_day_utc2": game_day_utc2,
+            "reset_in_sec": reset_in_sec,
+            "items": [],
+        }
+
+    seasonal_claimable = 0
+    seasonal_badge = ""
+    if include_seasonal:
+        try:
+            s_res = inspect_seasonal_state(cd, pid)
+            if isinstance(s_res, dict) and s_res.get("ok"):
+                seasonal_claimable = int(s_res.get("total_claimable") or 0)
+                seasonal_badge = str((s_res.get("season_profile") or {}).get("badge_text") or "")
+        except Exception:
+            pass
+
+    daily_rem = (
+        int(raw.get("daily_tasks_claimable") or 0)
+        + int(raw.get("daily_boxes_claimable") or 0)
+        + int(raw.get("achievements_claimable") or 0)
+        + int(raw.get("chapter_tasks_claimable") or 0)
+    )
+    vip_rem = (
+        int(raw.get("vip_points_claimable") or 0)
+        + int(raw.get("vip_daily_claimable") or 0)
+        + int(raw.get("store_free_claimable") or 0)
+    )
+    mail_rem = int(raw.get("mail_claimable") or 0)
+    alliance_rem = (
+        int(raw.get("alliance_tech_left") or 0)
+        + int(raw.get("alliance_gifts_claimable") or 0)
+        + int(raw.get("alliance_red_packets") or 0)
+    )
+    b_used = int(raw.get("bounty_steals_used") or 0)
+    b_max = max(1, int(raw.get("bounty_steals_max") or 5))
+    b_rem = max(0, b_max - b_used)
+
+    t_sent = int(raw.get("trucks_sent") or 0)
+    t_max = max(1, int(raw.get("trucks_max") or 4))
+    t_raid = int(raw.get("trucks_raided") or 0)
+    t_rmax = max(1, int(raw.get("trucks_raid_max") or 4))
+    t_rem = max(0, t_max - t_sent) + max(0, t_rmax - t_raid)
+
+    hb_open = bool(raw.get("hb_open"))
+    hb_unl = int(raw.get("hb_camps_unlocked") or 0)
+    hb_can = int(raw.get("hb_camps_can_fight") or 0)
+    hb_done = int(raw.get("hb_camps_done") or 0)
+    hb_status = "closed" if not hb_open else ("done" if hb_can == 0 else "pending")
+
+    radar_rem = int(raw.get("radar_pending") or 0)
+    recruit_rem = int(raw.get("recruit_free") or 0)
+    arena_rem = int(raw.get("arena_free_left") or 0)
+    fp_rem = int(raw.get("fp_claimable") or 0)
+
+    items: list[dict[str, Any]] = [
+        {
+            "key": "seasonal_dailies",
+            "label": "Seasonal Claims",
+            "status": "done" if seasonal_claimable == 0 else "pending",
+            "auto_skip_when_done": True,
+            "remaining": seasonal_claimable,
+            "completed": 1 if seasonal_claimable == 0 else 0,
+            "total": 1,
+            "detail": (
+                f"All free seasonal claims collected ({seasonal_badge})"
+                if seasonal_claimable == 0 and seasonal_badge
+                else ("All free seasonal claims collected" if seasonal_claimable == 0 else f"{seasonal_claimable} free seasonal claim(s) ready")
+            ),
+        },
+        {
+            "key": "daily_claims",
+            "label": "Daily & Max Claims",
+            "status": "done" if daily_rem == 0 else "pending",
+            "auto_skip_when_done": True,
+            "remaining": daily_rem,
+            "completed": 1 if daily_rem == 0 else 0,
+            "total": 1,
+            "detail": "0 pending daily/chapter/achievement claims" if daily_rem == 0 else f"{daily_rem} claim(s) ready (tasks={raw.get('daily_tasks_claimable', 0)}, chests={raw.get('daily_boxes_claimable', 0)})",
+        },
+        {
+            "key": "vip_store_rewards",
+            "label": "VIP & Store Freebies",
+            "status": "done" if vip_rem == 0 else "pending",
+            "auto_skip_when_done": True,
+            "remaining": vip_rem,
+            "completed": 1 if vip_rem == 0 else 0,
+            "total": 1,
+            "detail": "VIP points & free store packs claimed" if vip_rem == 0 else f"{vip_rem} free VIP/store claim(s) ready",
+        },
+        {
+            "key": "mail_claims",
+            "label": "Mail Rewards",
+            "status": "done" if mail_rem == 0 else "pending",
+            "auto_skip_when_done": False,
+            "remaining": mail_rem,
+            "completed": 1 if mail_rem == 0 else 0,
+            "total": 1,
+            "detail": "No unclaimed reward mails" if mail_rem == 0 else f"{mail_rem} reward mail(s) waiting",
+        },
+        {
+            "key": "bounty_steal",
+            "label": "Bounty Plunder",
+            "status": "done" if b_rem == 0 else "pending",
+            "auto_skip_when_done": True,
+            "remaining": b_rem,
+            "completed": b_used,
+            "total": b_max,
+            "detail": f"{b_used}/{b_max} daily steals used",
+        },
+        {
+            "key": "trucks",
+            "label": "Trade Trucks",
+            "status": "done" if t_rem == 0 else "pending",
+            "auto_skip_when_done": True,
+            "remaining": t_rem,
+            "completed": t_sent + t_raid,
+            "total": t_max + t_rmax,
+            "detail": f"Sent {t_sent}/{t_max} | Raided {t_raid}/{t_rmax}",
+        },
+        {
+            "key": "hero_battlefield",
+            "label": "Hero Battlefield",
+            "status": hb_status,
+            "auto_skip_when_done": True,
+            "remaining": hb_can if hb_open else 0,
+            "completed": hb_done,
+            "total": max(1, hb_unl),
+            "detail": (
+                "Event closed"
+                if not hb_open
+                else (
+                    f"{hb_done}/{hb_unl} factions settled for period"
+                    if hb_can == 0
+                    else f"{hb_can}/{hb_unl} faction(s) ready (Quick Deploy: {'ON' if raw.get('hb_can_quick') else 'OFF'})"
+                )
+            ),
+        },
+        {
+            "key": "full_preparedness",
+            "label": "Full Preparedness",
+            "status": "done" if fp_rem == 0 else "pending",
+            "auto_skip_when_done": False,
+            "remaining": fp_rem,
+            "completed": 1 if fp_rem == 0 else 0,
+            "total": 1,
+            "detail": "0 unclaimed phase boxes" if fp_rem == 0 else f"{fp_rem} phase box(es) ready",
+        },
+        {
+            "key": "alliance_daily",
+            "label": "Alliance Daily",
+            "status": "done" if alliance_rem == 0 else "pending",
+            "auto_skip_when_done": False,
+            "remaining": alliance_rem,
+            "completed": 1 if alliance_rem == 0 else 0,
+            "total": 1,
+            "detail": "0 pending donations/gifts" if alliance_rem == 0 else f"Tech left={raw.get('alliance_tech_left', 0)}, gifts={raw.get('alliance_gifts_claimable', 0)}",
+        },
+        {
+            "key": "radar_events",
+            "label": "Radar Missions",
+            "status": "done" if radar_rem == 0 else "pending",
+            "auto_skip_when_done": False,
+            "remaining": radar_rem,
+            "completed": 1 if radar_rem == 0 else 0,
+            "total": 1,
+            "detail": "Radar map clear" if radar_rem == 0 else f"{radar_rem} radar event(s) active",
+        },
+        {
+            "key": "hero_recruit",
+            "label": "Hero Recruitment",
+            "status": "done" if recruit_rem == 0 else "pending",
+            "auto_skip_when_done": True,
+            "remaining": recruit_rem,
+            "completed": 1 if recruit_rem == 0 else 0,
+            "total": 1,
+            "detail": "Free daily draws claimed" if recruit_rem == 0 else f"{recruit_rem} free draw(s) available",
+        },
+        {
+            "key": "arena_daily",
+            "label": "Arena Daily",
+            "status": "done" if arena_rem == 0 else "pending",
+            "auto_skip_when_done": True,
+            "remaining": arena_rem,
+            "completed": 1 if arena_rem == 0 else 0,
+            "total": 1,
+            "detail": "Free daily attempts used" if arena_rem == 0 else f"{arena_rem} free attempt(s) left",
+        },
+    ]
+
+    done_count = sum(1 for it in items if it["status"] == "done")
+    pending_count = sum(1 for it in items if it["status"] == "pending")
+    closed_count = sum(1 for it in items if it["status"] == "closed")
+
+    return {
+        "ok": True,
+        "uid": str(raw.get("uid") or ""),
+        "player_name": str(raw.get("player_name") or ""),
+        "server_id": int(raw.get("server_id") or 0),
+        "season_badge": seasonal_badge,
+        "game_day_utc2": game_day_utc2,
+        "reset_in_sec": reset_in_sec,
+        "done_count": done_count,
+        "pending_count": pending_count,
+        "closed_count": closed_count,
+        "total_items": len(items),
+        "items": items,
+    }
 
 
 def _cli_main() -> int:

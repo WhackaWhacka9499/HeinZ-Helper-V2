@@ -31,7 +31,159 @@ DATA_DIR = Path(os.environ["HEINZ_DATA_DIR"]) if os.environ.get("HEINZ_DATA_DIR"
 CONFIG_PATH = DATA_DIR / "bot config.json"
 STATUS_PATH = DATA_DIR / "bot status.json"
 STAGE_STATE_PATH = DATA_DIR / "bot_stage_state.json"
+ACCOUNT_COMPLETION_PATH = DATA_DIR / "account completion state.json"
 STOP_FLAG_PATH = DATA_DIR / "bot stop.flag"
+
+_DAILY_CAPPED_AUTOSKIP_TASKS: frozenset[str] = frozenset({
+    "daily_claims",
+    "vip_store_rewards",
+    "seasonal_dailies",
+    "bounty_steal",
+    "trucks",
+    "hero_battlefield",
+    "arena_daily",
+    "hero_recruit",
+})
+_ACCOUNT_COMPLETION_LOCK = threading.Lock()
+
+
+def _utc2_game_day(now_ts: float | None = None) -> tuple[str, int]:
+    """Return (YYYY-MM-DD, seconds_until_reset) for Last Z's UTC-2 daily reset clock."""
+    tz_utc2 = timezone(timedelta(hours=-2))
+    dt = datetime.fromtimestamp(now_ts if now_ts is not None else time.time(), tz=tz_utc2)
+    next_reset = (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return dt.strftime("%Y-%m-%d"), max(0, int((next_reset - dt).total_seconds()))
+
+
+def load_account_completion_state(path: Path | None = None) -> dict[str, Any]:
+    target = Path(path) if path is not None else ACCOUNT_COMPLETION_PATH
+    if not target.is_file():
+        return {"accounts": {}}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("accounts"), dict):
+            return data
+    except Exception:
+        pass
+    return {"accounts": {}}
+
+
+def save_account_completion_state(state: dict[str, Any], path: Path | None = None) -> None:
+    target = Path(path) if path is not None else ACCOUNT_COMPLETION_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    with _ACCOUNT_COMPLETION_LOCK:
+        tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)
+
+
+def is_task_completed_today(
+    account_key: str,
+    tname: str,
+    now_ts: float | None = None,
+    path: Path | None = None,
+) -> tuple[bool, str]:
+    """Check whether a daily-capped task is already confirmed DONE for the current UTC-2 game day."""
+    if tname not in _DAILY_CAPPED_AUTOSKIP_TASKS:
+        return False, ""
+    day_key, _ = _utc2_game_day(now_ts)
+    st = load_account_completion_state(path)
+    acct = (st.get("accounts") or {}).get(str(account_key or "").strip().lower())
+    if not isinstance(acct, dict) or acct.get("game_day_utc2") != day_key:
+        return False, ""
+    entry = (acct.get("tasks") or {}).get(tname)
+    if isinstance(entry, dict) and entry.get("done") is True:
+        return True, str(entry.get("detail") or f"Completed today ({day_key} UTC-2)")
+    return False, ""
+
+
+def _infer_task_done_today(tname: str, res: dict[str, Any]) -> tuple[bool, str]:
+    """Determine from a real task result whether a daily-capped task has reached 100% completion for today."""
+    if not isinstance(res, dict) or not res.get("ok"):
+        return False, ""
+    if tname == "bounty_steal":
+        used = int(res.get("today_steals") or 0) + len(res.get("stolen") or [])
+        mx = max(1, int(res.get("max_steals") or 5))
+        if used >= mx or res.get("reason") == "daily_steal_limit_reached":
+            return True, f"{min(used, mx)}/{mx} daily steals used"
+        return False, ""
+    if tname == "trucks":
+        rem_slots = int(res.get("remaining_slots") if res.get("remaining_slots") is not None else 1)
+        rem_raids = int(res.get("remaining_raids") if res.get("remaining_raids") is not None else 1)
+        if rem_slots <= 0 and rem_raids <= 0:
+            return True, f"Sent {res.get('departure_count', 0)}/{res.get('max_daily_sends', 4)} | Raids complete"
+        return False, ""
+    if tname == "hero_battlefield":
+        if res.get("reason") == "hero_battlefield_closed":
+            return True, "Event closed"
+        facs = res.get("factions") or {}
+        if isinstance(facs, dict) and len(facs) > 0:
+            settled_reasons = {"faction_locked", "already_failed_this_period", "cannot_fight", "chapter_complete", "defeat_period_failed"}
+            if all(str((f or {}).get("stopped_reason") or "") in settled_reasons for f in facs.values()):
+                return True, "All unlocked Hero Battlefield factions settled"
+        return False, ""
+    if tname == "daily_claims":
+        if str(res.get("action") or "") == "none" and int(res.get("total_claimed") or 0) == 0:
+            return True, "All daily/achievement/chapter claims collected"
+        return False, ""
+    if tname == "vip_store_rewards":
+        if str(res.get("action") or "") in ("none", "claimed", "completed") and not (res.get("errors") or []):
+            return True, "VIP & store freebies claimed"
+        return False, ""
+    if tname == "seasonal_dailies":
+        rem = int(res.get("remaining_claimable") or 0)
+        if rem == 0 and not (res.get("errors") or []):
+            return True, "All free seasonal claims collected"
+        return False, ""
+    if tname in ("arena_daily", "hero_recruit"):
+        if str(res.get("action") or "") == "none" or res.get("reason") in ("no_free_attempts", "no_free_recruit"):
+            return True, "Daily free quota completed"
+        return False, ""
+    return False, ""
+
+
+def record_task_completion_from_result(
+    account_key: str,
+    tname: str,
+    res: dict[str, Any],
+    now_ts: float | None = None,
+    path: Path | None = None,
+) -> bool:
+    """Persist per-account UTC-2 daily completion state when a daily-capped task finishes for the day."""
+    if tname not in _DAILY_CAPPED_AUTOSKIP_TASKS:
+        return False
+    done, detail = _infer_task_done_today(tname, res)
+    if not done:
+        return False
+    day_key, _ = _utc2_game_day(now_ts)
+    acct_id = str(account_key or "").strip().lower()
+    if not acct_id:
+        return False
+    st = load_account_completion_state(path)
+    accts = st.setdefault("accounts", {})
+    acct = accts.get(acct_id)
+    if not isinstance(acct, dict) or acct.get("game_day_utc2") != day_key:
+        acct = {"game_day_utc2": day_key, "tasks": {}}
+        accts[acct_id] = acct
+    acct.setdefault("tasks", {})[tname] = {
+        "done": True,
+        "detail": detail,
+        "completed_at": datetime.fromtimestamp(now_ts if now_ts is not None else time.time(), tz=timezone.utc).isoformat(),
+    }
+    save_account_completion_state(st, path)
+    return True
+
+
+def reset_account_completion_for_day(account_key: str | None = None, path: Path | None = None) -> dict[str, Any]:
+    """Clear persisted UTC-2 daily completion locks for one account or all accounts."""
+    st = load_account_completion_state(path)
+    accts = st.setdefault("accounts", {})
+    if account_key:
+        accts.pop(str(account_key).strip().lower(), None)
+    else:
+        accts.clear()
+    save_account_completion_state(st, path)
+    return {"ok": True, "cleared": str(account_key or "all")}
 PID_FILE_PATH = DATA_DIR / "bot daemon.pid"
 LOG_PATH = DATA_DIR / "logs" / "multi_client_bot.log"
 
@@ -287,9 +439,9 @@ def _build_default_config() -> dict[str, Any]:
         "treasure_helicopter": {"march_to_dig": True, "auto_claim_chat_treasures": True, "jitter_min_ms": 110, "jitter_max_ms": 240, "burst_clicks": 6, "lead_window_seconds": 2.0},
         "full_preparedness": {"execute_tasks": True, "claim_boxes": True, "claim_daily_quests": True, "claim_daily_chests": True},
         "furylord": {"exact_hour": 3, "exact_minute": 0, "window_minutes": 20, "max_attacks": 4, "formation_index": 1, "prefer_rally": True, "claim_rewards": True},
-        "bounties": {"only_golden": True, "lock_orange": True, "help_allies_golden": True, "plunder_bounties": True, "min_color": 4, "use_free": True, "use_tickets": True, "use_diamonds": False, "stop_when_no_free_or_ticket": True, "claim_completed": True, "max_refreshes_per_cycle": 8, "cross_state_only": True, "min_level": 5, "max_daily_steals": 5, "max_servers_scan": 16},
-        "bounty_steal": {"cross_state_only": True, "only_golden": True, "min_color": 4, "min_level": 5, "max_daily_steals": 5, "max_servers_scan": 16},
-        "trucks": {"daily_sends": 4, "slots": [{"quality": 5, "formation": i} for i in (1, 2, 3, 4)], "reroll_with_items": True, "reroll_with_diamonds": False, "max_rerolls_per_truck": 6, "claim_completed": True, "attack_enabled": True, "attack_daily_limit": 4, "attack_cross_state_only": True, "attack_power_margin_below_f1": 20000000},
+        "bounties": {"only_golden": True, "lock_orange": True, "help_allies_golden": True, "plunder_bounties": True, "target_server_id": 0, "min_rarity": "S", "min_color": 4, "use_free": True, "use_tickets": True, "use_diamonds": False, "stop_when_no_free_or_ticket": True, "claim_completed": True, "max_refreshes_per_cycle": 8, "cross_state_only": True, "min_level": 5, "max_daily_steals": 5, "max_servers_scan": 16},
+        "bounty_steal": {"cross_state_only": True, "only_golden": True, "target_server_id": 0, "min_rarity": "S", "min_color": 4, "min_level": 5, "max_daily_steals": 5, "max_servers_scan": 16},
+        "trucks": {"daily_sends": 4, "slots": [{"quality": 5, "formation": i} for i in (1, 2, 3, 4)], "reroll_with_items": True, "reroll_with_diamonds": False, "max_rerolls_per_truck": 6, "claim_completed": True, "attack_enabled": True, "attack_daily_limit": 4, "attack_cross_state_only": True, "attack_target_server_id": 0, "attack_min_rarity": "D", "attack_min_quality": 1, "attack_power_margin_below_f1": 20000000},
         "mining_event": {"weekdays": [0, 1], "mine_type": 2, "mine_reward": "xp", "mine_level": 7, "skip_occupied_players": True, "claim_finished": True, "max_refreshes": 3},
         "vip_store_rewards": {"claim_vip_points": True, "claim_vip_daily_freebie": True, "claim_store_vip_tab_free": True, "claim_weekly_gift_freebie": True},
         "area_exploration": {"claim_hangup_rewards": True, "auto_jump": True, "auto_battle": True, "auto_skip_battle": True, "max_battles_per_cycle": 5, "stop_on_fail": True},
@@ -1660,12 +1812,30 @@ def run_client_stage_machine(
             task_idx += 1
             t_title = tname.replace("_", " ").title()
             t_start = time.time()
-            try:
-                res = _invoke_stage_task(ba, cd, pid, snap, ccfg, tname, dry_run=dry_run, shared_ctx=shared_ctx)
-                if not isinstance(res, dict):
-                    res = {"ok": True, "task": tname, "result": res}
-            except Exception as exc:
-                res = {"ok": False, "task": tname, "error": str(exc)}
+            # Anti-repeat daily guard: skip daily-capped tasks already confirmed DONE for today's UTC-2 game day
+            skip_done, skip_detail = (False, "")
+            if not dry_run and not task_filter and not ignore_cooldowns and tname in _DAILY_CAPPED_AUTOSKIP_TASKS:
+                skip_done, skip_detail = is_task_completed_today(client_key, tname, now_ts=t_start)
+            if skip_done:
+                res = {
+                    "ok": True,
+                    "task": tname,
+                    "action": "skipped_done_today",
+                    "reason": "already_completed_today_utc2",
+                    "detail_lines": [f"Skipped (already done today): {skip_detail}"],
+                }
+            else:
+                try:
+                    res = _invoke_stage_task(ba, cd, pid, snap, ccfg, tname, dry_run=dry_run, shared_ctx=shared_ctx)
+                    if not isinstance(res, dict):
+                        res = {"ok": True, "task": tname, "result": res}
+                except Exception as exc:
+                    res = {"ok": False, "task": tname, "error": str(exc)}
+                if not dry_run and isinstance(res, dict) and res.get("ok"):
+                    try:
+                        record_task_completion_from_result(client_key, tname, res, now_ts=time.time())
+                    except Exception:
+                        pass
             res.setdefault("stage_id", stage_id)
             res.setdefault("stage_tag", stage_tag)
             res.setdefault("duration_ms", int((time.time() - t_start) * 1000))

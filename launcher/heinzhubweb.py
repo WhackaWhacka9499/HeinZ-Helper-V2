@@ -14228,6 +14228,155 @@ return rjson.encode({{
             include_all_clients=include_all_clients,
         )
 
+    def get_account_completion(
+        self,
+        pid: int | None = None,
+        force_live: bool = False,
+    ) -> dict[str, Any]:
+        """Return live + persisted UTC-2 daily/seasonal/max-claim completion status for the active account."""
+        now_ts = time.time()
+        explicit_pid = _safe_int(pid, None) if pid is not None else None
+        _, resolved_pid, proc, acct_lbl, clean_lbl = self._resolve_client_context(explicit_pid)
+        acct_key = str(clean_lbl or acct_lbl or (f"pid_{resolved_pid}" if resolved_pid else "default")).strip().lower()
+
+        cache_attr = "_account_completion_cache"
+        with self._lock:
+            cache_map = getattr(self, cache_attr, None)
+            if cache_map is None:
+                cache_map = {}
+                setattr(self, cache_attr, cache_map)
+            cached = cache_map.get(acct_key)
+        if (
+            not force_live
+            and isinstance(cached, tuple)
+            and len(cached) == 2
+            and (now_ts - float(cached[0])) < 20.0
+            and isinstance(cached[1], dict)
+        ):
+            return dict(cached[1])
+
+        live_res: dict[str, Any] | None = None
+        if (
+            bot_actions is not None
+            and hasattr(bot_actions, "inspect_account_completion_status")
+            and client_discovery is not None
+            and resolved_pid
+            and proc is not None
+            and client_discovery._xlua_loaded(int(resolved_pid))
+        ):
+            try:
+                live_res = bot_actions.inspect_account_completion_status(
+                    client_discovery, int(resolved_pid), include_seasonal=True
+                )
+            except Exception as exc:
+                self.log(f"Account completion live probe skipped: {exc}", "warn")
+
+        # Load persisted UTC-2 anti-repeat completion locks
+        persisted_tasks: dict[str, Any] = {}
+        day_key = ""
+        reset_in = 0
+        if multi_client_bot is not None and hasattr(multi_client_bot, "_utc2_game_day"):
+            try:
+                day_key, reset_in = multi_client_bot._utc2_game_day(now_ts)
+                st = multi_client_bot.load_account_completion_state()
+                accts = st.get("accounts") or {}
+                for cand_key in (acct_key, str(acct_lbl or "").strip().lower(), str((live_res or {}).get("player_name") or "").strip().lower()):
+                    if cand_key and isinstance(accts.get(cand_key), dict) and accts[cand_key].get("game_day_utc2") == day_key:
+                        persisted_tasks.update(accts[cand_key].get("tasks") or {})
+            except Exception:
+                pass
+
+        if isinstance(live_res, dict) and live_res.get("ok"):
+            items = list(live_res.get("items") or [])
+            # Sync newly verified DONE daily-capped items into persisted anti-repeat ledger
+            if multi_client_bot is not None and hasattr(multi_client_bot, "load_account_completion_state"):
+                try:
+                    st = multi_client_bot.load_account_completion_state()
+                    accts = st.setdefault("accounts", {})
+                    acct_rec = accts.get(acct_key)
+                    if not isinstance(acct_rec, dict) or acct_rec.get("game_day_utc2") != live_res.get("game_day_utc2"):
+                        acct_rec = {"game_day_utc2": live_res.get("game_day_utc2"), "tasks": {}}
+                        accts[acct_key] = acct_rec
+                    tmap = acct_rec.setdefault("tasks", {})
+                    changed = False
+                    for it in items:
+                        k = str(it.get("key") or "")
+                        if it.get("auto_skip_when_done") and it.get("status") == "done":
+                            if not (isinstance(tmap.get(k), dict) and tmap[k].get("done") is True):
+                                tmap[k] = {"done": True, "detail": str(it.get("detail") or ""), "source": "live_probe"}
+                                changed = True
+                            it["auto_skipped_today"] = True
+                        elif isinstance(persisted_tasks.get(k), dict) and persisted_tasks[k].get("done") is True:
+                            it["auto_skipped_today"] = True
+                        else:
+                            it["auto_skipped_today"] = False
+                    if changed:
+                        multi_client_bot.save_account_completion_state(st)
+                except Exception:
+                    pass
+            payload = dict(live_res)
+            payload["account_key"] = acct_key
+            payload["account_label"] = str(acct_lbl or live_res.get("player_name") or acct_key)
+            payload["is_live"] = True
+            with self._lock:
+                cache_map[acct_key] = (now_ts, dict(payload))
+            return payload
+
+        # Offline fallback from persisted UTC-2 completion ledger
+        fallback_items: list[dict[str, Any]] = []
+        default_labels = [
+            ("seasonal_dailies", "Seasonal Claims", True),
+            ("daily_claims", "Daily & Max Claims", True),
+            ("vip_store_rewards", "VIP & Store Freebies", True),
+            ("bounty_steal", "Bounty Plunder", True),
+            ("trucks", "Trade Trucks", True),
+            ("hero_battlefield", "Hero Battlefield", True),
+            ("hero_recruit", "Hero Recruitment", True),
+            ("arena_daily", "Arena Daily", True),
+        ]
+        for k, lbl, auto_skip in default_labels:
+            ent = persisted_tasks.get(k) if isinstance(persisted_tasks.get(k), dict) else None
+            is_done = bool(ent and ent.get("done"))
+            fallback_items.append({
+                "key": k,
+                "label": lbl,
+                "status": "done" if is_done else "pending",
+                "auto_skip_when_done": auto_skip,
+                "auto_skipped_today": is_done,
+                "remaining": 0 if is_done else 1,
+                "completed": 1 if is_done else 0,
+                "total": 1,
+                "detail": str(ent.get("detail")) if is_done else "Offline (click Scan Live when game is open)",
+            })
+        return {
+            "ok": True,
+            "is_live": False,
+            "account_key": acct_key,
+            "account_label": str(acct_lbl or acct_key),
+            "game_day_utc2": day_key,
+            "reset_in_sec": reset_in,
+            "done_count": sum(1 for it in fallback_items if it["status"] == "done"),
+            "pending_count": sum(1 for it in fallback_items if it["status"] == "pending"),
+            "closed_count": 0,
+            "total_items": len(fallback_items),
+            "items": fallback_items,
+        }
+
+    def reset_account_completion(self, account_key: str | None = None) -> dict[str, Any]:
+        """Reset today's persisted anti-repeat completion locks so tasks can run again immediately."""
+        with self._lock:
+            cache_map = getattr(self, "_account_completion_cache", None)
+            if isinstance(cache_map, dict):
+                if account_key:
+                    cache_map.pop(str(account_key).strip().lower(), None)
+                else:
+                    cache_map.clear()
+        if multi_client_bot is not None and hasattr(multi_client_bot, "reset_account_completion_for_day"):
+            res = multi_client_bot.reset_account_completion_for_day(account_key)
+            self.log(f"Reset daily completion lock ({account_key or 'all accounts'}).", "info")
+            return res
+        return {"ok": True, "cleared": str(account_key or "all")}
+
     def run_seasonal_claim(
         self,
         pid: int | None = None,
