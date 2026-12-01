@@ -274,7 +274,88 @@ STAGE_TASK_ORDER: tuple[str, ...] = tuple(
     t for stage in STAGE_DEFINITIONS for t in stage["tasks"]
 )
 
+# Tasks that send formations out of the HQ onto the world map (Alliance RSS Center is excluded)
+MARCH_LEAVING_TASKS: frozenset[str] = frozenset({
+    "radar_events",
+    "treasure_helicopter",
+    "boomer_runs",
+    "furylord",
+    "tyrant_event",
+    "mining_event",
+    "mine_melee_refresh",
+    "auto_gather",
+})
+_MARCH_SETTLE_DELAY_SEC: float = 1.5
+
 _MEMORY_STAGE_LOCKS: dict[str, dict[str, Any]] = {}
+
+
+def _extract_dispatched_marches(res: Any) -> tuple[int, set[str]]:
+    """Return (dispatched_count, formation_keys) for a march-leaving task result."""
+    if not isinstance(res, dict):
+        return 0, set()
+    used_keys: set[str] = set()
+    dispatched_cnt = 0
+    for count_key in ("dispatched_count", "sent_count", "marches_sent", "rallies_count", "attacked_count", "gathered_count"):
+        val = res.get(count_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > dispatched_cnt:
+            dispatched_cnt = int(val)
+    for list_key in ("dispatched", "sent", "rallies_started", "attacked", "marches", "gathered", "targets_dispatched"):
+        items = res.get(list_key)
+        if isinstance(items, (list, tuple)) and items:
+            if len(items) > dispatched_cnt:
+                dispatched_cnt = len(items)
+            for item in items:
+                if isinstance(item, dict):
+                    for fk in ("formationUuid", "formation_uuid", "formUuid", "uuid", "formationIndex", "formation_index", "formIndex"):
+                        fv = item.get(fk)
+                        if fv not in (None, "", 0, "0"):
+                            used_keys.add(str(fv))
+                            break
+    for single_fk in ("formationUuid", "formation_uuid", "formUuid", "formationIndex", "formation_index"):
+        fv = res.get(single_fk)
+        if fv not in (None, "", 0, "0"):
+            used_keys.add(str(fv))
+            if dispatched_cnt == 0 and str(res.get("action") or "").lower() in ("dispatched", "sent", "attacked", "gathered", "rally_started", "refreshed"):
+                dispatched_cnt = 1
+    if dispatched_cnt == 0 and bool(res.get("dispatched")) and not isinstance(res.get("dispatched"), (list, tuple)):
+        dispatched_cnt = 1
+    return dispatched_cnt, used_keys
+
+
+def _count_available_march_formations(
+    ba: Any,
+    cd: Any,
+    pid: int,
+    snap: dict[str, Any],
+    ccfg: dict[str, Any],
+    shared_ctx: dict[str, Any],
+) -> int | None:
+    """Re-check live free formations above formation_reserve; returns None if telemetry unavailable."""
+    reserve = max(0, int(ccfg.get("formation_reserve", 1) or 0))
+    live_free: int | None = None
+    if hasattr(ba, "snapshot_client"):
+        try:
+            fresh = ba.snapshot_client(cd, pid)
+            if isinstance(fresh, dict) and fresh.get("ok") and "freeFormations" in fresh and fresh["freeFormations"] is not None:
+                live_free = max(0, int(fresh["freeFormations"]))
+                if isinstance(snap, dict):
+                    snap["freeFormations"] = live_free
+                    if fresh.get("unlockFormations") is not None:
+                        snap["unlockFormations"] = int(fresh["unlockFormations"])
+        except Exception:
+            live_free = None
+    if live_free is not None:
+        return max(0, live_free - reserve)
+    if isinstance(snap, dict) and "freeFormations" in snap and snap["freeFormations"] is not None:
+        try:
+            snap_free = max(0, int(snap["freeFormations"]))
+            used_set = (shared_ctx.get("used_formations") or {}).get(int(pid), set()) if isinstance(shared_ctx, dict) else set()
+            est_free = max(0, snap_free - len(used_set))
+            return max(0, est_free - reserve)
+        except Exception:
+            return None
+    return None
 
 
 def _hidden_subproc_kwargs() -> dict[str, Any]:
@@ -1725,6 +1806,10 @@ def run_client_stage_machine(
     pid_alive_at_start = bool(psutil is not None and isinstance(pid, int) and pid > 0 and psutil.pid_exists(pid))
     client_dead = False
     dead_reason = ""
+    march_dispatched_this_cycle = False
+    deferred_long_gather = False
+    deferred_gather_stage_tag = "[STAGE 3/5]"
+    march_settle_sec = max(0.0, float(sm_cfg.get("march_settle_delay_sec", _MARCH_SETTLE_DELAY_SEC) or 0.0))
     _DEAD_PID_TOKENS = (
         "unable to find process",
         "process not found",
@@ -1791,7 +1876,17 @@ def run_client_stage_machine(
             )
             continue
 
-        scheduled_tasks: list[str] = entry_guard["scheduled_tasks"]
+        scheduled_tasks: list[str] = list(entry_guard["scheduled_tasks"])
+        # In full multi-stage cycles, defer long-duration world auto_gather until after Stage 5 short marches
+        if not task_filter and stage_id == 3 and "auto_gather" in scheduled_tasks:
+            scheduled_tasks = [t for t in scheduled_tasks if t != "auto_gather"]
+            deferred_long_gather = True
+            deferred_gather_stage_tag = stage_tag
+            logger.info(
+                "%s [%s] Deferring long-duration auto_gather until after Stage 5 short march tasks",
+                stage_tag,
+                label,
+            )
         logger.info(
             "%s [%s] >>> ENTER Stage %d/%d: %s (tasks=%s, cooldown=%ss)",
             stage_tag,
@@ -1816,6 +1911,22 @@ def run_client_stage_machine(
             skip_done, skip_detail = (False, "")
             if not dry_run and not task_filter and not ignore_cooldowns and tname in _DAILY_CAPPED_AUTOSKIP_TASKS:
                 skip_done, skip_detail = is_task_completed_today(client_key, tname, now_ts=t_start)
+            skip_busy_res: dict[str, Any] | None = None
+            if not skip_done and not dry_run and tname in MARCH_LEAVING_TASKS and march_dispatched_this_cycle:
+                avail_forms = _count_available_march_formations(ba, cd, pid, snap, ccfg, shared_ctx)
+                if avail_forms is not None and avail_forms <= 0:
+                    reserve_cnt = max(0, int(ccfg.get("formation_reserve", 1) or 0))
+                    skip_busy_res = {
+                        "ok": True,
+                        "task": tname,
+                        "action": "skipped_formations_busy",
+                        "reason": "all_formations_busy_staged",
+                        "available_formations": 0,
+                        "formation_reserve": reserve_cnt,
+                        "detail_lines": [
+                            f"Skipped {tname}: 0 free formations above reserve ({reserve_cnt}) after prior march dispatch"
+                        ],
+                    }
             if skip_done:
                 res = {
                     "ok": True,
@@ -1824,6 +1935,8 @@ def run_client_stage_machine(
                     "reason": "already_completed_today_utc2",
                     "detail_lines": [f"Skipped (already done today): {skip_detail}"],
                 }
+            elif skip_busy_res is not None:
+                res = skip_busy_res
             else:
                 try:
                     res = _invoke_stage_task(ba, cd, pid, snap, ccfg, tname, dry_run=dry_run, shared_ctx=shared_ctx)
@@ -1836,6 +1949,18 @@ def run_client_stage_machine(
                         record_task_completion_from_result(client_key, tname, res, now_ts=time.time())
                     except Exception:
                         pass
+                    if tname in MARCH_LEAVING_TASKS:
+                        disp_cnt, disp_keys = _extract_dispatched_marches(res)
+                        if disp_cnt > 0:
+                            used_bucket = shared_ctx.setdefault("used_formations", {}).setdefault(int(pid), set())
+                            if disp_keys:
+                                used_bucket.update(disp_keys)
+                            else:
+                                for di in range(disp_cnt):
+                                    used_bucket.add(f"{tname}:{task_idx}:{di}")
+                            march_dispatched_this_cycle = True
+                            if march_settle_sec > 0:
+                                time.sleep(march_settle_sec)
             res.setdefault("stage_id", stage_id)
             res.setdefault("stage_tag", stage_tag)
             res.setdefault("duration_ms", int((time.time() - t_start) * 1000))
@@ -2030,6 +2155,63 @@ def run_client_stage_machine(
 
         if applied_pacing > 0:
             time.sleep(applied_pacing)
+
+    # Execute deferred long-duration world auto_gather after Stage 5 short marches settle
+    if deferred_long_gather and not client_dead and not emergency_state.get("preempt_lower_stages"):
+        task_idx += 1
+        tname = "auto_gather"
+        t_start = time.time()
+        avail_forms = None if dry_run else _count_available_march_formations(ba, cd, pid, snap, ccfg, shared_ctx)
+        if not dry_run and avail_forms is not None and avail_forms <= 0:
+            reserve_cnt = max(0, int(ccfg.get("formation_reserve", 1) or 0))
+            res = {
+                "ok": True,
+                "task": tname,
+                "action": "skipped_formations_busy",
+                "reason": "all_formations_busy_staged",
+                "available_formations": 0,
+                "formation_reserve": reserve_cnt,
+                "deferred_after_stage_5": True,
+                "detail_lines": [
+                    f"Skipped deferred {tname}: 0 free formations above reserve ({reserve_cnt}) after Stage 5 marches"
+                ],
+            }
+        else:
+            try:
+                res = _invoke_stage_task(ba, cd, pid, snap, ccfg, tname, dry_run=dry_run, shared_ctx=shared_ctx)
+                if not isinstance(res, dict):
+                    res = {"ok": True, "task": tname, "result": res}
+            except Exception as exc:
+                res = {"ok": False, "task": tname, "error": str(exc)}
+            if isinstance(res, dict):
+                res["deferred_after_stage_5"] = True
+            if not dry_run and isinstance(res, dict) and res.get("ok"):
+                disp_cnt, disp_keys = _extract_dispatched_marches(res)
+                if disp_cnt > 0:
+                    used_bucket = shared_ctx.setdefault("used_formations", {}).setdefault(int(pid), set())
+                    if disp_keys:
+                        used_bucket.update(disp_keys)
+                    else:
+                        for di in range(disp_cnt):
+                            used_bucket.add(f"{tname}:{task_idx}:{di}")
+                    march_dispatched_this_cycle = True
+                    if march_settle_sec > 0:
+                        time.sleep(march_settle_sec)
+        res.setdefault("stage_id", 3)
+        res.setdefault("stage_tag", deferred_gather_stage_tag)
+        res.setdefault("duration_ms", int((time.time() - t_start) * 1000))
+        task_results[tname] = res
+        for sr in stage_reports:
+            if sr.get("stage_id") == 3 and isinstance(sr.get("task_results"), dict):
+                sr["task_results"][tname] = res
+                if isinstance(sr.get("tasks_executed"), list) and tname not in sr["tasks_executed"]:
+                    sr["tasks_executed"].append(tname)
+                break
+        summary_text = _format_task_summary(tname, res)
+        print(
+            f"[BOT_STEP] {task_idx}) [{label}] {deferred_gather_stage_tag} {tname} (Deferred Post-Stage-5): {summary_text}",
+            flush=True,
+        )
 
     _save_stage_state(stage_state)
     completed_stages = [s["stage_id"] for s in stage_reports if s["status"].startswith("completed")]

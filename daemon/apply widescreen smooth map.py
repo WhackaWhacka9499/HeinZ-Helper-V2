@@ -1461,6 +1461,37 @@ local function _hzGetMyBestFormationStats()
                 bestPow = tonumber(am.selfInfo.power or 0) or 0
             end
         end
+        -- Check own UID in ArenaManager.rankList / AllianceMemberDataManager.allianceMembers
+        local p = LuaEntry and LuaEntry.Player
+        local myUid = (p and p.GetUid) and tostring(p:GetUid() or "") or ""
+        if bestPow <= 0 and myUid ~= "" and myUid ~= "0" then
+            local am = DataCenter and DataCenter.ArenaManager
+            if am and type(am.rankList) == "table" then
+                for _, item in pairs(am.rankList) do
+                    if type(item) == "table" and tostring(item.uid or "") == myUid then
+                        local ap = tonumber(item.power or item.arenaPower or 0) or 0
+                        if ap > bestPow then bestPow = ap end
+                    end
+                end
+            end
+            local amd = DataCenter and DataCenter.AllianceMemberDataManager
+            if bestPow <= 0 and amd and type(amd.allianceMembers) == "table" then
+                for _, m in pairs(amd.allianceMembers) do
+                    if type(m) == "table" and tostring(m.uid or "") == myUid then
+                        local ap = tonumber(m.arenaPower or 0) or 0
+                        if ap > bestPow then bestPow = ap end
+                    end
+                end
+            end
+        end
+        -- Reliable apples-to-apples fallback: own Total Power * 0.45 formation proxy
+        if bestPow <= 0 and p and p.GetPower then
+            local okP, totP = pcall(function() return p:GetPower() end)
+            totP = okP and (tonumber(totP) or 0) or 0
+            if totP > 0 then
+                bestPow = math.floor(totP * 0.45)
+            end
+        end
     end)
     return bestPow, bestCamp, bestIdx
 end
@@ -1488,13 +1519,62 @@ function _G.HeinZEstimateBattle(enemyPow, enemyCamp, myPowOpt, myCampOpt)
     winPct = math.max(1, math.min(99, winPct))
     -- Estimated troop loss % (scales smoothly downward when you overpower the target)
     local inv = 1.0 / math.max(0.15, ratio)
-    local lossPct = math.floor((math.pow(inv, 1.35) * 32.0) + 0.5)
+    local lossPct = math.floor(((inv ^ 1.35) * 32.0) + 0.5)
     lossPct = math.max(1, math.min(95, lossPct))
     return winPct, lossPct
 end
 
--- Build live zero-scout Arena Power + Cross Arena + Alliance Power + Scout Mail Intel map keyed by UID
+-- Passive SFSNetwork.HandleMessage hook (idempotent pass-through) to capture al.rank rosters for ANY state (e.g. S694, S702)
+_G._HeinZAlRankIntel = _G._HeinZAlRankIntel or {}
+_G._HeinZAlRankFetchedAt = _G._HeinZAlRankFetchedAt or {}
+
+local function _hzEnsureSfsAlRankHook()
+    if _G._HeinZSfsAlRankHooked then return end
+    if SFSNetwork and type(SFSNetwork.HandleMessage) == "function" then
+        local origHandle = SFSNetwork.HandleMessage
+        _G._HeinZOrigSfsHandleMessage = origHandle
+        _G._HeinZSfsAlRankHooked = true
+        SFSNetwork.HandleMessage = function(cmd, payload, ...)
+            if tostring(cmd) == "al.rank" and type(payload) == "table" then
+                pcall(function()
+                    local list = payload.list
+                    if type(list) == "table" then
+                        local aidStr = tostring(payload.allianceId or "")
+                        local srvHint = tonumber(payload.serverId or (_G._GTAMenuState and _G._GTAMenuState.activeServerId) or 0) or 0
+                        local intelTbl = _G._HeinZAlRankIntel
+                        for _, m in pairs(list) do
+                            if type(m) == "table" and m.uid then
+                                local u = tostring(m.uid)
+                                if u ~= "" and u ~= "0" then
+                                    local prev = intelTbl[u] or {}
+                                    local pw = tonumber(m.power or 0) or 0
+                                    local ap = tonumber(m.arenaPower or 0) or 0
+                                    local kl = tonumber(m.armyKill or m.kill or 0) or 0
+                                    local msrv = tonumber(m.curServerId or m.serverId or srvHint or 0) or 0
+                                    intelTbl[u] = {
+                                        uid = u,
+                                        name = (m.name and tostring(m.name) ~= "") and tostring(m.name) or (prev.name or ""),
+                                        abbr = (m.abbr and tostring(m.abbr) ~= "") and tostring(m.abbr) or (prev.abbr or ""),
+                                        allianceId = aidStr ~= "" and aidStr or (prev.allianceId or ""),
+                                        serverId = msrv > 0 and msrv or (prev.serverId or 0),
+                                        power = pw > (prev.power or 0) and pw or (prev.power or 0),
+                                        arenaPower = ap > (prev.arenaPower or 0) and ap or (prev.arenaPower or 0),
+                                        armyKill = kl > (prev.armyKill or 0) and kl or (prev.armyKill or 0),
+                                    }
+                                end
+                            end
+                        end
+                    end
+                end)
+            end
+            return origHandle(cmd, payload, ...)
+        end
+    end
+end
+
+-- Build live zero-scout Arena Power + Cross Arena + Alliance Member + al.rank + Scout Mail Intel map keyed by UID
 function _G.HeinZBuildArenaIntelMap(flushToDisk)
+    _hzEnsureSfsAlRankHook()
     local intel = {}
     local function ensure(uid)
         local u = tostring(uid or "")
@@ -1543,23 +1623,42 @@ function _G.HeinZBuildArenaIntelMap(flushToDisk)
         end
         pcall(ingestArena, dc.ArenaManager, false)
         pcall(ingestArena, dc.CrossArenaManager, true)
-        -- Also ingest Alliance member arenaPower / power if loaded
+        -- Ingest own-alliance members from AllianceMemberDataManager.allianceMembers + AllianceDataManager
         pcall(function()
-            local am = dc.AllianceDataManager or dc.AllianceManager
-            if type(am) ~= "table" then return end
-            for k, tbl in pairs(am) do
-                if type(tbl) == "table" and tostring(k):lower():find("member") then
-                    for _, m in pairs(tbl) do
-                        if type(m) == "table" and m.uid then
-                            local rec = ensure(m.uid)
-                            if rec then
-                                local ap = tonumber(m.arenaPower or 0) or 0
-                                local tp = tonumber(m.power or 0) or 0
-                                if ap > rec.arenaPower then rec.arenaPower = ap end
-                                if tp > rec.totalPower then rec.totalPower = tp end
-                                if m.name and tostring(m.name) ~= "" and rec.name == "" then rec.name = tostring(m.name) end
+            for _, am in ipairs({ dc.AllianceMemberDataManager, dc.AllianceDataManager, dc.AllianceManager }) do
+                if type(am) == "table" then
+                    for k, tbl in pairs(am) do
+                        if type(tbl) == "table" and tostring(k):lower():find("member") then
+                            for _, m in pairs(tbl) do
+                                if type(m) == "table" and m.uid then
+                                    local rec = ensure(m.uid)
+                                    if rec then
+                                        local ap = tonumber(m.arenaPower or 0) or 0
+                                        local tp = tonumber(m.power or 0) or 0
+                                        if ap > rec.arenaPower then rec.arenaPower = ap end
+                                        if tp > rec.totalPower then rec.totalPower = tp end
+                                        if m.name and tostring(m.name) ~= "" and rec.name == "" then rec.name = tostring(m.name) end
+                                    end
+                                end
                             end
                         end
+                    end
+                end
+            end
+        end)
+        -- Ingest passively captured foreign/local alliance rosters from SFSNetwork al.rank responses
+        pcall(function()
+            for uid, m in pairs(_G._HeinZAlRankIntel or {}) do
+                if type(m) == "table" then
+                    local rec = ensure(m.uid or uid)
+                    if rec then
+                        local ap = tonumber(m.arenaPower or 0) or 0
+                        local tp = tonumber(m.power or 0) or 0
+                        if ap > rec.arenaPower then rec.arenaPower = ap end
+                        if tp > rec.totalPower then rec.totalPower = tp end
+                        if m.name and tostring(m.name) ~= "" and rec.name == "" then rec.name = tostring(m.name) end
+                        if m.abbr and tostring(m.abbr) ~= "" and rec.abbr == "" then rec.abbr = tostring(m.abbr) end
+                        if (tonumber(m.serverId) or 0) > 0 and rec.serverId == 0 then rec.serverId = tonumber(m.serverId) end
                     end
                 end
             end
@@ -1593,13 +1692,13 @@ function _G.HeinZBuildArenaIntelMap(flushToDisk)
         end)
     end
     _G._HeinZArenaIntelMap = intel
-    -- Persist lightweight cache for Hub Interactive Map & VS Duel Exporter
+    -- Persist lightweight cache into _DEFAULT_CACHE_DIR (data/cache/live_arena_intel.json) for Hub Interactive Map & VS Exporter
     if flushToDisk and io and io.open then
         pcall(function()
             local myPow, myCamp, myIdx = _hzGetMyBestFormationStats()
-            local jsonDir = _G._HeinZJsonCacheDir or (os.getenv and os.getenv("HEINZ_DATA_DIR") and (os.getenv("HEINZ_DATA_DIR") .. "\\json cache"))
-            if not jsonDir or jsonDir == "" then return end
-            local fp = jsonDir .. "\\live_arena_intel.json"
+            local cacheDir = (type(GetCacheDir) == "function" and GetCacheDir()) or _DEFAULT_CACHE_DIR or "./data/cache"
+            if not cacheDir or cacheDir == "" then return end
+            local fp = cacheDir .. "/live_arena_intel.json"
             local parts = { string.format('{"updated_at":%d,"my_f1_power":%d,"my_f1_camp":%d,"my_f1_index":%d,"players":{', os.time(), math.floor(myPow), math.floor(myCamp), math.floor(myIdx)) }
             local first = true
             for uid, rec in pairs(intel) do
@@ -1629,8 +1728,83 @@ function _G.HeinZBuildArenaIntelMap(flushToDisk)
     return intel
 end
 
+-- Drip-fetch top alliances' member rosters via MsgDefines.AlRank (0.35s spacing) for ANY viewed state (e.g. S694)
+function _G.HeinZFetchStateAllianceIntel(maxAlliances)
+    _hzEnsureSfsAlRankHook()
+    if not (SFSNetwork and SFSNetwork.SendMessage and MsgDefines and MsgDefines.AlRank) then return 0 end
+    local st = _G._GTAMenuState
+    local limit = math.max(1, math.min(16, math.floor(tonumber(maxAlliances) or 12)))
+    local nowTs = os.time()
+    local counts = {}
+    for _, h in ipairs(st.hqList or {}) do
+        local aid = tostring(h.allianceId or "")
+        if aid ~= "" then
+            local rec = counts[aid]
+            if not rec then
+                rec = { aid = aid, tag = h.tag or "", score = 0 }
+                counts[aid] = rec
+            end
+            rec.score = rec.score + 1 + ((tonumber(h.lv) or 0) >= 25 and 2 or 0)
+        end
+    end
+    local ranked = {}
+    for _, rec in pairs(counts) do
+        local lastAt = tonumber((_G._HeinZAlRankFetchedAt or {})[rec.aid] or 0) or 0
+        if (nowTs - lastAt) >= 600 then
+            table.insert(ranked, rec)
+        end
+    end
+    table.sort(ranked, function(a, b) return a.score > b.score end)
+    local queue = {}
+    for i = 1, math.min(#ranked, limit) do
+        table.insert(queue, ranked[i].aid)
+    end
+    if #queue == 0 then return 0 end
+
+    local tok = (_G._HeinZAlRankFetchToken or 0) + 1
+    _G._HeinZAlRankFetchToken = tok
+    local tmInst = TimerManager and TimerManager.GetInstance and TimerManager:GetInstance()
+    local idx = 1
+    local function _step()
+        if _G._HeinZAlRankFetchToken ~= tok then return end
+        local aid = queue[idx]
+        if aid then
+            _G._HeinZAlRankFetchedAt[aid] = os.time()
+            pcall(function() SFSNetwork.SendMessage(MsgDefines.AlRank, aid) end)
+            idx = idx + 1
+            if tmInst then
+                tmInst:DelayInvoke(_step, 0.35)
+            else
+                _step()
+            end
+        else
+            -- Final re-index + flush after last roster arrives
+            local function _finish()
+                if _G._HeinZAlRankFetchToken ~= tok then return end
+                local cnt = _G.HeinZIndexLoadedHQs(st.activeServerId, true)
+                if cnt == 0 then
+                    cnt = _G.HeinZIndexLoadedHQs(nil, true)
+                end
+                local powMatched = 0
+                for _, h in ipairs(st.hqList or {}) do
+                    if (h.arenaPower or 0) > 0 or (h.crossArenaPower or 0) > 0 or (h.totalPower or 0) > 0 then
+                        powMatched = powMatched + 1
+                    end
+                end
+                local dispSid = (st.hqList and st.hqList[1] and tonumber(st.hqList[1].serverId)) or st.activeServerId or 0
+                if dispSid > 0 then st.activeServerId = dispSid end
+                st.statusText = string.format("State #%d: %d HQs | %d with Power/AP.", dispSid, cnt, powMatched)
+                pcall(_G.RefreshGTAMenuUI)
+            end
+            if tmInst then tmInst:DelayInvoke(_finish, 0.9) else _finish() end
+        end
+    end
+    _step()
+    return #queue
+end
+
 -- Index all loaded Player HQs (pointType == 6) on the current or requested state for instant search
-function _G.HeinZIndexLoadedHQs(filterServerId)
+function _G.HeinZIndexLoadedHQs(filterServerId, skipAllianceFetch)
     local st = _G._GTAMenuState
     local wpm = DataCenter and DataCenter.WorldPointManager
     local wantSid = math.floor(tonumber(filterServerId) or 0)
@@ -1661,6 +1835,7 @@ function _G.HeinZIndexLoadedHQs(filterServerId)
                             local name = tostring((bInfo and (bInfo.name or bInfo.playerName or bInfo.nickName)) or (pi and (pi.ownerName or pi.name)) or "")
                             local tag = tostring((bInfo and (bInfo.alAbbr or bInfo.abbr or bInfo.allianceAbbr)) or (pi and (pi.alAbbr or pi.abbr or pi.allianceAbbr)) or "")
                             local uid = tostring((bInfo and (bInfo.ownerUid or bInfo.uid)) or (pi and (pi.ownerUid or pi.uid)) or "")
+                            local alId = tostring((bInfo and bInfo.allianceId) or (pi and pi.allianceId) or "")
                             local lv = tonumber((bInfo and (bInfo.level or bInfo.hqLevel or bInfo.cityLevel)) or (pi and pi.level) or 0) or 0
                             local shieldEnd = tonumber((bInfo and (bInfo.protectEndTime or bInfo.shieldTime or bInfo.protectTime)) or (pi and (pi.protectEndTime or pi.shieldTime)) or 0) or 0
                             local shielded = (shieldEnd > nowTs)
@@ -1679,13 +1854,19 @@ function _G.HeinZIndexLoadedHQs(filterServerId)
                                 local rec = (uid ~= "" and intel[uid]) or nil
                                 local ap = (rec and rec.arenaPower) or 0
                                 local cap = (rec and rec.crossArenaPower) or 0
-                                local effPow = (rec and rec.scoutPower and rec.scoutPower > 0) and rec.scoutPower or (ap > 0 and ap or (cap > 0 and math.floor(cap / 3) or 0))
+                                local tp = (rec and rec.totalPower) or 0
+                                local effPow = (rec and rec.scoutPower and rec.scoutPower > 0) and rec.scoutPower
+                                    or (ap > 0 and ap)
+                                    or (cap > 0 and math.floor(cap / 3))
+                                    or (tp > 0 and math.floor(tp * 0.45))
+                                    or 0
                                 local winPct, lossPct = nil, nil
                                 if effPow > 0 and myPow > 0 then
                                     winPct, lossPct = _G.HeinZEstimateBattle(effPow, rec and rec.camp or 0, myPow, myCamp)
                                 end
                                 table.insert(out, {
                                     uid = uid,
+                                    allianceId = alId,
                                     name = name ~= "" and name or ("Base #" .. tostring(mainIdx)),
                                     tag = tag,
                                     lv = lv,
@@ -1695,6 +1876,7 @@ function _G.HeinZIndexLoadedHQs(filterServerId)
                                     shielded = shielded,
                                     arenaPower = ap,
                                     crossArenaPower = cap,
+                                    totalPower = tp,
                                     camp = rec and rec.camp or 0,
                                     winPct = winPct,
                                     lossPct = lossPct,
@@ -1714,6 +1896,9 @@ function _G.HeinZIndexLoadedHQs(filterServerId)
     end)
     st.hqList = out
     _G.HeinZFilterHQSearch(st.searchQuery)
+    if (not skipAllianceFetch) and #out > 0 then
+        pcall(_G.HeinZFetchStateAllianceIntel, 12)
+    end
     return #out
 end
 
@@ -1743,8 +1928,8 @@ function _G.HeinZFilterHQSearch(query)
         end)
     elseif st.sortMode == "arena" then
         table.sort(filtered, function(a, b)
-            local apA = (a.arenaPower and a.arenaPower > 0) and a.arenaPower or (a.crossArenaPower or 0)
-            local apB = (b.arenaPower and b.arenaPower > 0) and b.arenaPower or (b.crossArenaPower or 0)
+            local apA = (a.arenaPower and a.arenaPower > 0) and a.arenaPower or ((a.crossArenaPower and a.crossArenaPower > 0) and a.crossArenaPower or (a.totalPower or 0))
+            local apB = (b.arenaPower and b.arenaPower > 0) and b.arenaPower or ((b.crossArenaPower and b.crossArenaPower > 0) and b.crossArenaPower or (b.totalPower or 0))
             if apA ~= apB then return apA > apB end
             return (a.lv or 0) > (b.lv or 0)
         end)
@@ -2656,12 +2841,15 @@ function _G.RefreshGTAMenuUI()
                 if item then
                     local okJ = _G.HeinZSnapCameraToTile(item.x, item.y, item.serverId)
                     local ap = (item.arenaPower and item.arenaPower > 0) and item.arenaPower or (item.crossArenaPower or 0)
+                    local tp = item.totalPower or 0
                     local intelStr = ""
                     if ap > 0 then
                         intelStr = " | AP " .. _hzFmtCompact(ap)
-                        if item.winPct then
-                            intelStr = intelStr .. string.format(" | W:%d%% L:~%d%%", item.winPct, item.lossPct or 0)
-                        end
+                    elseif tp > 0 then
+                        intelStr = " | P " .. _hzFmtCompact(tp)
+                    end
+                    if item.winPct then
+                        intelStr = intelStr .. string.format(" | W:%d%% L:~%d%%", item.winPct, item.lossPct or 0)
                     end
                     if item.scoutRss and (item.scoutRss.total or 0) > 0 then
                         intelStr = intelStr .. " | RSS " .. _hzFmtCompact(item.scoutRss.total)
@@ -2970,9 +3158,12 @@ function _G.RefreshGTAMenuUI()
                 local tagPart = (item.tag and item.tag ~= "") and ("[" .. item.tag .. "] ") or ""
                 local shPart = item.shielded and "<color=#94A3B8>SHD</color>" or "<color=#86EFAC>OPEN</color>"
                 local ap = (item.arenaPower and item.arenaPower > 0) and item.arenaPower or (item.crossArenaPower or 0)
+                local tp = item.totalPower or 0
                 local midPart = string.format("(%d,%d)", item.x, item.y)
                 if ap > 0 then
                     midPart = "AP:" .. _hzFmtCompact(ap) .. (item.winPct and string.format(" %d%%W", item.winPct) or "")
+                elseif tp > 0 then
+                    midPart = "P:" .. _hzFmtCompact(tp) .. (item.winPct and string.format(" %d%%W", item.winPct) or "")
                 elseif item.scoutRss and (item.scoutRss.total or 0) > 0 then
                     midPart = "RSS:" .. _hzFmtCompact(item.scoutRss.total)
                 end

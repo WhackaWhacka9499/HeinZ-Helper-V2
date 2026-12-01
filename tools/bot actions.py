@@ -23145,20 +23145,30 @@ pcall(function()
       for k, egg in pairs(eggList) do
         eCnt = eCnt + 1
         if type(egg) == 'table' then
+          local eType = _num(egg.type, 0)
           local eNum = _num(egg.luckynum or egg.luckyNum or egg.num or egg.count or k, 0)
-          local stId = _num(egg.statusId or egg.buffId or egg.status or egg.effectId, 0)
-          if stId > 0 and eNum >= 1 and eNum <= 10 then
-            statusByNum[stId] = eNum
+          local stId = _num(egg.statusId or egg.buffId or egg.buff or egg.status or egg.effectId, 0)
+          if stId > 0 and eNum >= 1 and eNum <= 10 and (eType == 0 or eType == 2) then
+            if statusByNum[stId] == nil then
+              statusByNum[stId] = eNum
+            end
           end
         end
       end
       lp.egg_count = eCnt
       if sm then
-        local activeMap = sm.statusDic or sm.statusMap or sm.list or (sm.GetAllStatus and _safe_call(function() return sm:GetAllStatus() end, nil))
+        local activeMap = (sm.GetAllStatusItem and _safe_call(function() return sm:GetAllStatusItem() end, nil))
+          or sm.statusDic or sm.statusMap or sm.list
+          or (sm.GetAllStatus and _safe_call(function() return sm:GetAllStatus() end, nil))
         if type(activeMap) == 'table' then
           for sk, stObj in pairs(activeMap) do
-            local sid = _num((type(stObj) == 'table' and (stObj.statusId or stObj.id or stObj.buffId)) or sk, 0)
-            local endT = _num(type(stObj) == 'table' and (stObj.endTime or stObj.endTs), 0)
+            local sid = _num((type(stObj) == 'table' and (stObj.statusId or stObj.id or stObj.buffId or stObj.buff)) or sk, 0)
+            local endT = 0
+            if type(stObj) == 'table' then
+              endT = _num(stObj.endTime or stObj.endTs, 0)
+            else
+              endT = _num(stObj, 0)
+            end
             if endT > 100000000000 then endT = math.floor(endT / 1000) end
             if sid > 0 and statusByNum[sid] and (endT == 0 or endT > curTime) then
               lp.active_buff_detected = true

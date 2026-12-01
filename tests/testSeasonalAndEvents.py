@@ -1151,9 +1151,11 @@ class TestEventsTabSidebarAndLiveMapUpgrades(unittest.TestCase):
             se_sec = re.search(r'<section class="view-pane" id="view-seasonal">(.*?)</section>', html, flags=re.S)
             self.assertIsNotNone(ev_sec)
             self.assertIsNotNone(se_sec)
-            # Events holds clocks, World Schedule, Golden Windows & VS, and Lucky Number
+            # Events holds clocks, World Schedule, Golden Windows & VS (Lucky Number is header-only)
             self.assertIn('id="seasonal-clock-bar"', ev_sec.group(1))
-            self.assertIn('id="card-lucky-number"', ev_sec.group(1))
+            self.assertNotIn('id="card-lucky-number"', ev_sec.group(1))
+            self.assertNotIn('id="events-pane-lucky"', html)
+            self.assertNotIn('data-events-tab="lucky"', html)
             self.assertIn('id="seasonal-fp-panel"', ev_sec.group(1))
             self.assertIn('id="seasonal-vs-panel"', ev_sec.group(1))
             self.assertIn('id="events-subtabs"', ev_sec.group(1))
@@ -1234,8 +1236,10 @@ class TestEventsTabSidebarAndLiveMapUpgrades(unittest.TestCase):
 
             fn_m = re.search(r'function openLuckyNumberFromHeader\s*\(\s*\)\s*\{(.*?)\n\}', html, flags=re.S)
             self.assertIsNotNone(fn_m, f"Missing openLuckyNumberFromHeader in {root_dir.name}")
-            self.assertIn('switchView("events")', fn_m.group(1))
-            self.assertIn('setEventsSubTab("lucky")', fn_m.group(1))
+            self.assertIn('refreshHeaderLuckyPill(true)', fn_m.group(1))
+            self.assertNotIn('setEventsSubTab("lucky")', fn_m.group(1))
+            self.assertIn("function refreshHeaderLuckyPill(forceLive)", html)
+            self.assertIn("function _startHeaderLuckyAutoTrack()", html)
 
             self.assertIn("function _syncHeaderLuckyPill(ln)", html)
             self.assertIn("res.removed_uids", html)
@@ -1317,6 +1321,138 @@ class TestEventsTabSidebarAndLiveMapUpgrades(unittest.TestCase):
         self.assertEqual(insp["resources"].get("Zazz Snowman"), 24)
         for rk in insp["resources"].keys():
             self.assertNotRegex(rk, r"\(#\d+\)", f"Resource key still has (#digits): {rk}")
+
+    def test_lucky_number_probe_reads_egg_buff_and_get_all_status_item(self) -> None:
+        """Verify inspect_seasonal_state detects live Lucky Rose buff via egg.buff + StatusManager:GetAllStatusItem()."""
+        lua_env = r"""
+        local now = 1796200000
+        UITimeManager = { GetInstance = function() return { GetServerSeconds = function() return now end } end }
+        LuaEntry = { Player = { GetUid = function() return "u1" end, GetName = function() return "Tester" end, GetCurServerId = function() return 702 end } }
+        DataCenter = {
+          PresentManager = {
+            IsOpen = function() return true end,
+            info = { todaysend = 15 },
+            GetEggList = function()
+              return {
+                { id = 1, type = 4, count = 6, buff = 800001 },
+                { id = 7, type = 2, count = 2, buff = 800006 },
+                { id = 8, type = 2, count = 3, buff = 800005 },
+              }
+            end,
+          },
+          StatusManager = {
+            GetAllStatusItem = function()
+              return { [590000] = 2147000000000, [800005] = (now + 7200) * 1000 }
+            end,
+          },
+        }
+        """
+        cd, _, _, _ = _build_lupa_mock_cd(lua_env)
+        insp = ba.inspect_seasonal_state(cd, 28953)
+        self.assertTrue(insp["ok"])
+        lp = insp["lucky_number_probe"]
+        self.assertTrue(lp["active_buff_detected"])
+        self.assertEqual(lp["detected_lucky_number"], 3)
+        self.assertGreater(lp["active_buff_remain_sec"], 7000)
+
+    def test_bot_march_staging_defers_auto_gather_and_skips_when_formations_busy(self) -> None:
+        """Verify march-leaving staging defers auto_gather past Stage 5, waits settle delay, and skips busy marches."""
+        exec_order: list[str] = []
+        free_forms = {"val": 2}
+
+        class FakeBA:
+            def snapshot_client(self, cd, pid):
+                return {"ok": True, "freeFormations": free_forms["val"], "unlockFormations": 4}
+
+        def fake_invoke(ba_mod, cd_mod, pid, snap, ccfg, tname, dry_run=False, shared_ctx=None):
+            exec_order.append(tname)
+            if tname == "radar_events":
+                free_forms["val"] = 1
+                return {"ok": True, "task": tname, "dispatched_count": 1, "dispatched": [{"formationUuid": "f-1"}]}
+            return {"ok": True, "task": tname, "dispatched_count": 0}
+
+        proc = {"pid": 99999, "label": "Main", "role": "main"}
+        snap = {"ok": True, "uid": "u1", "name": "Main", "serverId": 702, "freeFormations": 2, "unlockFormations": 4, "shielded": True}
+        ccfg = {
+            "formation_reserve": 1,
+            "tasks": {
+                "war_safety": True,
+                "rf_hq_under_attack": False,
+                "hospital_heal": False,
+                "mining_event": False,
+                "mine_melee_refresh": False,
+                "auto_gather": True,
+                "troop_training": False,
+                "building_upgrades": False,
+                "research_queue": False,
+                "garage_upgrades": False,
+                "hero_progression": False,
+                "speedups": False,
+                "auto_help": False,
+                "alliance_daily": True,
+                "radar_events": True,
+                "treasure_helicopter": True,
+                "trucks": False,
+                "bounties": False,
+                "bounty_steal": False,
+                "arena": False,
+                "hero_battlefield": False,
+                "area_exploration": False,
+                "boomer_runs": False,
+                "furylord": False,
+                "tyrant_event": False,
+                "full_preparedness": False,
+                "vip_store_rewards": False,
+                "free_recruits": False,
+                "daily_tasks_complete": False,
+                "daily_claims": False,
+                "seasonal_dailies": False,
+                "dismiss_popups": False,
+            },
+        }
+        cfg_root = {
+            "stage_machine": {
+                "include_extended_tasks": True,
+                "enforce_cooldowns": False,
+                "inter_stage_delay_seconds": 0.0,
+                "inter_task_delay_seconds": 0.0,
+                "march_settle_delay_sec": 0.01,
+                "verify_client_between_stages": False,
+            }
+        }
+        stage_state = {"clients": {}}
+        sleeps: list[float] = []
+        with (
+            patch.object(mcb, "_invoke_stage_task", side_effect=fake_invoke),
+            patch.object(mcb, "_save_stage_state", lambda st: None),
+            patch.object(mcb, "is_task_completed_today", return_value=(False, "")),
+            patch.object(mcb, "record_task_completion_from_result", lambda *a, **k: None),
+            patch.object(mcb.time, "sleep", side_effect=lambda s: sleeps.append(float(s))),
+        ):
+            out = mcb.run_client_stage_machine(
+                object(),
+                FakeBA(),
+                99999,
+                "Main",
+                "main",
+                snap,
+                ccfg,
+                cfg_root,
+                {},
+                stage_state,
+                dry_run=False,
+                ignore_cooldowns=True,
+            )
+        self.assertTrue(out["ok"])
+        self.assertIn("radar_events", exec_order)
+        self.assertIn("alliance_daily", exec_order)
+        # treasure_helicopter and deferred auto_gather must be skipped cleanly when 0 formations remain above reserve
+        self.assertNotIn("treasure_helicopter", exec_order)
+        self.assertNotIn("auto_gather", exec_order)
+        self.assertEqual(out["tasks"]["treasure_helicopter"]["reason"], "all_formations_busy_staged")
+        self.assertEqual(out["tasks"]["auto_gather"]["reason"], "all_formations_busy_staged")
+        self.assertTrue(out["tasks"]["auto_gather"].get("deferred_after_stage_5"))
+        self.assertIn(0.01, sleeps)
 
 
 if __name__ == "__main__":

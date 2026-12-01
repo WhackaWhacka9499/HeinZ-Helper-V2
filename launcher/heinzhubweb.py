@@ -1220,9 +1220,16 @@ def _load_roster_power_map(
     abs_data_dir = os.path.abspath(data_dir)
     pattern = os.path.join(abs_data_dir, "json cache", "bracket data", "state_*", "top10_alliance_rosters.json")
     paths = sorted(glob.glob(pattern))
-    live_intel_path = os.path.join(abs_data_dir, "json cache", "live_arena_intel.json")
-    if os.path.isfile(live_intel_path):
-        paths.append(live_intel_path)
+    live_intel_candidates = [
+        os.path.join(abs_data_dir, "cache", "live_arena_intel.json"),
+        os.path.join(abs_data_dir, "json cache", "live_arena_intel.json"),
+    ]
+    live_intel_abs_set: set[str] = set()
+    for lp in live_intel_candidates:
+        if os.path.isfile(lp):
+            ap_lp = os.path.abspath(lp)
+            paths.append(ap_lp)
+            live_intel_abs_set.add(ap_lp)
     sig_parts: list[tuple[str, int, int, int, int]] = []
     expected_sigs: dict[str, tuple[int, int, int, int]] = {}
     valid_paths: list[str] = []
@@ -1247,9 +1254,8 @@ def _load_roster_power_map(
                 return sig_tuple, {k: dict(v) for k, v in cached_map.items()}
 
     roster_map: dict[tuple[int, str], dict[str, Any]] = {}
-    live_intel_abs = os.path.abspath(live_intel_path)
     for ap in valid_paths:
-        if ap == live_intel_abs:
+        if ap in live_intel_abs_set:
             try:
                 with open(ap, "rb") as fh:
                     raw_live = fh.read().decode("utf-8", errors="replace")
@@ -1521,7 +1527,12 @@ def _get_world_map_index(data_dir: str, dedup_by_uid: bool = True, cache_file: s
                         scout_rss_val = r_info.get("scout_rss") if r_info is not None else None
                         scout_pow_val = _safe_int(r_info.get("scout_power"), 0) if r_info is not None else 0
                         self_f1 = roster_map.get((0, "__self_f1__")) or {}
-                        eff_enemy_pow = scout_pow_val or (arena_val or 0) or (int((cross_arena_val or 0) // 3) if cross_arena_val else 0)
+                        eff_enemy_pow = (
+                            scout_pow_val
+                            or (arena_val or 0)
+                            or (int((cross_arena_val or 0) // 3) if cross_arena_val else 0)
+                            or (int(int(pwr_val or 0) * 0.45) if (pwr_val and int(pwr_val) > 0) else 0)
+                        )
                         win_pct_val, loss_pct_val = _estimate_battle_win_loss(
                             eff_enemy_pow,
                             arena_camp_val,
@@ -14275,6 +14286,47 @@ return rjson.encode({{
             else None
         )
 
+        # Live community feed auto-sync for weekly Lucky Number (non-blocking, 15-min cache)
+        cur_week_key = str((bot_actions.get_apocalypse_clock(now_ts) or {}).get("apocalypse_week_key") or "")
+        need_web_sync = (
+            not live_lucky_probes
+            or not any(
+                isinstance(lp, dict) and lp.get("detected_lucky_number")
+                for lp in live_lucky_probes
+            )
+        )
+        if need_web_sync and cur_week_key and (
+            str(lucky_cache_state.get("week_key") or "") != cur_week_key
+            or not lucky_cache_state.get("confirmed_number")
+        ):
+            web_entries = self._fetch_live_lucky_number_feed(force=bool(force_live))
+            if web_entries:
+                existing_hist = list(lucky_cache_state.get("history") or [])
+                hist_map = {
+                    str(e.get("week_start") or ""): dict(e)
+                    for e in existing_hist
+                    if isinstance(e, dict) and e.get("week_start")
+                }
+                for wk_s, lk_n in web_entries:
+                    if wk_s not in hist_map:
+                        hist_map[wk_s] = {
+                            "week_start": wk_s,
+                            "lucky_number": int(lk_n),
+                            "verified_by": "Live synced from ZTools weekly log",
+                        }
+                        cache_dirty = True
+                    if wk_s == cur_week_key and 1 <= int(lk_n) <= 10:
+                        lucky_cache_state["week_key"] = cur_week_key
+                        lucky_cache_state["confirmed_number"] = int(lk_n)
+                        lucky_cache_state["confirmed_source"] = "live_web_feed"
+                        lucky_cache_state["verified_by"] = "Live synced from ZTools weekly log"
+                        cache_dirty = True
+                lucky_cache_state["history"] = sorted(
+                    hist_map.values(),
+                    key=lambda x: str(x.get("week_start") or ""),
+                    reverse=True,
+                )[:20]
+
         lucky_payload = bot_actions.build_lucky_number_payload(
             now_utc_ts=now_ts,
             cache_state=lucky_cache_state,
@@ -14322,6 +14374,36 @@ return rjson.encode({{
                 "from_cache": live_scanned_count == 0,
             },
         }
+
+    def _fetch_live_lucky_number_feed(self, force: bool = False) -> list[tuple[str, int]]:
+        """Fetch weekly Lucky Rose entries from ZTools JSON-LD feed with safe 15-minute cache."""
+        now_ts = time.time()
+        cache = getattr(self, "_lucky_web_feed_cache", None)
+        if isinstance(cache, dict):
+            age = now_ts - float(cache.get("ts") or 0.0)
+            ttl = 60.0 if force else 900.0
+            if age < ttl:
+                return list(cache.get("entries") or [])
+        entries: list[tuple[str, int]] = []
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                "https://ztools.co.uk/tools/lucky-rose/",
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HeinZHub/2.0"},
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                body = resp.read(262144).decode("utf-8", "ignore")
+            matches = re.findall(r"Week of (\d{4}-\d{2}-\d{2}).{0,40}?lucky number (\d{1,2})", body, re.I)
+            seen_wks: set[str] = set()
+            for wk_s, num_s in matches:
+                num_i = int(num_s)
+                if wk_s not in seen_wks and 1 <= num_i <= 10:
+                    seen_wks.add(wk_s)
+                    entries.append((wk_s, num_i))
+        except Exception:
+            pass
+        self._lucky_web_feed_cache = {"ts": now_ts, "entries": entries}
+        return entries
 
     def get_seasonal_hub(
         self,
