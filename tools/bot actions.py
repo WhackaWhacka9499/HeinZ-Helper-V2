@@ -945,10 +945,15 @@ local function _resolve_loc_str(id)
   if id == nil then return '' end
   local raw = tostring(id)
   local s = _loc(raw)
-  if s == '' and type(id) ~= 'string' and Localization and Localization.GetString then
-    local okL, s2 = pcall(function() return Localization:GetString(id) end)
+  if s == '' and Localization and Localization.GetString then
+    local okL, s2 = pcall(function() return Localization:GetString(raw) end)
     if okL and type(s2) == 'string' and s2 ~= '' and s2 ~= raw then
       s = s2
+    elseif type(id) ~= 'string' then
+      local okN, s3 = pcall(function() return Localization:GetString(id) end)
+      if okN and type(s3) == 'string' and s3 ~= '' and s3 ~= raw then
+        s = s3
+      end
     end
   end
   if s ~= '' and s ~= raw then
@@ -2438,6 +2443,7 @@ _HZ_BOOTSTRAPPED_TARGETS: dict[tuple[int, int, float], float] = {}
 _HZ_FINALIZED_BRIDGE_IDS: set[int] = set()
 _PID_CTIME_CACHE: dict[int, tuple[float, float]] = {}
 _PID_CTIME_TTL_S = 10.0
+_BOUNTY_STEAL_LAST_SID: dict[int, int] = {}
 
 
 def _get_pid_create_time(pid: int) -> float:
@@ -9498,14 +9504,16 @@ def run_bounty_steal(
     dry_run: bool = False,
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Jump/scan another state and steal ONLY Golden Lv5+ bounties."""
+    """Headlessly sweep ONE foreign state via 64x90 grid and plunder Golden Lv5+ bounties without camera Lookat or home cache bleed."""
     bs_cfg = cfg.get("bounty_steal") or {}
     cross_only = bool(bs_cfg.get("cross_state_only", True))
     only_golden = bool(bs_cfg.get("only_golden", True))
     min_color = int(bs_cfg.get("min_color", 4))
     min_level = int(bs_cfg.get("min_level", 5))
     max_steals = int(bs_cfg.get("max_daily_steals", 5))
-    max_scan = max(1, int(bs_cfg.get("max_servers_scan", 4)))
+
+    with _HZ_BRIDGE_LOCK:
+        prev_target_sid = int(_BOUNTY_STEAL_LAST_SID.get(int(pid), 0) or 0)
 
     lua = f"""
 local dryRun = {str(dry_run).lower()}
@@ -9514,14 +9522,19 @@ local onlyGolden = {str(only_golden).lower()}
 local minColorCfg = {min_color}
 local minLevel = {min_level}
 local maxStealsCfg = {max_steals}
-local maxScan = {max_scan}
+local prevTargetSid = {prev_target_sid}
 
+local p = LuaEntry and LuaEntry.Player
 local snap = _get_player_snapshot()
+local homeSid = (p and p.GetSelfServerId and tonumber(_safe_call(function() return p:GetSelfServerId() end, 0))) or tonumber(snap.serverId or 0) or 0
+if homeSid <= 0 then homeSid = tonumber(snap.serverId or 0) or 0 end
+
 local out = {{
   ok = true,
   task = 'bounty_steal',
   dry_run = dryRun,
-  self_server = snap.serverId,
+  self_server = homeSid,
+  target_server = 0,
   today_steals = 0,
   max_steals = 0,
   matched_servers = {{}},
@@ -9547,7 +9560,7 @@ if dm.GetDispatchSetting then
 end
 out.today_steals = dm.GetTodayStealNum and (tonumber(_safe_call(function() return dm:GetTodayStealNum() end, 0) or 0) or 0) or 0
 out.max_steals = math.min(maxStealsCfg, gameMax)
-if out.today_steals >= out.max_steals then
+if (not dryRun) and out.today_steals >= out.max_steals then
   out.reason = 'daily_steal_limit_reached'
   table.insert(out.detail_lines, string.format('Plunder limit reached: %d/%d steals used today', out.today_steals, out.max_steals))
   return _enc(out)
@@ -9559,94 +9572,59 @@ if ItemColor and type(ItemColor) == 'table' then
 end
 if not onlyGolden then minGolden = 0 end
 
--- Collect foreign match servers and request world dispatch view if needed
-local wpm = DataCenter and DataCenter.WorldPointManager
+-- Collect foreign match servers via pairs() (dm.matchServers is sparse integer-keyed)
 local foreignSids = {{}}
 if type(dm.matchServers) == 'table' then
   for sid, active in pairs(dm.matchServers) do
     local nsid = tonumber(sid) or 0
-    if active and nsid > 0 and (not crossOnly or nsid ~= snap.serverId) then
+    if active and nsid > 0 and (not crossOnly or nsid ~= homeSid) then
       table.insert(foreignSids, nsid)
     end
   end
 end
 table.sort(foreignSids)
 out.matched_servers = foreignSids
+
+local lastSid = prevTargetSid > 0 and prevTargetSid or (tonumber(_G.__hzBountyStealLastSid or 0) or 0)
+local targetSid = 0
+if #foreignSids > 0 then
+  for _, sid in ipairs(foreignSids) do
+    if sid > lastSid then
+      targetSid = sid
+      break
+    end
+  end
+  if targetSid == 0 then
+    targetSid = foreignSids[1]
+  end
+  _G.__hzBountyStealLastSid = targetSid
+end
+out.target_server = targetSid
+
+local w = SceneManager and SceneManager.World
+local tw = tonumber(TileCountX or (w and w.tileCountX) or 1000) or 1000
+local th = tonumber(TileCountY or (w and w.tileCountY) or 1000) or 1000
+if tw <= 0 then tw = 1000 end
+if th <= 0 then th = 1000 end
+out._tile_w = tw
+out._tile_h = th
 out._min_golden = minGolden
 out._min_level = minLevel
 out._cross_only = crossOnly
-out._max_scan = maxScan
 out.ok = true
 return _enc(out)
-"""
-    scan_helper = r"""
-local dm = DataCenter and DataCenter.ActDispatchTaskDataManager
-local wpm = DataCenter and DataCenter.WorldPointManager
-local p = LuaEntry and LuaEntry.Player
-local myUid = (p and p.GetUid) and tostring(p:GetUid() or '') or ''
-local homeSid = (p and p.GetSelfServerId) and tonumber(p:GetSelfServerId() or 0) or (p and p.GetCurServerId and tonumber(p:GetCurServerId() or 0) or 0)
-local scanned, sameStateCnt, lowTierCnt = 0, 0, 0
-local cands = {}
-if wpm and wpm.allViewPoints and wpm.GetPointInfo then
-  local dispType = WorldPointType and WorldPointType.HERO_DISPATCH or 22
-  _iter_nearby_view_points(wpm, 0, 0, function(ptIdx, ptObj)
-    local ptype = tonumber(ptObj and ptObj.pointType or -1)
-    if ptype == tonumber(dispType) then
-      local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
-      local info = (pnum > 0 and wpm:GetPointInfo(pnum)) or (ptObj and ptObj.pointInfo) or ptObj
-      if _is_fresh_world_point(ptObj, info, 0, 180) then
-      local dmInfo = info and (info.dispatchMission or info._parsedExtra) or nil
-      if (not dmInfo or not dmInfo.uuid) and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
-        local ok_pb, pb = pcall(function() return PBController.ParsePbFromBytes('protobuf.DispatchMission', info.extraInfo) end)
-        if ok_pb and pb and pb.uuid then dmInfo = pb end
-      end
-      if dmInfo and dmInfo.uuid then
-        scanned = scanned + 1
-        local sid = tonumber((info and (info.serverId or info.srcServerId)) or dmInfo.serverId or 0) or 0
-        local sameState = (homeSid > 0 and sid == homeSid) or (sid == 0)
-        local samePlayer = tostring(dmInfo.ownerUid or dmInfo.uid or '') == myUid
-        if crossOnly and (sameState or samePlayer) then
-          sameStateCnt = sameStateCnt + 1
-        else
-          local cfgId = tostring(dmInfo.cfgId or dmInfo.missionId or '')
-          local row = (LocalController and LocalController.instance and TableName and TableName.LwDispatchTask)
-            and LocalController.instance():getLine(TableName.LwDispatchTask, cfgId) or nil
-          local color = tonumber((row and row:getValue('color')) or dmInfo.color or 0) or 0
-          local level = tonumber((row and row:getValue('level')) or dmInfo.level or 0) or 0
-          local stealMax = tonumber((row and row:getValue('steal_maxtimes')) or 99) or 99
-          local stealCnt = type(dmInfo.stealUids) == 'table' and #dmInfo.stealUids or 0
-          local alreadyStole = false
-          if type(dmInfo.stealUids) == 'table' then
-            for _, su in pairs(dmInfo.stealUids) do
-              if tostring(su) == myUid then alreadyStole = true; break end
-            end
-          end
-          if not alreadyStole and stealCnt < stealMax and color >= minGolden and level >= minLevel then
-            table.insert(cands, {
-              uuid = tostring(dmInfo.uuid),
-              serverId = sid,
-              pointId = pnum,
-              color = color,
-              level = level,
-            })
-          else
-            lowTierCnt = lowTierCnt + 1
-          end
-        end
-      end
-      end
-    end
-  end)
-end
 """
     base_res = _eval_json(cd, pid, lua, timeout=10.0)
     if not base_res.get("ok"):
         return base_res
 
+    home_sid = int(base_res.get("self_server") or 0)
+    target_sid = int(base_res.get("target_server") or 0)
     min_golden_val = int(base_res.pop("_min_golden", min_color))
     min_level_val = int(base_res.pop("_min_level", min_level))
     cross_only_val = bool(base_res.pop("_cross_only", cross_only))
-    max_scan_val = int(base_res.pop("_max_scan", max_scan))
+    tile_w = max(64, int(base_res.pop("_tile_w", 1000) or 1000))
+    tile_h = max(96, int(base_res.pop("_tile_h", 1000) or 1000))
     rem = max(0, int(base_res.get("max_steals", 0)) - int(base_res.get("today_steals", 0)))
     foreign_sids = list(base_res.get("matched_servers") or [])
     all_candidates: list[dict[str, Any]] = []
@@ -9654,38 +9632,13 @@ end
     steal_errors: list[str] = list(base_res.get("errors") or [])
     steal_lines: list[str] = list(base_res.get("detail_lines") or [])
 
-    def _scan_and_steal_current(do_steal: bool, limit_rem: int) -> dict[str, Any]:
-        skip_lua = "{" + ",".join(f"[{json.dumps(u)}]=true" for u in sorted(seen_uuids)) + "}"
-        scan_lua = (
-            f"local minGolden = {min_golden_val}\n"
-            f"local minLevel = {min_level_val}\n"
-            f"local crossOnly = {str(cross_only_val).lower()}\n"
-            f"local doSteal = {str(do_steal).lower()}\n"
-            f"local rem = {limit_rem}\n"
-            f"local skipUuids = {skip_lua}\n"
-            + scan_helper
-            + r"""
-table.sort(cands, function(a, b)
-  if a.level ~= b.level then return a.level > b.level end
-  return a.color > b.color
-end)
-local stolen = {}
-local errs = {}
-for _, c in ipairs(cands) do
-  if rem <= 0 then break end
-  if not skipUuids[tostring(c.uuid)] and MsgDefines and MsgDefines.DispatchSteal and SFSNetwork then
-    if doSteal then
-      local okS, errS = pcall(function() SFSNetwork.SendMessage(MsgDefines.DispatchSteal, tonumber(c.uuid) or c.uuid, c.serverId) end)
-      if not okS then table.insert(errs, 'DispatchSteal(' .. tostring(c.uuid) .. '): ' .. tostring(errS)) end
-    end
-    table.insert(stolen, c)
-    rem = rem - 1
-  end
-end
-return _enc({ok=true, scanned=scanned, same_state=sameStateCnt, low_tier=lowTierCnt, candidates=cands, stolen=stolen, errs=errs})
-"""
-        )
-        return _eval_json(cd, pid, scan_lua, timeout=10.0)
+    if base_res.get("reason") == "daily_steal_limit_reached":
+        base_res["action"] = "none"
+        return base_res
+
+    if target_sid > 0:
+        with _HZ_BRIDGE_LOCK:
+            _BOUNTY_STEAL_LAST_SID[int(pid)] = target_sid
 
     def _merge_scan(sr: dict[str, Any]) -> None:
         base_res["scanned_points"] = int(base_res.get("scanned_points", 0)) + int(sr.get("scanned", 0))
@@ -9704,25 +9657,232 @@ return _enc({ok=true, scanned=scanned, same_state=sameStateCnt, low_tier=lowTier
                 f"Plundered bounty: uuid={st_item.get('uuid')} S{st_item.get('serverId')} color={st_item.get('color')} lv={st_item.get('level')}"
             )
 
-    home_scan = _scan_and_steal_current(False, rem)
-    if home_scan.get("ok"):
-        _merge_scan(home_scan)
+    if not foreign_sids and cross_only_val:
+        base_res["reason"] = "no_foreign_match_servers"
+        if not steal_lines:
+            steal_lines.append("Plunder skipped: no foreign match servers available")
+        base_res["detail_lines"] = steal_lines
+        base_res["action"] = "none"
+        return base_res
 
-    if not dry_run and rem > 0 and foreign_sids and max_scan_val > 0:
+    if not foreign_sids and not cross_only_val:
+        # Local-only fallback when cross_state_only=False and matchServers is empty
+        local_lua = (
+            f"local minGolden = {min_golden_val}\n"
+            f"local minLevel = {min_level_val}\n"
+            f"local crossOnly = {str(cross_only_val).lower()}\n"
+            f"local doSteal = {str(not dry_run).lower()}\n"
+            f"local rem = {rem}\n"
+        ) + r"""
+local wpm = DataCenter and DataCenter.WorldPointManager
+local p = LuaEntry and LuaEntry.Player
+local myUid = (p and p.GetUid) and tostring(p:GetUid() or '') or ''
+local homeSid = (p and p.GetSelfServerId) and tonumber(p:GetSelfServerId() or 0) or (p and p.GetCurServerId and tonumber(p:GetCurServerId() or 0) or 0)
+local scanned, sameStateCnt, lowTierCnt = 0, 0, 0
+local cands = {}
+if wpm and wpm.allViewPoints and wpm.GetPointInfo then
+  local dispType = WorldPointType and WorldPointType.HERO_DISPATCH or 22
+  _iter_nearby_view_points(wpm, 0, 0, function(ptIdx, ptObj)
+    local ptype = tonumber(ptObj and ptObj.pointType or -1)
+    if ptype == tonumber(dispType) then
+      local pnum = tonumber(ptIdx) or tonumber(ptObj and ptObj.pointId) or 0
+      local info = (pnum > 0 and wpm:GetPointInfo(pnum)) or (ptObj and ptObj.pointInfo) or ptObj
+      if _is_fresh_world_point(ptObj, info, 0, 180) then
+        local dmInfo = info and (info.dispatchMission or info._parsedExtra) or nil
+        if (not dmInfo or not dmInfo.uuid) and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
+          local ok_pb, pb = pcall(function() return PBController.ParsePbFromBytes('protobuf.DispatchMission', info.extraInfo) end)
+          if ok_pb and pb and pb.uuid then dmInfo = pb end
+        end
+        if dmInfo and dmInfo.uuid then
+          scanned = scanned + 1
+          local sid = tonumber((info and (info.serverId or info.srcServerId)) or dmInfo.serverId or 0) or 0
+          local sameState = (homeSid > 0 and sid == homeSid) or (sid == 0)
+          local samePlayer = tostring(dmInfo.ownerUid or dmInfo.uid or '') == myUid
+          if crossOnly and (sameState or samePlayer) then
+            sameStateCnt = sameStateCnt + 1
+          else
+            local cfgId = tostring(dmInfo.cfgId or dmInfo.missionId or '')
+            local row = (LocalController and LocalController.instance and TableName and TableName.LwDispatchTask)
+              and LocalController.instance():getLine(TableName.LwDispatchTask, cfgId) or nil
+            local color = tonumber((row and row:getValue('color')) or dmInfo.color or 0) or 0
+            local level = tonumber((row and row:getValue('level')) or dmInfo.level or 0) or 0
+            local stealMax = tonumber((row and row:getValue('steal_maxtimes')) or 99) or 99
+            local stealCnt = type(dmInfo.stealUids) == 'table' and #dmInfo.stealUids or 0
+            local alreadyStole = false
+            if type(dmInfo.stealUids) == 'table' then
+              for _, su in pairs(dmInfo.stealUids) do
+                if tostring(su) == myUid then alreadyStole = true; break end
+              end
+            end
+            if not alreadyStole and stealCnt < stealMax and color >= minGolden and level >= minLevel then
+              table.insert(cands, { uuid = tostring(dmInfo.uuid), serverId = sid, pointId = pnum, color = color, level = level })
+            else
+              lowTierCnt = lowTierCnt + 1
+            end
+          end
+        end
+      end
+    end
+  end)
+end
+table.sort(cands, function(a, b)
+  if a.level ~= b.level then return a.level > b.level end
+  return a.color > b.color
+end)
+local stolen, errs = {}, {}
+for _, c in ipairs(cands) do
+  if rem <= 0 then break end
+  if MsgDefines and MsgDefines.DispatchSteal and SFSNetwork then
+    if doSteal then
+      local okS, errS = pcall(function() SFSNetwork.SendMessage(MsgDefines.DispatchSteal, tonumber(c.uuid) or c.uuid, c.serverId) end)
+      if not okS then table.insert(errs, 'DispatchSteal(' .. tostring(c.uuid) .. '): ' .. tostring(errS)) end
+    end
+    table.insert(stolen, c)
+    rem = rem - 1
+  end
+end
+return _enc({ok=true, scanned=scanned, same_state=sameStateCnt, low_tier=lowTierCnt, candidates=cands, stolen=stolen, errs=errs})
+"""
+        local_sr = _eval_json(cd, pid, local_lua, timeout=10.0)
+        if local_sr.get("ok"):
+            if dry_run:
+                local_sr["stolen"] = []
+            _merge_scan(local_sr)
+    elif target_sid > 0 and (dry_run or rem > 0):
         ensure_world_scene(cd, pid, wait_seconds=2.2, context=context)
-        switched = False
+        invalidate_world_scene_cache(context, pid)
+        setup_done = False
         try:
-            for fsid in foreign_sids[:max_scan_val]:
-                if rem <= 0:
-                    break
-                switched = True
-                invalidate_world_scene_cache(context, pid)
-                _eval_json(
-                    cd,
-                    pid,
-                    f"if CrossServerUtil and CrossServerUtil.OnCrossServer then CrossServerUtil.OnCrossServer({int(fsid)}, 0) end; return _enc({{ok=true}})",
-                    timeout=8.0,
-                )
+            setup_lua = f"""
+local targetSid = {target_sid}
+local homeSid = {home_sid}
+local wpm = DataCenter and DataCenter.WorldPointManager
+
+if type(_G._MasterToggles) == 'table' then
+  if _G.__hzBountyPrevMasterEnabled == nil then
+    _G.__hzBountyPrevMasterEnabled = _G._MasterToggles.masterEnabled
+  end
+  _G._MasterToggles.masterEnabled = false
+end
+
+if wpm then
+  if _G.__hzBountyPrevAoiReconcile == nil then
+    _G.__hzBountyPrevAoiReconcile = wpm.aoiReconcileEnabled
+  end
+  wpm.aoiReconcileEnabled = false
+end
+
+_G.__hzForeignBountyPoints = {{}}
+_G.__hzBountyForeignSweepSid = targetSid
+_G.__hzBountyHomeSid = homeSid
+
+local function _hzParseDispatchMission(pInfo)
+  if type(pInfo) ~= 'table' then return nil end
+  local dmInfo = pInfo.dispatchMission or pInfo._parsedExtra
+  if dmInfo and dmInfo.uuid then return dmInfo end
+  if pInfo.extraInfo and PBController and PBController.ParsePbFromBytes then
+    local ok1, pb1 = pcall(function() return PBController.ParsePbFromBytes('protobuf.DispatchMission', pInfo.extraInfo) end)
+    if ok1 and type(pb1) == 'table' and pb1.uuid then return pb1 end
+    local ok2, pb2 = pcall(function() return PBController.ParsePbFromBytes('.protobuf.DispatchMission', pInfo.extraInfo) end)
+    if ok2 and type(pb2) == 'table' and pb2.uuid then return pb2 end
+    local ok3, pb3 = pcall(function() return PBController.ParsePbFromBytes(pInfo.extraInfo, 'protobuf.DispatchMission') end)
+    if ok3 and type(pb3) == 'table' and pb3.uuid then return pb3 end
+  end
+  return dmInfo
+end
+
+if wpm then
+  local mt = getmetatable(wpm)
+  local proto = (type(mt) == 'table' and type(mt.__index) == 'table') and mt.__index or nil
+  local hookTarget = nil
+  local hookOnRaw = false
+  if rawget(wpm, 'AddPointInfo') ~= nil then
+    hookTarget = wpm
+    hookOnRaw = true
+  elseif proto and proto.AddPointInfo ~= nil then
+    hookTarget = proto
+    hookOnRaw = false
+  elseif wpm.AddPointInfo ~= nil then
+    hookTarget = wpm
+    hookOnRaw = true
+  end
+
+  if hookTarget and type(hookTarget.AddPointInfo) == 'function' then
+    if hookTarget.AddPointInfo ~= _G.__hzBountyWrapAddPointInfo then
+      _G.__hzBountyHookTarget = hookTarget
+      _G.__hzBountyHookOnRaw = hookOnRaw
+      _G.__hzBountyOrigAddPointInfo = hookTarget.AddPointInfo
+      _G.__hzBountyWrapAddPointInfo = function(selfObj, arg1, arg2, ...)
+        local activeSweep = tonumber(_G.__hzBountyForeignSweepSid or 0) or 0
+        if activeSweep > 0 then
+          local pInfo = (type(arg1) == 'table' and arg1) or (type(arg2) == 'table' and arg2) or nil
+          if type(pInfo) == 'table' then
+            local pKey = (type(arg1) ~= 'table' and arg1) or pInfo.pointIndex or pInfo.mainIndex or pInfo.pointId or 0
+            local ptSid = tonumber(pInfo.serverId or pInfo.srcServerId or 0) or 0
+            local ptType = tonumber(pInfo.pointType or -1) or -1
+            local dispType = tonumber((WorldPointType and WorldPointType.HERO_DISPATCH) or 22) or 22
+            local curHome = tonumber(_G.__hzBountyHomeSid or 0) or 0
+            if ptType == dispType and (ptSid == activeSweep or ptSid == 0 or (curHome > 0 and ptSid ~= curHome)) then
+              local dmInfo = _hzParseDispatchMission(pInfo)
+              local storeKey = tostring((dmInfo and dmInfo.uuid) or pKey or (#(_G.__hzForeignBountyPoints or {{}}) + 1))
+              if type(_G.__hzForeignBountyPoints) ~= 'table' then _G.__hzForeignBountyPoints = {{}} end
+              _G.__hzForeignBountyPoints[storeKey] = {{
+                pKey = pKey,
+                serverId = (ptSid > 0 and ptSid or activeSweep),
+                pointType = ptType,
+                pointInfo = pInfo,
+                dispatchMission = dmInfo,
+                seenAt = os.time(),
+              }}
+            end
+          end
+          return
+        end
+        local origFn = _G.__hzBountyOrigAddPointInfo
+        if type(origFn) == 'function' then
+          return origFn(selfObj, arg1, arg2, ...)
+        end
+      end
+      hookTarget.AddPointInfo = _G.__hzBountyWrapAddPointInfo
+    end
+  end
+
+  local desertTarget = nil
+  if rawget(wpm, 'AddDesertInfo') ~= nil then
+    desertTarget = wpm
+  elseif proto and proto.AddDesertInfo ~= nil then
+    desertTarget = proto
+  elseif wpm.AddDesertInfo ~= nil then
+    desertTarget = wpm
+  end
+  if desertTarget and type(desertTarget.AddDesertInfo) == 'function' then
+    if desertTarget.AddDesertInfo ~= _G.__hzBountyWrapAddDesertInfo then
+      _G.__hzBountyDesertHookTarget = desertTarget
+      _G.__hzBountyOrigAddDesertInfo = desertTarget.AddDesertInfo
+      _G.__hzBountyWrapAddDesertInfo = function(selfObj, ...)
+        if tonumber(_G.__hzBountyForeignSweepSid or 0) > 0 then
+          return
+        end
+        local origFn = _G.__hzBountyOrigAddDesertInfo
+        if type(origFn) == 'function' then
+          return origFn(selfObj, ...)
+        end
+      end
+      desertTarget.AddDesertInfo = _G.__hzBountyWrapAddDesertInfo
+    end
+  end
+end
+
+if CrossServerUtil and CrossServerUtil.OnCrossServer then
+  CrossServerUtil.OnCrossServer(targetSid, 0)
+end
+return _enc({{ok=true}})
+"""
+            setup_done = True
+            setup_res = _eval_json(cd, pid, setup_lua, timeout=8.0)
+            if not setup_res.get("ok"):
+                steal_errors.append(str(setup_res.get("error") or "foreign_setup_failed"))
+            else:
                 for _ in range(10):
                     conn_st = _eval_json(
                         cd,
@@ -9733,69 +9893,312 @@ return _enc({ok=true, scanned=scanned, same_state=sameStateCnt, low_tier=lowTier
                     if conn_st.get("conn"):
                         break
                     time.sleep(0.25)
-                time.sleep(0.45)
-                for vx, vy in ((600, 600), (450, 450), (750, 750)):
-                    if rem <= 0:
-                        break
-                    _eval_json(
+                time.sleep(0.35)
+
+                # Build exact 64x90 zero-gap svLod=1 grid (16x12 = 192 sectors on 1000x1000 map)
+                xs = list(range(32, tile_w - 31, 64))
+                if not xs:
+                    xs = [max(0, tile_w // 2)]
+                elif xs[-1] < (tile_w - 36):
+                    xs.append(tile_w - 32)
+                ys = list(range(48, tile_h - 47, 90))
+                if not ys:
+                    ys = [max(0, tile_h // 2)]
+                elif ys[-1] < (tile_h - 51):
+                    ys.append(tile_h - 48)
+                sectors = [(gx, gy) for gx in xs for gy in ys]
+
+                batch_size = 16
+                for b_idx in range(0, len(sectors), batch_size):
+                    batch = sectors[b_idx : b_idx + batch_size]
+                    coords_lua = "{" + ",".join(f"{{{int(cx)},{int(cy)}}}" for cx, cy in batch) + "}"
+                    sweep_lua = f"""
+local targetSid = {target_sid}
+local sectors = {coords_lua}
+local wpm = DataCenter and DataCenter.WorldPointManager
+local p = LuaEntry and LuaEntry.Player
+local worldId = (p and p.GetCurWorldId and tonumber(_safe_call(function() return p:GetCurWorldId() end, 0))) or 0
+if wpm then
+  local prevX = wpm.reqPos and wpm.reqPos.x or nil
+  local prevY = wpm.reqPos and wpm.reqPos.y or nil
+  for _, sec in ipairs(sectors) do
+    local cx, cy = sec[1], sec[2]
+    if wpm.isInit == true and wpm.DoSendViewRequest then
+      wpm.waitingForReply = false
+      pcall(function() wpm:DoSendViewRequest(cx, cy, 1, targetSid) end)
+    elseif SFSNetwork and SFSNetwork.SendMessage and MsgDefines and MsgDefines.GetViewLevelWorldInfo then
+      pcall(function() SFSNetwork.SendMessage(MsgDefines.GetViewLevelWorldInfo, cx, cy, 0, 1, targetSid, worldId, nil, 0) end)
+    end
+  end
+  if wpm.reqPos and prevX ~= nil and prevY ~= nil then
+    if type(wpm.reqPos.Set) == 'function' then
+      pcall(function() wpm.reqPos:Set(prevX, prevY) end)
+    else
+      wpm.reqPos.x = prevX
+      wpm.reqPos.y = prevY
+    end
+  end
+  if wpm.ParseServerDataAsync then
+    for _ = 1, 8 do
+      local mq = type(wpm.messageQueue) == 'table' and #wpm.messageQueue or 0
+      local pma = type(wpm.pointMessageArray) == 'table' and #wpm.pointMessageArray or 0
+      if mq == 0 and pma == 0 then break end
+      pcall(function() wpm:ParseServerDataAsync() end)
+    end
+  end
+end
+return _enc({{ok=true, sent=#sectors}})
+"""
+                    b_res = _eval_json(cd, pid, sweep_lua, timeout=8.0)
+                    if not b_res.get("ok"):
+                        steal_errors.append(str(b_res.get("error") or "sweep_batch_failed"))
+                    time.sleep(0.12)
+
+                # Drain queued server replies through ParseServerDataAsync into isolated hook table
+                empty_ticks = 0
+                for _ in range(15):
+                    time.sleep(0.12)
+                    drain_res = _eval_json(
                         cd,
                         pid,
-                        f"""
-                        local w = SceneManager and SceneManager.World
-                        if w and w.Camera then
-                          local z = w.Camera.GetInitZoom and w.Camera:GetInitZoom() or 100.0
-                          pcall(function() w.Camera:SetZoom(z) end)
-                          if w.Lookat and w.TileXYToWorld then
-                            pcall(function() w:Lookat(w:TileXYToWorld({vx}, {vy})) end)
-                          end
-                        end
+                        """
                         local wpm = DataCenter and DataCenter.WorldPointManager
-                        if wpm and wpm.DoSendViewRequest then
-                          pcall(function() wpm:DoSendViewRequest({vx}, {vy}, 1, {int(fsid)}) end)
+                        local mq, pma = 0, 0
+                        if wpm then
+                          if wpm.ParseServerDataAsync then
+                            for _ = 1, 16 do
+                              local c1 = type(wpm.messageQueue) == 'table' and #wpm.messageQueue or 0
+                              local c2 = type(wpm.pointMessageArray) == 'table' and #wpm.pointMessageArray or 0
+                              if c1 == 0 and c2 == 0 then break end
+                              pcall(function() wpm:ParseServerDataAsync() end)
+                            end
+                          end
+                          mq = type(wpm.messageQueue) == 'table' and #wpm.messageQueue or 0
+                          pma = type(wpm.pointMessageArray) == 'table' and #wpm.pointMessageArray or 0
                         end
-                        return _enc({{ok=true}})
+                        return _enc({ok=true, mq=mq, pma=pma})
                         """,
                         timeout=6.0,
                     )
-                    time.sleep(0.95)
-                    sr = _scan_and_steal_current(True, rem)
-                    if sr.get("ok"):
-                        newly_stolen = []
-                        for st_item in sr.get("stolen") or []:
-                            su = str(st_item.get("uuid") or "")
-                            if su and su not in seen_uuids:
-                                newly_stolen.append(st_item)
-                        sr["stolen"] = newly_stolen
-                        _merge_scan(sr)
-                        rem = max(0, rem - len(newly_stolen))
+                    if int(drain_res.get("mq") or 0) == 0 and int(drain_res.get("pma") or 0) == 0:
+                        empty_ticks += 1
+                        if empty_ticks >= 2:
+                            break
+                    else:
+                        empty_ticks = 0
+
+                # Rank isolated type-22 points and plunder (ONLY when not dry_run)
+                collect_lua = (
+                    f"local minGolden = {min_golden_val}\n"
+                    f"local minLevel = {min_level_val}\n"
+                    f"local crossOnly = {str(cross_only_val).lower()}\n"
+                    f"local doSteal = {str(not dry_run).lower()}\n"
+                    f"local rem = {rem}\n"
+                    f"local homeSid = {home_sid}\n"
+                ) + r"""
+local p = LuaEntry and LuaEntry.Player
+local myUid = (p and p.GetUid) and tostring(p:GetUid() or '') or ''
+if homeSid <= 0 and p and p.GetSelfServerId then
+  homeSid = tonumber(_safe_call(function() return p:GetSelfServerId() end, 0)) or 0
+end
+local scanned, sameStateCnt, lowTierCnt = 0, 0, 0
+local cands = {}
+local seenCands = {}
+local bucket = _G.__hzForeignBountyPoints or {}
+
+for _, entry in pairs(bucket) do
+  if type(entry) == 'table' then
+    local info = entry.pointInfo or entry
+    local dmInfo = entry.dispatchMission or (info and (info.dispatchMission or info._parsedExtra)) or nil
+    if (not dmInfo or not dmInfo.uuid) and info and info.extraInfo and PBController and PBController.ParsePbFromBytes then
+      local ok1, pb1 = pcall(function() return PBController.ParsePbFromBytes('protobuf.DispatchMission', info.extraInfo) end)
+      if ok1 and type(pb1) == 'table' and pb1.uuid then
+        dmInfo = pb1
+      else
+        local ok2, pb2 = pcall(function() return PBController.ParsePbFromBytes('.protobuf.DispatchMission', info.extraInfo) end)
+        if ok2 and type(pb2) == 'table' and pb2.uuid then
+          dmInfo = pb2
+        else
+          local ok3, pb3 = pcall(function() return PBController.ParsePbFromBytes(info.extraInfo, 'protobuf.DispatchMission') end)
+          if ok3 and type(pb3) == 'table' and pb3.uuid then dmInfo = pb3 end
+        end
+      end
+    end
+    if dmInfo and dmInfo.uuid then
+      scanned = scanned + 1
+      local sid = tonumber((info and (info.serverId or info.srcServerId)) or entry.serverId or dmInfo.serverId or 0) or 0
+      local sameState = (homeSid > 0 and sid == homeSid) or (sid == 0)
+      local samePlayer = (myUid ~= '' and tostring(dmInfo.ownerUid or dmInfo.uid or '') == myUid)
+      if crossOnly and (sameState or samePlayer) then
+        sameStateCnt = sameStateCnt + 1
+      else
+        local cfgId = tostring(dmInfo.cfgId or dmInfo.missionId or '')
+        local row = (LocalController and LocalController.instance and TableName and TableName.LwDispatchTask)
+          and LocalController.instance():getLine(TableName.LwDispatchTask, cfgId) or nil
+        local color = tonumber((row and row.getValue and row:getValue('color')) or (row and row.color) or dmInfo.color or 0) or 0
+        local level = tonumber((row and row.getValue and row:getValue('level')) or (row and row.level) or dmInfo.level or 0) or 0
+        local stealMax = tonumber((row and row.getValue and row:getValue('steal_maxtimes')) or (row and row.steal_maxtimes) or 99) or 99
+        local stealCnt = type(dmInfo.stealUids) == 'table' and #dmInfo.stealUids or 0
+        local alreadyStole = false
+        if myUid ~= '' and type(dmInfo.stealUids) == 'table' then
+          for _, su in pairs(dmInfo.stealUids) do
+            if tostring(su) == myUid then alreadyStole = true; break end
+          end
+        end
+        local uStr = tostring(dmInfo.uuid)
+        if not alreadyStole and stealCnt < stealMax and color >= minGolden and level >= minLevel then
+          if not seenCands[uStr] then
+            seenCands[uStr] = true
+            local pnum = tonumber(entry.pKey or (info and (info.pointIndex or info.mainIndex or info.pointId))) or 0
+            table.insert(cands, {
+              uuid = uStr,
+              serverId = sid,
+              pointId = pnum,
+              color = color,
+              level = level,
+            })
+          end
+        else
+          lowTierCnt = lowTierCnt + 1
+        end
+      end
+    end
+  end
+end
+
+table.sort(cands, function(a, b)
+  if a.level ~= b.level then return a.level > b.level end
+  return a.color > b.color
+end)
+
+local stolen = {}
+local errs = {}
+if doSteal and rem > 0 then
+  for _, c in ipairs(cands) do
+    if rem <= 0 then break end
+    if MsgDefines and MsgDefines.DispatchSteal and SFSNetwork and SFSNetwork.SendMessage then
+      local okS, errS = pcall(function() SFSNetwork.SendMessage(MsgDefines.DispatchSteal, tonumber(c.uuid) or c.uuid, c.serverId) end)
+      if okS then
+        table.insert(stolen, c)
+        rem = rem - 1
+      else
+        table.insert(errs, 'DispatchSteal(' .. tostring(c.uuid) .. '): ' .. tostring(errS))
+      end
+    end
+  end
+end
+return _enc({ok=true, scanned=scanned, same_state=sameStateCnt, low_tier=lowTierCnt, candidates=cands, stolen=stolen, errs=errs})
+"""
+                sr = _eval_json(cd, pid, collect_lua, timeout=10.0)
+                if sr.get("ok"):
+                    _merge_scan(sr)
         finally:
-            if switched:
+            if setup_done:
                 _eval_json(
                     cd,
                     pid,
                     """
-                    if CrossServerUtil and CrossServerUtil.OnBackSelfServer then pcall(function() CrossServerUtil.OnBackSelfServer() end) end
-                    local w = SceneManager and SceneManager.World
-                    local p = LuaEntry and LuaEntry.Player
-                    if w and p and p.GetMainWorldPos and SceneUtils and SceneUtils.IndexToTileXY and w.Lookat and w.TileXYToWorld then
-                      local pos = tonumber(p:GetMainWorldPos() or 0) or 0
-                      if pos > 0 then
-                        local hx, hy = SceneUtils.IndexToTileXY(pos)
-                        pcall(function() w:Lookat(w:TileXYToWorld(hx, hy)) end)
-                      end
-                      if w.UpdateViewRequest then pcall(function() w:UpdateViewRequest() end) end
+                    _G.__hzBountyForeignSweepSid = nil
+                    _G.__hzForeignBountyPoints = nil
+                    _G.__hzBountyHomeSid = nil
+
+                    if _G.__hzBountyHookTarget and _G.__hzBountyOrigAddPointInfo then
+                      _G.__hzBountyHookTarget.AddPointInfo = _G.__hzBountyOrigAddPointInfo
+                    end
+                    _G.__hzBountyHookTarget = nil
+                    _G.__hzBountyHookOnRaw = nil
+                    _G.__hzBountyOrigAddPointInfo = nil
+                    _G.__hzBountyWrapAddPointInfo = nil
+
+                    if _G.__hzBountyDesertHookTarget and _G.__hzBountyOrigAddDesertInfo then
+                      _G.__hzBountyDesertHookTarget.AddDesertInfo = _G.__hzBountyOrigAddDesertInfo
+                    end
+                    _G.__hzBountyDesertHookTarget = nil
+                    _G.__hzBountyOrigAddDesertInfo = nil
+                    _G.__hzBountyWrapAddDesertInfo = nil
+
+                    local wpm = DataCenter and DataCenter.WorldPointManager
+                    if wpm and _G.__hzBountyPrevAoiReconcile ~= nil then
+                      wpm.aoiReconcileEnabled = _G.__hzBountyPrevAoiReconcile
+                    end
+                    _G.__hzBountyPrevAoiReconcile = nil
+
+                    if CrossServerUtil and CrossServerUtil.OnBackSelfServer then
+                      pcall(function() CrossServerUtil.OnBackSelfServer() end)
                     end
                     return _enc({ok=true})
                     """,
                     timeout=8.0,
                 )
-                time.sleep(0.6)
+                for _ in range(8):
+                    home_chk = _eval_json(
+                        cd,
+                        pid,
+                        f"""
+                        local p = LuaEntry and LuaEntry.Player
+                        local inSelf = (p and p.IsInSelfServer) and _safe_call(function() return p:IsInSelfServer() end, false) or false
+                        local curSid = (p and p.GetCurServerId) and tonumber(_safe_call(function() return p:GetCurServerId() end, 0)) or 0
+                        return _enc({{ok=true, home=(inSelf == true or ({home_sid} > 0 and curSid == {home_sid}))}})
+                        """,
+                        timeout=6.0,
+                    )
+                    if home_chk.get("home"):
+                        break
+                    time.sleep(0.25)
+
+                _eval_json(
+                    cd,
+                    pid,
+                    f"""
+                    local homeSid = {home_sid}
+                    local targetSid = {target_sid}
+                    local wpm = DataCenter and DataCenter.WorldPointManager
+                    if wpm and type(wpm.allViewPoints) == 'table' and homeSid > 0 then
+                      local toDrop = {{}}
+                      for k, pt in pairs(wpm.allViewPoints) do
+                        local ptInfo = (type(pt) == 'table' and pt.pointInfo) or pt
+                        local psid = tonumber((type(ptInfo) == 'table' and (ptInfo.serverId or ptInfo.srcServerId)) or 0) or 0
+                        if psid > 0 and psid ~= homeSid then
+                          table.insert(toDrop, k)
+                        end
+                      end
+                      for _, k in ipairs(toDrop) do
+                        wpm.allViewPoints[k] = nil
+                      end
+                    end
+
+                    if targetSid > 0 then
+                      if type(_G._PersistentWorldPointCacheByServer) == 'table' then _G._PersistentWorldPointCacheByServer[targetSid] = nil end
+                      if type(_G._PersistentDesertCacheByServer) == 'table' then _G._PersistentDesertCacheByServer[targetSid] = nil end
+                      if type(_G._MasterHqByOwnerUid) == 'table' then _G._MasterHqByOwnerUid[targetSid] = nil end
+                      if type(_G._MasterHqByMainIdx) == 'table' then _G._MasterHqByMainIdx[targetSid] = nil end
+                      if type(_G._MasterCacheGridByServer) == 'table' then _G._MasterCacheGridByServer[targetSid] = nil end
+                    end
+
+                    if homeSid > 0 then
+                      _G._MasterActiveWorldSid = homeSid
+                      if type(_G.RestoreWorldMapCache) == 'function' then
+                        pcall(_G.RestoreWorldMapCache, homeSid)
+                      end
+                    end
+
+                    if type(_G._MasterToggles) == 'table' and _G.__hzBountyPrevMasterEnabled ~= nil then
+                      _G._MasterToggles.masterEnabled = _G.__hzBountyPrevMasterEnabled
+                    end
+                    _G.__hzBountyPrevMasterEnabled = nil
+                    return _enc({{ok=true}})
+                    """,
+                    timeout=8.0,
+                )
+                invalidate_world_scene_cache(context, pid)
 
     base_res["candidates"] = all_candidates
     base_res["errors"] = steal_errors
     if not steal_lines:
         steal_lines.append(
-            f"Plunder scan: scanned={base_res.get('scanned_points', 0)} points, stolen={len(base_res.get('stolen') or [])}, steals={base_res.get('today_steals', 0)}/{base_res.get('max_steals', 0)}"
+            f"Plunder scan: target=S{target_sid}, scanned={base_res.get('scanned_points', 0)} points, "
+            f"candidates={len(all_candidates)}, stolen={len(base_res.get('stolen') or [])}, "
+            f"steals={base_res.get('today_steals', 0)}/{base_res.get('max_steals', 0)}"
         )
     base_res["detail_lines"] = steal_lines
     base_res["action"] = "completed" if len(base_res.get("stolen") or []) > 0 else "none"
@@ -10069,10 +10472,31 @@ local function _calc_form_power(formObj)
       local aid = maxSol and tonumber(maxSol.armyId or maxSol.id or 0) or 0
       local cs = (af and af.GetCurSoldierNum and formObj.uuid) and (tonumber(_safe_call(function() return af:GetCurSoldierNum(formObj.uuid) end, 0)) or 0) or 0
       if cs <= 0 then cs = tonumber(formObj.totalSoldierNum or formObj.maxNum or 0) or 0 end
-      if aid > 0 and cs > 0 then solTbl[aid] = cs end
+      if aid > 0 and cs > 0 then solTbl[tostring(aid)] = cs end
       local ok, mp = pcall(function() return MarchUtil.GetFormationPower(hArg, solTbl, formObj.index or 1) end)
       if ok and tonumber(mp) then pw = math.floor(tonumber(mp) or 0) end
     end
+  end
+  -- Live-verified: MarchUtil needs real hero objects keyed by uuid + string armyId keys (F1 ~134M vs 0 before)
+  if pw <= 0 and MarchUtil and MarchUtil.GetFormationPower and hm and hm.GetHeroByUuid and type(formObj.heroes) == 'table' then
+    local hMap = {{}}
+    for hk, hv in pairs(formObj.heroes) do
+      local ho = hm:GetHeroByUuid(hk) or hm:GetHeroByUuid(hv)
+      if type(ho) == 'table' and ho.uuid then hMap[ho.uuid] = ho end
+    end
+    if next(hMap) ~= nil then
+      local maxSol2 = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
+      local aid2 = maxSol2 and (maxSol2.armyId or maxSol2.id) or nil
+      local cs2 = (af and af.GetCurSoldierNum and formObj.uuid) and (tonumber(_safe_call(function() return af:GetCurSoldierNum(formObj.uuid) end, 0)) or 0) or 0
+      if cs2 <= 0 then cs2 = tonumber(formObj.totalSoldierNum or formObj.maxNum or 0) or 0 end
+      local solStr = {{}}
+      if aid2 and cs2 > 0 then solStr[tostring(aid2)] = cs2 end
+      local ok2, mp2 = pcall(function() return MarchUtil.GetFormationPower(hMap, solStr, formObj.index or 1) end)
+      if ok2 and tonumber(mp2) then pw = math.floor(tonumber(mp2) or 0) end
+    end
+  end
+  if pw <= 0 and af and af.GetDefenceFormationPower then
+    pw = math.floor(tonumber(_safe_call(function() return af:GetDefenceFormationPower(formObj.index or 1) end, 0)) or 0)
   end
   if pw <= 0 and hm and type(formObj.heroes) == 'table' then
     local sumH = 0
@@ -10223,11 +10647,12 @@ end
 out.remaining_slots = math.max(0, cfgMax - usedSlotIdx)
 
 -- Cross-state Truck Raids (exact 5-arg TryAttackTrain(trainUuid, trainServerId, formation, formationPower, armyId))
+out.remaining_raids = 0
+out.skipped_no_reward = 0
 if atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
   if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end
   local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
   out.enemy_trucks_seen = 0
-  for _ in pairs(enemies) do out.enemy_trucks_seen = out.enemy_trucks_seen + 1 end
   local remAtk = atkLimit - out.rob_count
   local maxTargetPower = out.f1_power - atkMargin
   local atkForm = (st.GetMaxBattlePowerFreeAttackFormation and _safe_call(function() return st:GetMaxBattlePowerFreeAttackFormation() end, nil))
@@ -10238,39 +10663,201 @@ if atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
   local maxSol = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
   local atkArmyId = (maxSol and tostring(maxSol.armyId or maxSol.id or '')) or ''
 
+  local candidates = {{}}
   for _, tr in pairs(enemies) do
-    if remAtk <= 0 then break end
+    out.enemy_trucks_seen = out.enemy_trucks_seen + 1
     if type(tr) == 'table' and tr.uuid then
       local tSid = tonumber(tr.serverId or 0) or 0
       local tPow = tonumber(tr.power or tr.totalPower or tr.formationPower or 0) or 0
+      local tQual = tonumber(tr.quality or tr.color or tr.level or 1) or 1
+      local noReward = (tr.hasReward == false) or (tr.isRobbed == true) or (tr.completeness ~= nil and (tonumber(tr.completeness) or 0) <= 0)
       if atkCrossOnly and (tSid <= 0 or (snap.serverId > 0 and tSid == snap.serverId)) then
         out.skipped_same_state = out.skipped_same_state + 1
+      elseif noReward then
+        out.skipped_no_reward = out.skipped_no_reward + 1
       elseif maxTargetPower <= 0 or tPow <= 0 or tPow > maxTargetPower then
         out.skipped_too_strong = out.skipped_too_strong + 1
-      elseif atkForm then
-        if not dryRun and st.TryAttackTrain then
-          local okA, errA = pcall(function()
-            st:TryAttackTrain(tr.uuid, tSid, atkForm, atkPower, atkArmyId)
-          end)
-          if not okA then table.insert(out.errors, 'TryAttackTrain(' .. tostring(tr.uuid) .. '): ' .. tostring(errA)) end
-        end
-        table.insert(out.attacked, {{
-          uuid = tostring(tr.uuid),
-          serverId = tSid,
-          targetPower = tPow,
-          f1Power = atkPower,
-          margin = atkPower - tPow,
-        }})
-        table.insert(out.detail_lines, string.format('Raided cross-state truck uuid=%s S%d (targetPow=%d vs atkPow=%d)', tostring(tr.uuid), tSid, tPow, atkPower))
-        remAtk = remAtk - 1
+      else
+        table.insert(candidates, {{ tr = tr, sid = tSid, pow = tPow, qual = tQual }})
       end
     end
   end
+
+  table.sort(candidates, function(a, b)
+    if a.qual ~= b.qual then return a.qual > b.qual end
+    return a.pow < b.pow
+  end)
+
+  for _, c in ipairs(candidates) do
+    if remAtk <= 0 then break end
+    if atkForm then
+      local tr = c.tr
+      if not dryRun and st.TryAttackTrain then
+        local okA, errA = pcall(function()
+          st:TryAttackTrain(tr.uuid, c.sid, atkForm, atkPower, atkArmyId)
+        end)
+        if not okA then table.insert(out.errors, 'TryAttackTrain(' .. tostring(tr.uuid) .. '): ' .. tostring(errA)) end
+      end
+      table.insert(out.attacked, {{
+        uuid = tostring(tr.uuid),
+        serverId = c.sid,
+        quality = c.qual,
+        targetPower = c.pow,
+        f1Power = atkPower,
+        margin = atkPower - c.pow,
+      }})
+      table.insert(out.detail_lines, string.format('Raided cross-state truck uuid=%s S%d Q%d (targetPow=%d vs atkPow=%d)', tostring(tr.uuid), c.sid, c.qual, c.pow, atkPower))
+      remAtk = remAtk - 1
+    end
+  end
+  out.remaining_raids = remAtk
 end
 
 return _enc(out)
 """
     res = _eval_json(cd, pid, lua, timeout=12.0)
+
+    # If live cross-state raiding still has remaining attacks after the initial list, refresh cross-state trucks (up to 4 rounds) and keep attacking
+    raid_refreshes = 0
+    if (
+        not dry_run
+        and atk_enabled
+        and res.get("ok")
+        and int(res.get("f1_power") or 0) > 0
+        and int(res.get("remaining_raids") or 0) > 0
+    ):
+        attacked_uuids = {str(a.get("uuid") or "") for a in (res.get("attacked") or []) if a.get("uuid")}
+        rem_raids = int(res.get("remaining_raids") or 0)
+        for _ref_idx in range(4):
+            if rem_raids <= 0:
+                break
+            ref_lua = r"""
+local out = { ok = true, refreshed = false }
+local td = DataCenter and DataCenter.LWTrainDataManager
+if td then
+  if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end
+  if td.TryGetTrainList then
+    local okR, errR = pcall(function() td:TryGetTrainList(true) end)
+    out.refreshed = okR and true or false
+    if not okR then out.error = tostring(errR) end
+  end
+end
+return _enc(out)
+"""
+            ref_res = _eval_json(cd, pid, ref_lua, timeout=6.0)
+            if not ref_res.get("refreshed"):
+                break
+            raid_refreshes += 1
+            time.sleep(0.9)
+            seen_lua_arr = ",".join(f"['{u}']=true" for u in sorted(attacked_uuids) if u)
+            raid_pass_lua = f"""
+local atkLimit = {atk_limit}
+local atkMargin = {atk_margin}
+local atkCrossOnly = {"true" if atk_cross_only else "false"}
+local f1PowerBase = {int(res.get("f1_power") or 0)}
+local alreadyAttacked = {{{seen_lua_arr}}}
+local out = {{
+  ok = true,
+  rob_count = 0,
+  enemy_trucks_seen = 0,
+  skipped_same_state = 0,
+  skipped_too_strong = 0,
+  skipped_no_reward = 0,
+  attacked = {{}},
+  detail_lines = {{}},
+  errors = {{}},
+  remaining_raids = 0,
+}}
+local st = DataCenter and DataCenter.LWMyStationDataManager
+local td = DataCenter and DataCenter.LWTrainDataManager
+local am = DataCenter and DataCenter.ArmyManager
+local af = DataCenter and DataCenter.ArmyFormationDataManager
+local p = LuaEntry and LuaEntry.Player
+local selfSid = 0
+if p then
+  local okS, sv = pcall(function() return (p.GetCurServerId and p:GetCurServerId()) or p.serverId or 0 end)
+  if okS then selfSid = tonumber(sv or 0) or 0 end
+end
+if not st or not td then return _enc(out) end
+out.rob_count = st.GetRobCount and (tonumber(_safe_call(function() return st:GetRobCount() end, 0)) or 0) or 0
+local remAtk = math.max(0, atkLimit - out.rob_count)
+if remAtk <= 0 then return _enc(out) end
+if td.SetFilterLocalServer then pcall(function() td:SetFilterLocalServer(false) end) end
+local enemies = td.GetEnemyTruckList and _safe_call(function() return td:GetEnemyTruckList() end, {{}}) or {{}}
+local maxTargetPower = f1PowerBase - atkMargin
+local atkForm = (st.GetMaxBattlePowerFreeAttackFormation and _safe_call(function() return st:GetMaxBattlePowerFreeAttackFormation() end, nil))
+  or (st.GetAttackFormationByIndex and _safe_call(function() return st:GetAttackFormationByIndex(1) end, nil))
+  or (af and af.GetOneArmyInfoByIndex and _safe_call(function() return af:GetOneArmyInfoByIndex(1) end, nil))
+local maxSol = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
+local atkArmyId = (maxSol and tostring(maxSol.armyId or maxSol.id or '')) or ''
+local candidates = {{}}
+for _, tr in pairs(enemies) do
+  out.enemy_trucks_seen = out.enemy_trucks_seen + 1
+  if type(tr) == 'table' and tr.uuid and not alreadyAttacked[tostring(tr.uuid)] then
+    local tSid = tonumber(tr.serverId or 0) or 0
+    local tPow = tonumber(tr.power or tr.totalPower or tr.formationPower or 0) or 0
+    local tQual = tonumber(tr.quality or tr.color or tr.level or 1) or 1
+    local noReward = (tr.hasReward == false) or (tr.isRobbed == true) or (tr.completeness ~= nil and (tonumber(tr.completeness) or 0) <= 0)
+    if atkCrossOnly and (tSid <= 0 or (selfSid > 0 and tSid == selfSid)) then
+      out.skipped_same_state = out.skipped_same_state + 1
+    elseif noReward then
+      out.skipped_no_reward = out.skipped_no_reward + 1
+    elseif maxTargetPower <= 0 or tPow <= 0 or tPow > maxTargetPower then
+      out.skipped_too_strong = out.skipped_too_strong + 1
+    else
+      table.insert(candidates, {{ tr = tr, sid = tSid, pow = tPow, qual = tQual }})
+    end
+  end
+end
+table.sort(candidates, function(a, b)
+  if a.qual ~= b.qual then return a.qual > b.qual end
+  return a.pow < b.pow
+end)
+for _, c in ipairs(candidates) do
+  if remAtk <= 0 then break end
+  if atkForm and st.TryAttackTrain then
+    local tr = c.tr
+    local okA, errA = pcall(function()
+      st:TryAttackTrain(tr.uuid, c.sid, atkForm, f1PowerBase, atkArmyId)
+    end)
+    if not okA then table.insert(out.errors, 'TryAttackTrain(' .. tostring(tr.uuid) .. '): ' .. tostring(errA)) end
+    table.insert(out.attacked, {{
+      uuid = tostring(tr.uuid),
+      serverId = c.sid,
+      quality = c.qual,
+      targetPower = c.pow,
+      f1Power = f1PowerBase,
+      margin = f1PowerBase - c.pow,
+    }})
+    table.insert(out.detail_lines, string.format('Raided cross-state truck uuid=%s S%d Q%d after refresh (targetPow=%d vs atkPow=%d)', tostring(tr.uuid), c.sid, c.qual, c.pow, f1PowerBase))
+    remAtk = remAtk - 1
+  end
+end
+out.remaining_raids = remAtk
+return _enc(out)
+"""
+            pass_res = _eval_json(cd, pid, raid_pass_lua, timeout=8.0)
+            if not pass_res.get("ok"):
+                break
+            res["enemy_trucks_seen"] = int(res.get("enemy_trucks_seen") or 0) + int(pass_res.get("enemy_trucks_seen") or 0)
+            res["skipped_same_state"] = int(res.get("skipped_same_state") or 0) + int(pass_res.get("skipped_same_state") or 0)
+            res["skipped_too_strong"] = int(res.get("skipped_too_strong") or 0) + int(pass_res.get("skipped_too_strong") or 0)
+            res["skipped_no_reward"] = int(res.get("skipped_no_reward") or 0) + int(pass_res.get("skipped_no_reward") or 0)
+            new_atks = list(pass_res.get("attacked") or [])
+            if new_atks:
+                res["attacked"] = list(res.get("attacked") or []) + new_atks
+                for a in new_atks:
+                    if a.get("uuid"):
+                        attacked_uuids.add(str(a["uuid"]))
+            if pass_res.get("detail_lines"):
+                res["detail_lines"] = list(res.get("detail_lines") or []) + list(pass_res["detail_lines"])
+            if pass_res.get("errors"):
+                res["errors"] = list(res.get("errors") or []) + list(pass_res["errors"])
+            rem_raids = int(pass_res.get("remaining_raids") or 0)
+            res["remaining_raids"] = rem_raids
+            if pass_res.get("rob_count") is not None:
+                res["rob_count"] = max(int(res.get("rob_count") or 0), int(pass_res.get("rob_count") or 0))
+        res["raid_refreshes"] = raid_refreshes
     if claimed_uuids:
         res["claimed_uuids"] = claimed_uuids
     if claimed_details:
@@ -10955,34 +11542,27 @@ return _enc(v)
 
 
 def snapshot_formations_and_gear(cd: Any, pid: int) -> dict[str, Any]:
-    """Capture snapshot of all formation layouts and hero gear loadouts for safety."""
+    """Capture exact canonical snapshot of all formations, marching heroes, and hero gear ownership."""
     lua = r"""
-local out = { ok = true, formations = {}, gear_map = {}, f1_hero_uuids = {}, f1_gear_sets = {} }
+local out = {
+  ok = true,
+  formations = {},
+  by_hero = {},
+  by_equip = {},
+  gear_map = {},
+  all_equip_count = 0,
+  slot_map = { weapon = { 1, 2 }, armor = { 3, 4 } },
+  f1_locked = false,
+  marching_hero_ids = {},
+  marching_hero_uuids = {},
+  f1_hero_uuids = {},
+  f1_gear_sets = {},
+}
 local afm = DataCenter and (DataCenter.ArmyFormationDataManager or DataCenter.ArmyFormationManager)
-if afm and afm.ArmyFormationList then
-  for k, f in pairs(afm.ArmyFormationList) do
-    if type(f) == "table" then
-      local fHeroes = {}
-      if f.heroes and type(f.heroes) == "table" then
-        for hk, hv in pairs(f.heroes) do
-          local hid = (type(hk) == "string" and #hk > 5 and hk) or (type(hk) == "number" and hk > 100000 and tostring(hk)) or (type(hv) == "table" and (hv.uuid or hv.heroId or hv.id)) or hv
-          if hid and tostring(hid) ~= "" and tostring(hid) ~= "0" then table.insert(fHeroes, tostring(hid)) end
-        end
-      end
-      table.insert(out.formations, {
-        index = tonumber(f.index or k) or 0,
-        uuid = tostring(f.uuid or ''),
-        name = tostring(f.name or ''),
-        heroes = fHeroes
-      })
-    end
-  end
-end
-
 local hem = DataCenter and DataCenter.HeroEquipManager
+local hdm = DataCenter and DataCenter.HeroDataManager
 
 -- Hero ID <-> UUID bidirectional mapping via HeroDataManager
-local hdm = DataCenter and DataCenter.HeroDataManager
 local uuidToHeroId = {}
 local heroIdToUuid = {}
 if hdm then
@@ -10991,78 +11571,91 @@ if hdm then
     for _, h in pairs(hList) do
       if type(h) == "table" then
         local huuid = tostring(h.uuid or "")
-        local hid = tostring(h.heroId or h.id or "")
-        if huuid ~= "" and hid ~= "" then
-          uuidToHeroId[huuid] = hid
-          heroIdToUuid[hid] = huuid
+        local hid = tonumber(h.heroId or h.id or 0) or 0
+        if huuid ~= "" and hid > 0 then
+          local hidStr = tostring(hid)
+          uuidToHeroId[huuid] = hidStr
+          heroIdToUuid[hidStr] = huuid
         end
       end
     end
   end
 end
 
-if hem and hem.heroEquipMap then
-  for hid, eqList in pairs(hem.heroEquipMap) do
-    local sMap = {}
-    if type(eqList) == "table" then
-      for slot, eq in pairs(eqList) do
-        local eqUuid = type(eq) == "table" and (eq.uuid or eq.id) or tostring(eq or '')
-        if eqUuid and eqUuid ~= '' then sMap[tostring(slot)] = eqUuid end
+local function _extract_form_heroes(f)
+  local list = {}
+  if type(f) ~= "table" then return list end
+  if type(f.heroUuids) == "table" and #f.heroUuids > 0 then
+    for _, hu in ipairs(f.heroUuids) do
+      local s = tostring(hu or "")
+      if s ~= "" and s ~= "0" then table.insert(list, s) end
+    end
+  elseif type(f.heroes) == "table" then
+    for hk, hv in pairs(f.heroes) do
+      local hid = (type(hk) == "string" and (uuidToHeroId[hk] ~= nil or #hk > 5 or not tonumber(hk)) and hk)
+        or (type(hk) == "number" and hk > 100000 and tostring(hk))
+        or (type(hv) == "table" and (hv.uuid or hv.heroId or hv.id))
+        or hv
+      if hid and tostring(hid) ~= "" and tostring(hid) ~= "0" then
+        table.insert(list, tostring(hid))
       end
     end
-    local hidStr = tostring(hid)
-    out.gear_map[hidStr] = sMap
-    if uuidToHeroId[hidStr] and not out.gear_map[uuidToHeroId[hidStr]] then
-      out.gear_map[uuidToHeroId[hidStr]] = sMap
-    end
-    if heroIdToUuid[hidStr] and not out.gear_map[heroIdToUuid[hidStr]] then
-      out.gear_map[heroIdToUuid[hidStr]] = sMap
-    end
   end
+  return list
 end
 
--- Also inspect hem.allEquip to discover equipped gear and build ranked sets
-local heroEquipRank = {}
-if hem and hem.allEquip then
-  for eqId, eq in pairs(hem.allEquip) do
-    if type(eq) == "table" then
-      local eqHero = tostring(eq.heroId or eq.heroUuid or eq.ownerUuid or eq.ownerId or "")
-      local slot = tostring(eq.slot or eq.pos or eq.equipSlot or 1)
-      local eqUuid = tostring(eq.uuid or eq.id or eqId or "")
-      local eqLv = tonumber(eq.level or eq.lv or eq.quality or 1) or 1
-      if eqHero ~= "" and eqHero ~= "0" and eqUuid ~= "" then
-        if not out.gear_map[eqHero] then out.gear_map[eqHero] = {} end
-        if not out.gear_map[eqHero][slot] then out.gear_map[eqHero][slot] = eqUuid end
-        local crossId = uuidToHeroId[eqHero] or heroIdToUuid[eqHero]
-        if crossId then
-          if not out.gear_map[crossId] then out.gear_map[crossId] = {} end
-          if not out.gear_map[crossId][slot] then out.gear_map[crossId][slot] = eqUuid end
-        end
-
-        local rankKey = uuidToHeroId[eqHero] or eqHero
-        if not heroEquipRank[rankKey] then heroEquipRank[rankKey] = { hero = rankKey, totalLv = 0, count = 0, gears = {} } end
-        heroEquipRank[rankKey].totalLv = heroEquipRank[rankKey].totalLv + eqLv
-        heroEquipRank[rankKey].count = heroEquipRank[rankKey].count + 1
-        heroEquipRank[rankKey].gears[slot] = eqUuid
+-- Collect marching formation UUIDs
+local inMarchFormUuids = {}
+if afm and afm.GetInMarchArmyFormationUuids then
+  local ok_im, im = pcall(function() return afm:GetInMarchArmyFormationUuids() end)
+  if ok_im and type(im) == "table" then
+    for k, v in pairs(im) do
+      if type(v) == "string" and v ~= "" then
+        inMarchFormUuids[v] = true
+      elseif type(v) == "number" and v > 0 then
+        inMarchFormUuids[tostring(v)] = true
+      elseif v == true and type(k) == "string" and k ~= "" then
+        inMarchFormUuids[k] = true
       end
     end
   end
 end
 
--- Identify F1 heroes (or active formation with deployed heroes) and their 5 gear sets
+-- Inspect formations: f1_locked is ONLY true when index==1 is marching (never when only F2/F3/F4 marches)
 local f_active = nil
 local f1IsLocked = false
 local formList = (afm and afm.GetArmyFormationList and _safe_call(function() return afm:GetArmyFormationList() end, nil)) or (afm and afm.ArmyFormationList) or {}
 if type(formList) == "table" then
-  for _, f in pairs(formList) do
+  for k, f in pairs(formList) do
     if type(f) == "table" then
+      local fIdx = tonumber(f.index or 0) or 0
+      local fUuid = tostring(f.uuid or "")
       local fState = tonumber(f.state or 0) or 0
-      local hasMarch = (f.marchUuid and tostring(f.marchUuid) ~= '' and tostring(f.marchUuid) ~= '0')
-      if tonumber(f.index or 0) == 1 then
-        if fState ~= 0 or hasMarch then f1IsLocked = true end
+      local hasMarch = (f.marchUuid and tostring(f.marchUuid) ~= "" and tostring(f.marchUuid) ~= "0")
+      local isMarching = (fState ~= 0) or hasMarch or (fUuid ~= "" and inMarchFormUuids[fUuid] == true)
+      local fHeroes = _extract_form_heroes(f)
+      table.insert(out.formations, {
+        index = fIdx > 0 and fIdx or (tonumber(k) or 0),
+        uuid = fUuid,
+        name = tostring(f.name or ""),
+        state = fState,
+        is_marching = isMarching,
+        heroes = fHeroes,
+      })
+      if fIdx == 1 then
+        if isMarching then f1IsLocked = true end
         if not f_active then f_active = f end
-      elseif fState ~= 0 or hasMarch then
-        f1IsLocked = true
+      end
+      if isMarching then
+        for _, hRef in ipairs(fHeroes) do
+          out.marching_hero_uuids[hRef] = true
+          local mappedId = uuidToHeroId[hRef]
+          if mappedId then
+            out.marching_hero_ids[mappedId] = true
+          elseif tonumber(hRef) and tonumber(hRef) > 0 and tonumber(hRef) < 1000000000 then
+            out.marching_hero_ids[tostring(tonumber(hRef))] = true
+          end
+        end
       end
     end
   end
@@ -11074,11 +11667,6 @@ if type(formList) == "table" then
       end
     end
   end
-  if not f_active and formList[1] then f_active = formList[1] end
-end
-if afm and afm.GetInMarchArmyFormationUuids then
-  local ok_im, im = pcall(function() return afm:GetInMarchArmyFormationUuids() end)
-  if ok_im and type(im) == "table" and next(im) ~= nil then f1IsLocked = true end
 end
 if afm and afm.IsFormationMarching then
   local ok_m, m = pcall(function() return afm:IsFormationMarching(1) end)
@@ -11086,50 +11674,83 @@ if afm and afm.IsFormationMarching then
 end
 out.f1_locked = f1IsLocked
 
-local f1Heroes = {}
-if f_active then
-  if f_active.heroUuids and type(f_active.heroUuids) == "table" and #f_active.heroUuids > 0 then
-    for idx = 1, 5 do
-      if f_active.heroUuids[idx] then table.insert(f1Heroes, f_active.heroUuids[idx]) end
-    end
-  end
-  if #f1Heroes == 0 and f_active.heroes and type(f_active.heroes) == "table" then
-    for hk, hv in pairs(f_active.heroes) do
-      local hid = (type(hk) == "string" and #hk > 5 and hk) or (type(hk) == "number" and hk > 100000 and tostring(hk)) or (type(hv) == "table" and (hv.uuid or hv.heroId or hv.id)) or hv
-      if hid and tostring(hid) ~= "" and tostring(hid) ~= "0" then
-        table.insert(f1Heroes, tostring(hid))
+-- Canonical equipment ownership snapshot from hem.allEquip (numeric heroId keys only; tracks every piece including unequipped=0)
+local heroEquipRank = {}
+if hem and type(hem.allEquip) == "table" then
+  for eqKey, eq in pairs(hem.allEquip) do
+    if type(eq) == "table" then
+      local eqUuidNum = tonumber(eq.uuid or eq.id or eqKey or 0) or 0
+      if eqUuidNum > 0 then
+        out.all_equip_count = out.all_equip_count + 1
+        local rawOwner = eq.heroId or eq.heroUuid or eq.ownerId or eq.ownerUuid or 0
+        local ownerNum = tonumber(rawOwner) or 0
+        if ownerNum <= 0 or ownerNum > 1000000000 then
+          local mapped = uuidToHeroId[tostring(rawOwner)]
+          ownerNum = mapped and (tonumber(mapped) or 0) or 0
+        end
+        out.by_equip[tostring(eqUuidNum)] = ownerNum
+        if ownerNum > 0 then
+          local hidStr = tostring(ownerNum)
+          local slotStr = tostring(tonumber(eq.slot or eq.pos or eq.equipSlot or 1) or 1)
+          local eqPow = tonumber(eq._equipPower or eq.equipPower or eq.power or eq.level or 1) or 1
+          if not out.by_hero[hidStr] then out.by_hero[hidStr] = {} end
+          out.by_hero[hidStr][slotStr] = eqUuidNum
+          if not heroEquipRank[hidStr] then
+            heroEquipRank[hidStr] = { hero = hidStr, totalPow = 0, count = 0, gears = {} }
+          end
+          heroEquipRank[hidStr].totalPow = heroEquipRank[hidStr].totalPow + eqPow
+          heroEquipRank[hidStr].count = heroEquipRank[hidStr].count + 1
+          heroEquipRank[hidStr].gears[slotStr] = eqUuidNum
+        end
       end
     end
   end
 end
 
-for idx = 1, math.min(5, #f1Heroes) do
-  local hid = f1Heroes[idx]
-  if hid then
-    local hidStr = tostring(hid)
-    table.insert(out.f1_hero_uuids, hidStr)
-    local gset = out.gear_map[hidStr]
-    if (not gset or next(gset) == nil) and uuidToHeroId[hidStr] then
-      gset = out.gear_map[uuidToHeroId[hidStr]]
-    end
-    if (not gset or next(gset) == nil) and heroIdToUuid[hidStr] then
-      gset = out.gear_map[heroIdToUuid[hidStr]]
-    end
-    if gset and next(gset) ~= nil then
-      table.insert(out.f1_gear_sets, gset)
+-- Fallback to hem.heroEquipMap if allEquip was empty (e.g. unit mocks)
+if out.all_equip_count == 0 and hem and type(hem.heroEquipMap) == "table" then
+  for hid, eqList in pairs(hem.heroEquipMap) do
+    if type(eqList) == "table" then
+      local ownerNum = tonumber(hid) or 0
+      if ownerNum <= 0 or ownerNum > 1000000000 then
+        local mapped = uuidToHeroId[tostring(hid)]
+        ownerNum = mapped and (tonumber(mapped) or 0) or 0
+      end
+      if ownerNum > 0 then
+        local hidStr = tostring(ownerNum)
+        if not out.by_hero[hidStr] then out.by_hero[hidStr] = {} end
+        for slot, eq in pairs(eqList) do
+          local eqUuidNum = tonumber(type(eq) == "table" and (eq.uuid or eq.id) or eq) or 0
+          if eqUuidNum > 0 then
+            out.all_equip_count = out.all_equip_count + 1
+            out.by_hero[hidStr][tostring(slot)] = eqUuidNum
+            out.by_equip[tostring(eqUuidNum)] = ownerNum
+          end
+        end
+      end
     end
   end
 end
 
--- Fallback to top 5 highest-level equipped sets in hem.allEquip if F1 sets are missing/insufficient
+out.gear_map = out.by_hero
+
+-- Populate f1_hero_uuids and f1_gear_sets for backward compatibility
+local f1Heroes = _extract_form_heroes(f_active)
+for idx = 1, math.min(5, #f1Heroes) do
+  local hidStr = tostring(f1Heroes[idx])
+  table.insert(out.f1_hero_uuids, hidStr)
+  local canonicalId = uuidToHeroId[hidStr] or hidStr
+  local gset = out.by_hero[canonicalId]
+  if gset and next(gset) ~= nil then
+    table.insert(out.f1_gear_sets, gset)
+  end
+end
 if #out.f1_gear_sets < 5 and next(heroEquipRank) ~= nil then
   local rankedList = {}
-  for _, r in pairs(heroEquipRank) do
-    table.insert(rankedList, r)
-  end
+  for _, r in pairs(heroEquipRank) do table.insert(rankedList, r) end
   table.sort(rankedList, function(a, b)
     if a.count ~= b.count then return a.count > b.count end
-    return a.totalLv > b.totalLv
+    return a.totalPow > b.totalPow
   end)
   for _, r in ipairs(rankedList) do
     if #out.f1_gear_sets >= 5 then break end
@@ -11144,69 +11765,640 @@ if #out.f1_gear_sets < 5 and next(heroEquipRank) ~= nil then
 end
 
 _G.__hzOriginalGearSnapshot = out
+_G.__hzBreakoutEquipHandled = nil
 return _enc(out)
 """
     return _eval_json(cd, pid, lua, timeout=8.0)
 
 
-def restore_formations_and_gear(cd: Any, pid: int) -> dict[str, Any]:
-    """Restore all hero gear back to original owners and formation layouts from snapshot."""
-    lua = r"""
-local out = { ok = true, restored_count = 0, errors = {} }
-local snap = _G.__hzOriginalGearSnapshot
-if not snap or not snap.gear_map or snap.f1_locked then
-  out.reason = snap and snap.f1_locked and "f1_was_locked_no_gear_swapped" or "no_gear_snapshot_found"
-  _G.__hzOriginalGearSnapshot = nil
+def _equip_breakout_gear_for_camp(
+    cd: Any,
+    pid: int,
+    camp: int,
+    prefill: bool = True,
+) -> dict[str, Any]:
+    """Equip the top 5 weapons (slots 1,2) and top 5 armors (slots 3,4) by power onto the 5 selected breakout heroes."""
+    plan_and_uninstall_lua = (
+        f"local camp = {int(camp)}\n"
+        f"local doPrefill = {'true' if prefill else 'false'}\n"
+    ) + r"""
+local out = {
+  ok = true,
+  camp = camp,
+  skipped = false,
+  reason = "",
+  target_hero_ids = {},
+  install_plan = {},
+  uninstalled_count = 0,
+  already_optimal_count = 0,
+  weapon_slots_planned = 0,
+  armor_slots_planned = 0,
+  errors = {},
+}
+local lo = DataCenter and DataCenter.LandingOperationsDataManager
+local hd = DataCenter and DataCenter.HeroDataManager
+local hem = DataCenter and DataCenter.HeroEquipManager
+local afm = DataCenter and (DataCenter.ArmyFormationDataManager or DataCenter.ArmyFormationManager)
+if not hem or type(hem.allEquip) ~= "table" or not hd then
+  out.skipped = true
+  out.reason = "managers_unavailable"
   return _enc(out)
 end
 
-local hem = DataCenter and DataCenter.HeroEquipManager
-local hdm = DataCenter and DataCenter.HeroDataManager
-local installMsg = (MsgDefines and MsgDefines.HeroEquipInstall) or "hero.equip.install"
-
-for origHeroId, slots in pairs(snap.gear_map) do
-  if type(slots) == "table" then
-    local eqArr = {}
-    for _, eqUuid in pairs(slots) do
-      local numEq = tonumber(eqUuid)
-      if numEq and numEq > 0 then
-        table.insert(eqArr, numEq)
-      end
+-- Build hero uuid -> heroId map
+local uuidToHeroId = {}
+local allHeroes = (hd.GetAllHeroList and _safe_call(function() return hd:GetAllHeroList() end, nil)) or hd.allHeroList or hd.allHero or {}
+if type(allHeroes) == "table" then
+  for _, h in pairs(allHeroes) do
+    if type(h) == "table" then
+      local hu = tostring(h.uuid or "")
+      local hid = tonumber(h.heroId or h.id or 0) or 0
+      if hu ~= "" and hid > 0 then uuidToHeroId[hu] = tostring(hid) end
     end
-    if #eqArr > 0 then
-      local numHeroId = tonumber(origHeroId)
-      if (not numHeroId or numHeroId > 1000000000) and hdm then
-        local h = hdm.GetHeroByUuid and _safe_call(function() return hdm:GetHeroByUuid(origHeroId) end, nil)
-        if h and (h.heroId or h.id) then numHeroId = tonumber(h.heroId or h.id) end
-      end
-      if numHeroId and numHeroId > 0 then
-        local toInstall = {}
-        for _, eqNum in ipairs(eqArr) do
-          local eqObj = hem and hem.GetEquipByUuid and _safe_call(function() return hem:GetEquipByUuid(eqNum) end, nil)
-          local ownerId = eqObj and tonumber(eqObj.heroId or 0) or 0
-          if ownerId == 0 then
-            table.insert(toInstall, eqNum)
+  end
+end
+
+-- Live march guard: block swaps if F1 (index==1) is marching or if any selected camp hero is marching; never steal from any marching hero
+local inMarchUuids = {}
+if afm and afm.GetInMarchArmyFormationUuids then
+  local ok_im, im = pcall(function() return afm:GetInMarchArmyFormationUuids() end)
+  if ok_im and type(im) == "table" then
+    for k, v in pairs(im) do
+      if type(v) == "string" and v ~= "" then inMarchUuids[v] = true
+      elseif type(v) == "number" and v > 0 then inMarchUuids[tostring(v)] = true
+      elseif v == true and type(k) == "string" and k ~= "" then inMarchUuids[k] = true end
+    end
+  end
+end
+local f1Marching = false
+local marchingHeroIds = {}
+local marchingHeroUuids = {}
+local formList = (afm and afm.GetArmyFormationList and _safe_call(function() return afm:GetArmyFormationList() end, nil)) or (afm and afm.ArmyFormationList) or {}
+if type(formList) == "table" then
+  for _, f in pairs(formList) do
+    if type(f) == "table" then
+      local fIdx = tonumber(f.index or 0) or 0
+      local fUuid = tostring(f.uuid or "")
+      local fState = tonumber(f.state or 0) or 0
+      local hasMarch = (f.marchUuid and tostring(f.marchUuid) ~= "" and tostring(f.marchUuid) ~= "0")
+      local isM = (fState ~= 0) or hasMarch or (fUuid ~= "" and inMarchUuids[fUuid] == true)
+      if fIdx == 1 and isM then f1Marching = true end
+      if isM then
+        local fh = {}
+        if type(f.heroUuids) == "table" and #f.heroUuids > 0 then
+          for _, hu in ipairs(f.heroUuids) do table.insert(fh, tostring(hu or "")) end
+        elseif type(f.heroes) == "table" then
+          for hk, hv in pairs(f.heroes) do
+            local hu = (type(hk) == "string" and (uuidToHeroId[hk] ~= nil or #hk > 5 or not tonumber(hk)) and hk)
+              or (type(hk) == "number" and hk > 100000 and tostring(hk))
+              or (type(hv) == "table" and (hv.uuid or hv.heroId or hv.id))
+              or hv
+            if hu and tostring(hu) ~= "" and tostring(hu) ~= "0" then table.insert(fh, tostring(hu)) end
           end
         end
-        if #toInstall > 0 then
-          local ok = false
-          if hem and hem.HeroEquipInstall then
-            ok = pcall(function() hem:HeroEquipInstall(numHeroId, toInstall) end)
+        for _, hRef in ipairs(fh) do
+          marchingHeroUuids[hRef] = true
+          local mid = uuidToHeroId[hRef]
+          if mid then marchingHeroIds[mid] = true
+          elseif tonumber(hRef) and tonumber(hRef) > 0 and tonumber(hRef) < 1000000000 then
+            marchingHeroIds[tostring(tonumber(hRef))] = true
           end
-          if not ok and SFSNetwork and SFSNetwork.SendMessage then
-            pcall(function() SFSNetwork.SendMessage(installMsg, numHeroId, toInstall) end)
+        end
+      end
+    end
+  end
+end
+if afm and afm.IsFormationMarching then
+  local ok_m, m = pcall(function() return afm:IsFormationMarching(1) end)
+  if ok_m and m then f1Marching = true end
+end
+if f1Marching or (_G.__hzOriginalGearSnapshot and _G.__hzOriginalGearSnapshot.f1_locked) then
+  out.skipped = true
+  out.reason = "f1_marching"
+  return _enc(out)
+end
+
+-- Select the 5 breakout heroes for this camp (sorted strongest -> weakest)
+local selected = {}
+if doPrefill then
+  for _, h in pairs(allHeroes) do
+    if type(h) == "table" and tonumber(h.camp or 0) == camp then
+      table.insert(selected, h)
+    end
+  end
+else
+  local curH = (lo and lo.GetBattleHeroByCamp and _safe_call(function() return lo:GetBattleHeroByCamp(camp) end, nil)) or {}
+  for i = 1, 5 do
+    if curH[i] then
+      local hu = type(curH[i]) == "table" and curH[i].uuid or curH[i]
+      local hObj = (hd.GetHeroByUuid and _safe_call(function() return hd:GetHeroByUuid(hu) end, nil)) or (type(curH[i]) == "table" and curH[i]) or nil
+      if type(hObj) == "table" then table.insert(selected, hObj) end
+    end
+  end
+end
+table.sort(selected, function(a, b)
+  local pa = tonumber((HeroUtils and HeroUtils.GetHeroPower and HeroUtils.GetHeroPower(a)) or a.power or 0) or 0
+  local pb = tonumber((HeroUtils and HeroUtils.GetHeroPower and HeroUtils.GetHeroPower(b)) or b.power or 0) or 0
+  if pa ~= pb then return pa > pb end
+  return (tonumber(a.heroId or a.id or 0) or 0) < (tonumber(b.heroId or b.id or 0) or 0)
+end)
+
+local targetHeroes = {}
+for i = 1, math.min(5, #selected) do
+  local h = selected[i]
+  local hid = tonumber(h.heroId or h.id or 0) or 0
+  local hu = tostring(h.uuid or "")
+  if hid > 0 then
+    if marchingHeroIds[tostring(hid)] or (hu ~= "" and marchingHeroUuids[hu]) then
+      out.skipped = true
+      out.reason = "target_hero_marching"
+      return _enc(out)
+    end
+    table.insert(targetHeroes, hid)
+    table.insert(out.target_hero_ids, hid)
+  end
+end
+if #targetHeroes == 0 then
+  out.skipped = true
+  out.reason = "no_target_heroes"
+  return _enc(out)
+end
+
+-- Index all eligible gear across Weapon slots {1,2} and Armor slots {3,4}, excluding gear worn by marching heroes
+local bySlot = { [1] = {}, [2] = {}, [3] = {}, [4] = {} }
+local currentSlotEquip = {}
+for eqKey, eq in pairs(hem.allEquip) do
+  if type(eq) == "table" then
+    local eqUuid = tonumber(eq.uuid or eq.id or eqKey or 0) or 0
+    local slot = tonumber(eq.slot or eq.pos or eq.equipSlot or 0) or 0
+    local owner = tonumber(eq.heroId or 0) or 0
+    if eqUuid > 0 and slot >= 1 and slot <= 4 then
+      if owner > 0 then
+        if not currentSlotEquip[owner] then currentSlotEquip[owner] = {} end
+        currentSlotEquip[owner][slot] = eqUuid
+      end
+      if owner == 0 or not marchingHeroIds[tostring(owner)] then
+        table.insert(bySlot[slot], {
+          uuid = eqUuid,
+          owner = owner,
+          slot = slot,
+          power = tonumber(eq._equipPower or eq.equipPower or eq.power or 0) or 0,
+          promote = tonumber(eq.promote or 0) or 0,
+          level = tonumber(eq.level or eq.lv or 0) or 0,
+        })
+      end
+    end
+  end
+end
+
+for s = 1, 4 do
+  table.sort(bySlot[s], function(a, b)
+    if a.power ~= b.power then return a.power > b.power end
+    if a.promote ~= b.promote then return a.promote > b.promote end
+    if a.level ~= b.level then return a.level > b.level end
+    return a.uuid < b.uuid
+  end)
+end
+
+-- Pair hero rank i (1..#targetHeroes) with top i piece in each weapon/armor slot
+local uninstallByOwner = {}
+local uninstallSeen = {}
+local function _queue_uninst(ownerId, eqUuid)
+  if ownerId <= 0 or eqUuid <= 0 then return end
+  local k = tostring(ownerId) .. ":" .. tostring(eqUuid)
+  if uninstallSeen[k] then return end
+  uninstallSeen[k] = true
+  if not uninstallByOwner[ownerId] then uninstallByOwner[ownerId] = {} end
+  table.insert(uninstallByOwner[ownerId], eqUuid)
+end
+
+local planByHero = {}
+for i = 1, #targetHeroes do
+  local thid = targetHeroes[i]
+  local heroInst = {}
+  for s = 1, 4 do
+    local best = bySlot[s][i]
+    if best then
+      if best.owner == thid then
+        out.already_optimal_count = out.already_optimal_count + 1
+      else
+        if best.owner > 0 then
+          _queue_uninst(best.owner, best.uuid)
+        end
+        local curOnTarget = currentSlotEquip[thid] and currentSlotEquip[thid][s] or 0
+        if curOnTarget > 0 and curOnTarget ~= best.uuid then
+          _queue_uninst(thid, curOnTarget)
+        end
+        table.insert(heroInst, best.uuid)
+      end
+      if s <= 2 then out.weapon_slots_planned = out.weapon_slots_planned + 1
+      else out.armor_slots_planned = out.armor_slots_planned + 1 end
+    end
+  end
+  if #heroInst > 0 then
+    table.insert(planByHero, { hero_id = thid, equip_uuids = heroInst })
+  end
+end
+
+-- Phase A: Execute batch uninstalls (never pass empty array)
+local uninstMsg = (MsgDefines and MsgDefines.HeroEquipUninstall) or "hero.equip.uninstall"
+for ownerId, eqArr in pairs(uninstallByOwner) do
+  if #eqArr > 0 then
+    local okU = false
+    local errU = nil
+    if hem.HeroEquipUninstall then
+      okU, errU = pcall(function() hem:HeroEquipUninstall(ownerId, eqArr) end)
+    end
+    if not okU and SFSNetwork and SFSNetwork.SendMessage then
+      okU, errU = pcall(function() SFSNetwork.SendMessage(uninstMsg, ownerId, eqArr) end)
+    end
+    if okU then
+      out.uninstalled_count = out.uninstalled_count + #eqArr
+    else
+      table.insert(out.errors, "uninstall(" .. tostring(ownerId) .. "): " .. tostring(errU))
+    end
+  end
+end
+
+out.install_plan = planByHero
+if #planByHero == 0 then
+  _G.__hzBreakoutEquipHandled = true
+end
+return _enc(out)
+"""
+    phase_a = _eval_json(cd, pid, plan_and_uninstall_lua, timeout=8.0)
+    if not phase_a.get("ok") or phase_a.get("skipped"):
+        return phase_a
+
+    install_plan = list(phase_a.get("install_plan") or [])
+    if int(phase_a.get("uninstalled_count") or 0) > 0:
+        time.sleep(0.35)
+
+    installed_count = 0
+    install_errors: list[str] = list(phase_a.get("errors") or [])
+    if install_plan:
+        plan_entries_lua: list[str] = []
+        for entry in install_plan:
+            hid = int(entry.get("hero_id") or 0)
+            eqs = [int(u) for u in (entry.get("equip_uuids") or []) if int(u) > 0]
+            if hid > 0 and eqs:
+                eq_csv = ",".join(str(u) for u in eqs)
+                plan_entries_lua.append(f"{{ hero_id = {hid}, equip_uuids = {{{eq_csv}}} }}")
+        if plan_entries_lua:
+            install_lua = (
+                "local plan = {\n" + ",\n".join(plan_entries_lua) + "\n}\n"
+            ) + r"""
+local out = { ok = true, installed_count = 0, errors = {} }
+local hem = DataCenter and DataCenter.HeroEquipManager
+if not hem then return _enc(out) end
+local installMsg = (MsgDefines and MsgDefines.HeroEquipInstall) or "hero.equip.install"
+local eqByUuid = {}
+if type(hem.allEquip) == "table" then
+  for eqKey, eq in pairs(hem.allEquip) do
+    if type(eq) == "table" then
+      local u = tonumber(eq.uuid or eq.id or eqKey or 0) or 0
+      if u > 0 then eqByUuid[u] = eq end
+    end
+  end
+end
+for _, item in ipairs(plan) do
+  local hid = tonumber(item.hero_id or 0) or 0
+  local ready = {}
+  for _, u in ipairs(item.equip_uuids or {}) do
+    local eqObj = (hem.GetEquipByUuid and _safe_call(function() return hem:GetEquipByUuid(u) end, nil)) or eqByUuid[u]
+    local owner = eqObj and (tonumber(eqObj.heroId or 0) or 0) or 0
+    if owner == 0 then
+      table.insert(ready, u)
+    end
+  end
+  if hid > 0 and #ready > 0 then
+    local okI = false
+    local errI = nil
+    if hem.HeroEquipInstall then
+      okI, errI = pcall(function() hem:HeroEquipInstall(hid, ready) end)
+    end
+    if not okI and SFSNetwork and SFSNetwork.SendMessage then
+      okI, errI = pcall(function() SFSNetwork.SendMessage(installMsg, hid, ready) end)
+    end
+    if okI then
+      out.installed_count = out.installed_count + #ready
+    else
+      table.insert(out.errors, "install(" .. tostring(hid) .. "): " .. tostring(errI))
+    end
+  end
+end
+_G.__hzBreakoutEquipHandled = true
+return _enc(out)
+"""
+            phase_b = _eval_json(cd, pid, install_lua, timeout=8.0)
+            installed_count = int(phase_b.get("installed_count") or 0)
+            install_errors.extend(list(phase_b.get("errors") or []))
+            if installed_count > 0:
+                time.sleep(0.35)
+
+    return {
+        "ok": True,
+        "camp": int(camp),
+        "skipped": False,
+        "reason": "",
+        "target_hero_ids": phase_a.get("target_hero_ids") or [],
+        "uninstalled_count": int(phase_a.get("uninstalled_count") or 0),
+        "installed_count": installed_count,
+        "already_optimal_count": int(phase_a.get("already_optimal_count") or 0),
+        "weapon_slots_planned": int(phase_a.get("weapon_slots_planned") or 0),
+        "armor_slots_planned": int(phase_a.get("armor_slots_planned") or 0),
+        "errors": install_errors,
+    }
+
+
+def restore_formations_and_gear(cd: Any, pid: int) -> dict[str, Any]:
+    """Restore every moved weapon and armor piece back to its exact original owner in 2 Python-paced passes."""
+    total_uninstalled = 0
+    total_restored = 0
+    all_errors: list[str] = []
+    mismatch_count = 0
+    attempts_run = 0
+    reason = ""
+
+    pass1_uninstall_lua = r"""
+local out = { ok = true, has_snapshot = false, uninstalled_count = 0, errors = {}, reason = "" }
+local snap = _G.__hzOriginalGearSnapshot
+if not snap or (not snap.by_equip and not snap.gear_map) then
+  out.reason = "no_gear_snapshot_found"
+  _G.__hzOriginalGearSnapshot = nil
+  _G.__hzBreakoutEquipHandled = nil
+  return _enc(out)
+end
+out.has_snapshot = true
+local hem = DataCenter and DataCenter.HeroEquipManager
+local hd = DataCenter and DataCenter.HeroDataManager
+local afm = DataCenter and (DataCenter.ArmyFormationDataManager or DataCenter.ArmyFormationManager)
+if not hem then
+  out.reason = "hem_unavailable"
+  return _enc(out)
+end
+
+-- Build origByEquip: eqUuidNum -> origHeroIdNum (0 if originally unequipped)
+local origByEquip = {}
+if type(snap.by_equip) == "table" and next(snap.by_equip) ~= nil then
+  for eqK, origH in pairs(snap.by_equip) do
+    local u = tonumber(eqK) or 0
+    if u > 0 then origByEquip[u] = tonumber(origH or 0) or 0 end
+  end
+elseif type(snap.gear_map) == "table" then
+  for origHeroId, slots in pairs(snap.gear_map) do
+    local hid = tonumber(origHeroId) or 0
+    if hid > 0 and type(slots) == "table" then
+      for _, eqUuid in pairs(slots) do
+        local u = tonumber(eqUuid) or 0
+        if u > 0 then origByEquip[u] = hid end
+      end
+    end
+  end
+end
+
+-- Collect live marching hero IDs so we never uninstall from an active march
+local uuidToHeroId = {}
+if hd then
+  local allH = (hd.GetAllHeroList and _safe_call(function() return hd:GetAllHeroList() end, nil)) or hd.allHeroList or hd.allHero or {}
+  if type(allH) == "table" then
+    for _, h in pairs(allH) do
+      if type(h) == "table" and h.uuid and (h.heroId or h.id) then
+        uuidToHeroId[tostring(h.uuid)] = tostring(tonumber(h.heroId or h.id) or 0)
+      end
+    end
+  end
+end
+local marchingHeroIds = {}
+local formList = (afm and afm.GetArmyFormationList and _safe_call(function() return afm:GetArmyFormationList() end, nil)) or (afm and afm.ArmyFormationList) or {}
+if type(formList) == "table" then
+  for _, f in pairs(formList) do
+    if type(f) == "table" then
+      local fState = tonumber(f.state or 0) or 0
+      local hasMarch = (f.marchUuid and tostring(f.marchUuid) ~= "" and tostring(f.marchUuid) ~= "0")
+      if fState ~= 0 or hasMarch then
+        if type(f.heroes) == "table" then
+          for hk, hv in pairs(f.heroes) do
+            local hu = (type(hk) == "string" and (uuidToHeroId[hk] ~= nil or #hk > 5 or not tonumber(hk)) and hk)
+              or (type(hk) == "number" and hk > 100000 and tostring(hk))
+              or (type(hv) == "table" and (hv.uuid or hv.heroId or hv.id))
+              or hv
+            if hu then
+              local mid = uuidToHeroId[tostring(hu)] or tostring(hu)
+              marchingHeroIds[mid] = true
+            end
           end
-          out.restored_count = out.restored_count + #toInstall
         end
       end
     end
   end
 end
 
-_G.__hzOriginalGearSnapshot = nil
+-- Pass 1: Uninstall any piece currently on a wrong owner (including pieces that started unequipped=0)
+local uninstByOwner = {}
+local eqLookup = {}
+if type(hem.allEquip) == "table" then
+  for eqKey, eq in pairs(hem.allEquip) do
+    if type(eq) == "table" then
+      local u = tonumber(eq.uuid or eq.id or eqKey or 0) or 0
+      if u > 0 then eqLookup[u] = eq end
+    end
+  end
+end
+for eqNum, origOwner in pairs(origByEquip) do
+  local eqObj = (hem.GetEquipByUuid and _safe_call(function() return hem:GetEquipByUuid(eqNum) end, nil)) or eqLookup[eqNum]
+  if type(eqObj) == "table" then
+    local curOwner = tonumber(eqObj.heroId or 0) or 0
+    if curOwner > 0 and curOwner ~= origOwner and not marchingHeroIds[tostring(curOwner)] then
+      if not uninstByOwner[curOwner] then uninstByOwner[curOwner] = {} end
+      table.insert(uninstByOwner[curOwner], eqNum)
+    end
+  end
+end
+
+local uninstMsg = (MsgDefines and MsgDefines.HeroEquipUninstall) or "hero.equip.uninstall"
+for ownerId, eqArr in pairs(uninstByOwner) do
+  if #eqArr > 0 then
+    local okU = false
+    local errU = nil
+    if hem.HeroEquipUninstall then
+      okU, errU = pcall(function() hem:HeroEquipUninstall(ownerId, eqArr) end)
+    end
+    if not okU and SFSNetwork and SFSNetwork.SendMessage then
+      okU, errU = pcall(function() SFSNetwork.SendMessage(uninstMsg, ownerId, eqArr) end)
+    end
+    if okU then
+      out.uninstalled_count = out.uninstalled_count + #eqArr
+    else
+      table.insert(out.errors, "restore_uninstall(" .. tostring(ownerId) .. "): " .. tostring(errU))
+    end
+  end
+end
+
 return _enc(out)
 """
-    return _eval_json(cd, pid, lua, timeout=10.0)
+
+    pass2_install_lua = r"""
+local out = { ok = true, restored_count = 0, errors = {} }
+local snap = _G.__hzOriginalGearSnapshot
+local hem = DataCenter and DataCenter.HeroEquipManager
+if not snap or not hem then return _enc(out) end
+
+local origByEquip = {}
+if type(snap.by_equip) == "table" and next(snap.by_equip) ~= nil then
+  for eqK, origH in pairs(snap.by_equip) do
+    local u = tonumber(eqK) or 0
+    if u > 0 then origByEquip[u] = tonumber(origH or 0) or 0 end
+  end
+elseif type(snap.gear_map) == "table" then
+  for origHeroId, slots in pairs(snap.gear_map) do
+    local hid = tonumber(origHeroId) or 0
+    if hid > 0 and type(slots) == "table" then
+      for _, eqUuid in pairs(slots) do
+        local u = tonumber(eqUuid) or 0
+        if u > 0 then origByEquip[u] = hid end
+      end
+    end
+  end
+end
+
+local eqLookup = {}
+if type(hem.allEquip) == "table" then
+  for eqKey, eq in pairs(hem.allEquip) do
+    if type(eq) == "table" then
+      local u = tonumber(eq.uuid or eq.id or eqKey or 0) or 0
+      if u > 0 then eqLookup[u] = eq end
+    end
+  end
+end
+
+local installByHero = {}
+for eqNum, origOwner in pairs(origByEquip) do
+  if origOwner > 0 then
+    local eqObj = (hem.GetEquipByUuid and _safe_call(function() return hem:GetEquipByUuid(eqNum) end, nil)) or eqLookup[eqNum]
+    local curOwner = (type(eqObj) == "table") and (tonumber(eqObj.heroId or 0) or 0) or 0
+    if curOwner == 0 then
+      if not installByHero[origOwner] then installByHero[origOwner] = {} end
+      table.insert(installByHero[origOwner], eqNum)
+    end
+  end
+end
+
+local installMsg = (MsgDefines and MsgDefines.HeroEquipInstall) or "hero.equip.install"
+for origHeroId, eqArr in pairs(installByHero) do
+  if #eqArr > 0 then
+    local okI = false
+    local errI = nil
+    if hem.HeroEquipInstall then
+      okI, errI = pcall(function() hem:HeroEquipInstall(origHeroId, eqArr) end)
+    end
+    if not okI and SFSNetwork and SFSNetwork.SendMessage then
+      okI, errI = pcall(function() SFSNetwork.SendMessage(installMsg, origHeroId, eqArr) end)
+    end
+    if okI then
+      out.restored_count = out.restored_count + #eqArr
+    else
+      table.insert(out.errors, "restore_install(" .. tostring(origHeroId) .. "): " .. tostring(errI))
+    end
+  end
+end
+
+return _enc(out)
+"""
+
+    verify_lua = r"""
+local out = { ok = true, mismatch_count = 0, verified_exact = true }
+local snap = _G.__hzOriginalGearSnapshot
+local hem = DataCenter and DataCenter.HeroEquipManager
+if not snap or not hem then return _enc(out) end
+local origByEquip = {}
+if type(snap.by_equip) == "table" and next(snap.by_equip) ~= nil then
+  for eqK, origH in pairs(snap.by_equip) do
+    local u = tonumber(eqK) or 0
+    if u > 0 then origByEquip[u] = tonumber(origH or 0) or 0 end
+  end
+elseif type(snap.gear_map) == "table" then
+  for origHeroId, slots in pairs(snap.gear_map) do
+    local hid = tonumber(origHeroId) or 0
+    if hid > 0 and type(slots) == "table" then
+      for _, eqUuid in pairs(slots) do
+        local u = tonumber(eqUuid) or 0
+        if u > 0 then origByEquip[u] = hid end
+      end
+    end
+  end
+end
+local eqLookup = {}
+if type(hem.allEquip) == "table" then
+  for eqKey, eq in pairs(hem.allEquip) do
+    if type(eq) == "table" then
+      local u = tonumber(eq.uuid or eq.id or eqKey or 0) or 0
+      if u > 0 then eqLookup[u] = eq end
+    end
+  end
+end
+for eqNum, origOwner in pairs(origByEquip) do
+  local eqObj = (hem.GetEquipByUuid and _safe_call(function() return hem:GetEquipByUuid(eqNum) end, nil)) or eqLookup[eqNum]
+  if type(eqObj) == "table" then
+    local curOwner = tonumber(eqObj.heroId or 0) or 0
+    if curOwner ~= origOwner then
+      out.mismatch_count = out.mismatch_count + 1
+    end
+  end
+end
+out.verified_exact = (out.mismatch_count == 0)
+return _enc(out)
+"""
+
+    clear_lua = r"""
+_G.__hzOriginalGearSnapshot = nil
+_G.__hzBreakoutEquipHandled = nil
+return _enc({ ok = true })
+"""
+
+    for attempt in range(2):
+        attempts_run = attempt + 1
+        p1 = _eval_json(cd, pid, pass1_uninstall_lua, timeout=8.0)
+        if not p1.get("has_snapshot"):
+            reason = str(p1.get("reason") or "no_gear_snapshot_found")
+            return {
+                "ok": True,
+                "uninstalled_count": 0,
+                "restored_count": 0,
+                "mismatch_count": 0,
+                "verified_exact": True,
+                "attempts": attempts_run,
+                "reason": reason,
+                "errors": list(p1.get("errors") or []),
+            }
+        u_cnt = int(p1.get("uninstalled_count") or 0)
+        total_uninstalled += u_cnt
+        all_errors.extend(list(p1.get("errors") or []))
+        if u_cnt > 0:
+            time.sleep(0.35)
+
+        p2 = _eval_json(cd, pid, pass2_install_lua, timeout=8.0)
+        r_cnt = int(p2.get("restored_count") or 0)
+        total_restored += r_cnt
+        all_errors.extend(list(p2.get("errors") or []))
+        if r_cnt > 0:
+            time.sleep(0.35)
+
+        v_res = _eval_json(cd, pid, verify_lua, timeout=6.0)
+        mismatch_count = int(v_res.get("mismatch_count") or 0)
+        if mismatch_count == 0:
+            break
+
+    _eval_json(cd, pid, clear_lua, timeout=4.0)
+    return {
+        "ok": True,
+        "uninstalled_count": total_uninstalled,
+        "restored_count": total_restored,
+        "mismatch_count": mismatch_count,
+        "verified_exact": mismatch_count == 0,
+        "attempts": attempts_run,
+        "errors": all_errors,
+    }
 
 
 def run_hero_battlefield(
@@ -11324,8 +12516,18 @@ return _enc(out)
     skips_triggered = 0
 
     # Snapshot all formations and gear loadouts before altering equipment
+    snap_res: dict[str, Any] = {}
     if not dry_run:
-        snapshot_formations_and_gear(cd, pid)
+        snap_res = snapshot_formations_and_gear(cd, pid) or {}
+    has_gear_snapshot = (
+        isinstance(snap_res, dict)
+        and bool(
+            snap_res.get("by_equip")
+            or snap_res.get("gear_map")
+            or int(snap_res.get("all_equip_count") or 0) > 0
+        )
+    )
+    gear_restore_res: dict[str, Any] | None = None
 
     try:
         for camp in (1, 2, 3):
@@ -11366,6 +12568,10 @@ return _enc(out)
                 f_rep["top_heroes"] = c_info.get("top_heroes")
                 faction_results[c_key] = f_rep
                 continue
+
+            # Equip top 5 weapons (slots 1,2) and top 5 armors (slots 3,4) onto this camp's 5 heroes
+            if has_gear_snapshot:
+                f_rep["gear_equip"] = _equip_breakout_gear_for_camp(cd, pid, camp, prefill=prefill)
 
             # Ensure Target Chapter is locked in on the server before launching PVE battles
             # (HeroBattleSetTargetChapter rejects unlockChapter=curCampChapter+1 with E100172;
@@ -11488,10 +12694,10 @@ if type(formList) == "table" then
   end
 end
 
--- 2. Equip unequipped suggested gear onto faction heroes (numeric equip UUIDs only; never steal gear already worn by another hero without uninstall, and skip if marching)
+-- 2. Equip unequipped suggested gear onto faction heroes (skipped when _equip_breakout_gear_for_camp already placed top-5 weapons/armors)
 local hem = DataCenter and DataCenter.HeroEquipManager
 local f1Locked = isAnyHeroMarching or (_G.__hzOriginalGearSnapshot and _G.__hzOriginalGearSnapshot.f1_locked)
-if not f1Locked and hem and hem.GetSuggestUnEquipUuidListByHeroId and hem.HeroEquipInstall then
+if not _G.__hzBreakoutEquipHandled and not f1Locked and hem and hem.GetSuggestUnEquipUuidListByHeroId and hem.HeroEquipInstall then
   for i = 1, #loHeroes do
     local targetH = loHeroes[i]
     local tHeroId = targetH and tonumber(targetH.heroId or targetH.id) or 0
@@ -11764,9 +12970,9 @@ return _enc(out)
                 f_rep["stopped_reason"] = "max_battles_reached"
             faction_results[c_key] = f_rep
     finally:
-        # Guarantee full restoration of F1 gear and original hero loadouts
+        # Guarantee full restoration of all moved weapons and armors to exact original owners
         if not dry_run:
-            restore_formations_and_gear(cd, pid)
+            gear_restore_res = restore_formations_and_gear(cd, pid)
 
     all_tips: list[str] = []
     for f_rep in faction_results.values():
@@ -11777,7 +12983,7 @@ return _enc(out)
                 all_tips.append(str(t))
     all_tips = _clean_in_game_tips(all_tips)
 
-    return {
+    ret: dict[str, Any] = {
         "ok": True,
         "dry_run": dry_run,
         "event_open": True,
@@ -11788,6 +12994,9 @@ return _enc(out)
         "factions": faction_results,
         "in_game_tips": all_tips,
     }
+    if gear_restore_res is not None:
+        ret["gear_restore"] = gear_restore_res
+    return ret
 
 
 def _arena_round_win_prob(my_pwr: float, opp_pwr: float) -> float:
@@ -21032,6 +22241,31 @@ pcall(function()
   if sn ~= nil then sc.season_show_name = tostring(_resolve_loc_str(sn)) end
   local st = _try('GetSeasonShowTitle', nil)
   if st ~= nil then sc.season_show_title = tostring(_resolve_loc_str(st)) end
+  -- In-game season name lives in APS_Season[GetSeasonConfigId()].title (e.g. 912435 = Dinosaur Origin, season col = 3)
+  pcall(function()
+    local cfgId = _num(_try('GetSeasonConfigId', 'seasonId'), 0)
+    local lcI = LocalController and LocalController.instance and LocalController.instance()
+    local tn = TableName and TableName.APS_Season
+    if cfgId <= 0 or not lcI or not tn then return end
+    local tbl = lcI:getTable(tn)
+    local row = tbl and tbl.data and (tbl.data[cfgId] or tbl.data[tostring(cfgId)])
+    if type(row) ~= 'table' then return end
+    local idx = (type(tbl.index) == 'table') and tbl.index or {}
+    local tCol = tonumber(idx.title) or 20
+    local sCol = tonumber(idx.season) or 2
+    sc.season_config_id = cfgId
+    local sNum = tonumber(row[sCol])
+    if sNum then sc.aps_season_number = sNum end
+    local tid = row[tCol]
+    if tid ~= nil and Localization and Localization.GetString then
+      local okL, nm = pcall(function() return Localization:GetString(tostring(tid)) end)
+      if okL and type(nm) == 'string' and nm ~= '' and nm ~= tostring(tid) then
+        sc.season_show_name = nm
+        sc.season_show_title = nm
+        sc.season_name_source = 'aps_season_title'
+      end
+    end
+  end)
   sc.start_time = _num(_try('GetSeasonStartTime', 'seasonStartTime'), 0)
   if sc.start_time <= 0 then sc.start_time = _num(sdm.seasonStartTime or sdm.startTime, 0) end
   sc.settle_time = _num(_try('GetSeasonSettleTime', 'settleTime'), 0)
@@ -21720,7 +22954,7 @@ return _enc(out)
         sc["season_show_title"] = re.sub(r"\s*\(#\d+\)", "", str(sc.get("season_show_title") or "")).strip()
     cats = res.get("categories") if isinstance(res.get("categories"), dict) else {}
     profile = resolve_season_profile(
-        season_int=sc.get("season"),
+        season_int=sc.get("aps_season_number") if sc.get("aps_season_number") is not None else sc.get("season"),
         config_season=sc.get("config_season"),
         world_season_id=sc.get("world_season"),
         season_show_name=str(sc.get("season_show_name") or ""),
@@ -21734,6 +22968,15 @@ return _enc(out)
         season_show_title=str(sc.get("season_show_title") or ""),
         active_event_categories=cats,
     )
+    aps_num = sc.get("aps_season_number")
+    if aps_num is not None and str(sc.get("season_name_source") or "") == "aps_season_title":
+        n_aps = int(aps_num)
+        profile["season_int"] = n_aps
+        profile["player_season_number"] = n_aps
+        lbl = f"Season {n_aps}: {profile.get('theme_name')}" if n_aps > 0 else f"Pre-Season: {profile.get('theme_name')}"
+        profile["player_season_label"] = lbl
+        profile["badge_text"] = lbl
+        profile["in_game_season_name"] = str(sc.get("season_show_name") or "")
 
     # Strip trailing localization ID suffixes like " (#912439)" and map Building #460000 fallback
     res_bldg_fallback = str(profile.get("resistance_building") or "Seasonal Lab")

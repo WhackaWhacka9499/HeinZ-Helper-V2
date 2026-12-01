@@ -8230,6 +8230,9 @@ class HubBackend:
                     local world_season = nil
                     local season = nil
                     local config_season = nil
+                    local season_config_id = nil
+                    local aps_season_number = nil
+                    local aps_season_title = ""
                     local is_using_season_asset = nil
                     local season_show_name = ""
                     local server_id = 0
@@ -8253,6 +8256,12 @@ class HubBackend:
                                 local okC, vC = pcall(sdm.GetConfigSeason, sdm)
                                 if okC and vC ~= nil then config_season = tonumber(vC) end
                             end
+                            if type(sdm.GetSeasonConfigId) == "function" then
+                                local okId, vId = pcall(sdm.GetSeasonConfigId, sdm)
+                                if okId and vId ~= nil then season_config_id = tonumber(vId) end
+                            elseif sdm.seasonId ~= nil then
+                                season_config_id = tonumber(sdm.seasonId)
+                            end
                             if type(sdm.IsUsingSeasonAsset) == "function" then
                                 local okA, vA = pcall(sdm.IsUsingSeasonAsset, sdm)
                                 if okA and vA ~= nil then is_using_season_asset = not not vA end
@@ -8260,6 +8269,42 @@ class HubBackend:
                             if type(sdm.GetSeasonShowName) == "function" then
                                 local okN, vN = pcall(sdm.GetSeasonShowName, sdm)
                                 if okN and vN ~= nil then season_show_name = tostring(vN) end
+                            end
+                        end
+                    end)
+                    pcall(function()
+                        if season_config_id and season_config_id > 0 and TableName and TableName.APS_Season then
+                            local tid = nil
+                            local sNum = nil
+                            local lcI = LocalController and LocalController.instance and LocalController.instance()
+                            if lcI and type(lcI.getTable) == "function" then
+                                local okT, tbl = pcall(lcI.getTable, lcI, TableName.APS_Season)
+                                local row = okT and tbl and tbl.data and (tbl.data[season_config_id] or tbl.data[tostring(season_config_id)])
+                                if type(row) == "table" then
+                                    local idx = (type(tbl.index) == "table") and tbl.index or {}
+                                    local tCol = tonumber(idx.title) or 20
+                                    local sCol = tonumber(idx.season) or 2
+                                    sNum = tonumber(row[sCol])
+                                    tid = row[tCol]
+                                end
+                            end
+                            if tid == nil and TableManager then
+                                local row = nil
+                                if type(TableManager.GetDataById) == "function" then
+                                    local okR, r = pcall(TableManager.GetDataById, TableManager, TableName.APS_Season, season_config_id)
+                                    if okR and type(r) == "table" then row = r end
+                                end
+                                if type(row) == "table" then
+                                    if row.season ~= nil then sNum = tonumber(row.season) end
+                                    tid = row.title
+                                end
+                            end
+                            if sNum ~= nil then aps_season_number = sNum end
+                            if tid ~= nil and tostring(tid) ~= "" and Localization and type(Localization.GetString) == "function" then
+                                local okL, loc = pcall(Localization.GetString, Localization, tostring(tid))
+                                if okL and type(loc) == "string" and loc ~= "" and loc ~= tostring(tid) then
+                                    aps_season_title = loc
+                                end
                             end
                         end
                     end)
@@ -8289,6 +8334,9 @@ class HubBackend:
                         world_season = world_season,
                         season = season,
                         config_season = config_season,
+                        season_config_id = season_config_id,
+                        aps_season_number = aps_season_number,
+                        aps_season_title = aps_season_title,
                         is_using_season_asset = is_using_season_asset,
                         season_show_name = season_show_name,
                         server_id = server_id,
@@ -8303,9 +8351,37 @@ class HubBackend:
                             if ws_raw is None:
                                 ws_raw = parsed.get("world_season_id")
                             ws_id = _safe_int(ws_raw, None)
-                            if ws_id is not None and ws_id in enum_map:
+                            raw_aps_title = str(parsed.get("aps_season_title") or "").strip()
+                            raw_show_name = str(parsed.get("season_show_name") or "").strip()
+                            clean_title = re.sub(r"[\u00b7\u2022]+", " ", raw_aps_title or raw_show_name)
+                            show_name = re.sub(r"\s+", " ", clean_title).strip()
+                            low_name = show_name.lower()
+                            name_key = None
+                            name_ws = None
+                            if low_name:
+                                if "archipelago" in low_name:
+                                    name_key, name_ws = "season_6", 5
+                                elif "moonlit" in low_name or "elegy" in low_name or "vampire" in low_name:
+                                    name_key, name_ws = "season_5", 4
+                                elif "dinosaur" in low_name or "dino" in low_name or "jurassic" in low_name or "origin" in low_name:
+                                    name_key, name_ws = "season_4", 3
+                                elif "everfrost" in low_name or "frost" in low_name or "ice" in low_name:
+                                    name_key, name_ws = "season_3", 2
+                                elif "wastes watcher" in low_name or "watcher" in low_name or "desert" in low_name:
+                                    name_key, name_ws = "season_2", 1
+                                elif "clash of thrones" in low_name or "wasteland" in low_name:
+                                    name_key, name_ws = "pre_season_1", 0
+                            resolved_key = None
+                            if name_key and name_key in maps_by_key:
+                                resolved_key = name_key
+                                if ws_id is None:
+                                    ws_id = name_ws
+                            elif ws_id is not None and ws_id in enum_map:
                                 resolved_key = enum_map[ws_id]
-                                show_name = str(parsed.get("season_show_name") or "").strip()
+                            if resolved_key is not None:
+                                if ws_id is None:
+                                    ws_id = name_ws if name_ws is not None else 0
+                                aps_num = _safe_int(parsed.get("aps_season_number"), None)
                                 live_srv = _safe_int(parsed.get("server_id"), 0)
                                 if live_srv <= 0 and isinstance(proc, dict):
                                     live_srv = _safe_int(proc.get("serverId") or proc.get("selfServerId"), 0)
@@ -8314,6 +8390,8 @@ class HubBackend:
                                     "world_season_id": int(ws_id),
                                     "season_key": resolved_key,
                                     "season_show_name": show_name,
+                                    "season_number": aps_num,
+                                    "season_config_id": _safe_int(parsed.get("season_config_id"), None),
                                     "server_id": int(live_srv),
                                     "account_label": str(account_label or ""),
                                     "season": _safe_int(parsed.get("season"), None),
@@ -8331,7 +8409,12 @@ class HubBackend:
                                 with self._lock:
                                     self._live_sync_ts[sync_key] = now_ts
                                     self._world_season_live_cache[sync_key] = (now_ts, target_pid, dict(persisted))
-                                return _build_payload(resolved_key, ws_id, "live", True, show_name)
+                                out_payload = _build_payload(resolved_key, ws_id, "live", True, show_name)
+                                if aps_num is not None and aps_num >= 1 and show_name:
+                                    out_payload["season_number"] = int(aps_num)
+                                    out_payload["label"] = f"Season {int(aps_num)} ({show_name})"
+                                    out_payload["short_label"] = f"S{int(aps_num)} {show_name.split()[0]}"
+                                return out_payload
             except Exception as exc:
                 try:
                     self.log(f"World season live check skipped; using cached/offline season ({exc})", "warn")

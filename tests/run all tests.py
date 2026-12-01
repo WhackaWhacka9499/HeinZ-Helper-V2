@@ -80,6 +80,7 @@ from tests.testSeasonalAndEvents import (
     TestHubSeasonalBackendAndLogCleanups,
     TestLiveGameRegressions,
 )
+from tests.testBountyStealAndBreakout import TestBountyStealAndBreakout
 
 
 TIER_MAPPING = {
@@ -110,6 +111,7 @@ TIER_MAPPING = {
         (TestSeasonalLuaContractsAndZeroSpendSafety, "Seasonal Dailies Lua 5.4 Contracts & Zero-Spend Safety"),
         (TestHubSeasonalBackendAndLogCleanups, "Seasonal Hub Backend APIs, Cache & Log Deduplication"),
         (TestLiveGameRegressions, "Season 2 Live Game Regressions, Formation Guard & Dead-PID Abort"),
+        (TestBountyStealAndBreakout, "Bounty Headless Plunder, Hero Battlefield Gear, Season Name & Truck Raids"),
     ],
     "Tier 2 (Boundary & Corner Cases)": [
         (TestBoundaryCornerCases, "Empty Queues, Zero Troops, High Volume Stress"),
