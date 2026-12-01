@@ -1418,11 +1418,224 @@ function _G.HeinZSnapCameraToTile(tx, ty, targetSid)
     return jumped
 end
 
+local function _hzFmtCompact(n)
+    n = tonumber(n) or 0
+    if n >= 1000000000 then return string.format("%.2fB", n / 1000000000)
+    elseif n >= 1000000 then return string.format("%.1fM", n / 1000000)
+    elseif n >= 1000 then return string.format("%.0fK", n / 1000)
+    else return tostring(math.floor(n)) end
+end
+
+local function _hzGetMyBestFormationStats()
+    local bestPow, bestCamp, bestIdx = 0, 0, 1
+    pcall(function()
+        local af = DataCenter and DataCenter.ArmyFormationDataManager
+        local list = af and (af.ArmyFormationList or (af.GetArmyFormationList and af:GetArmyFormationList())) or nil
+        if type(list) == "table" then
+            for _, f in pairs(list) do
+                if type(f) == "table" then
+                    local pw = tonumber(f.power or f.battlePower or f.totalPower or 0) or 0
+                    if pw <= 0 and f.GetPower then pw = tonumber(f:GetPower() or 0) or 0 end
+                    if pw <= 0 and f.GetTotalPower then pw = tonumber(f:GetTotalPower() or 0) or 0 end
+                    if pw > bestPow then
+                        bestPow = pw
+                        bestIdx = tonumber(f.index or f.formationIndex or 1) or 1
+                        local hc = f.heroes or f.heroList
+                        if type(hc) == "table" then
+                            local cc = {}
+                            for _, h in pairs(hc) do
+                                local c = tonumber(type(h) == "table" and (h.camp or h.faction) or 0) or 0
+                                if c >= 1 and c <= 3 then cc[c] = (cc[c] or 0) + 1 end
+                            end
+                            local topC, topN = 0, 0
+                            for c, cnt in pairs(cc) do if cnt > topN then topN = cnt; topC = c end end
+                            bestCamp = topC
+                        end
+                    end
+                end
+            end
+        end
+        if bestPow <= 0 then
+            local am = DataCenter and DataCenter.ArenaManager
+            if am and type(am.selfInfo) == "table" then
+                bestPow = tonumber(am.selfInfo.power or 0) or 0
+            end
+        end
+    end)
+    return bestPow, bestCamp, bestIdx
+end
+
+-- Estimate Win % and Troops Lost % comparing our strongest formation against target Arena/Scout power + faction counter
+function _G.HeinZEstimateBattle(enemyPow, enemyCamp, myPowOpt, myCampOpt)
+    local ep = tonumber(enemyPow) or 0
+    if ep <= 0 then return nil, nil end
+    local mp, mc = tonumber(myPowOpt) or 0, tonumber(myCampOpt) or 0
+    if mp <= 0 then mp, mc = _hzGetMyBestFormationStats() end
+    if mp <= 0 then return nil, nil end
+    local mult = 1.0
+    local ec = tonumber(enemyCamp) or 0
+    -- Faction counter ring: 1 (Blood Rose) > 2 (Wings of Dawn) > 3 (Guard of Order) > 1
+    if mc >= 1 and mc <= 3 and ec >= 1 and ec <= 3 and mc ~= ec then
+        if (mc == 1 and ec == 2) or (mc == 2 and ec == 3) or (mc == 3 and ec == 1) then
+            mult = 1.10
+        else
+            mult = 0.90
+        end
+    end
+    local ratio = (mp * mult) / math.max(1, ep)
+    -- Smooth logistic win probability centered at ratio=1.0
+    local winPct = math.floor((100.0 / (1.0 + math.exp(-5.0 * (ratio - 1.0)))) + 0.5)
+    winPct = math.max(1, math.min(99, winPct))
+    -- Estimated troop loss % (scales smoothly downward when you overpower the target)
+    local inv = 1.0 / math.max(0.15, ratio)
+    local lossPct = math.floor((math.pow(inv, 1.35) * 32.0) + 0.5)
+    lossPct = math.max(1, math.min(95, lossPct))
+    return winPct, lossPct
+end
+
+-- Build live zero-scout Arena Power + Cross Arena + Alliance Power + Scout Mail Intel map keyed by UID
+function _G.HeinZBuildArenaIntelMap(flushToDisk)
+    local intel = {}
+    local function ensure(uid)
+        local u = tostring(uid or "")
+        if u == "" or u == "0" then return nil end
+        if not intel[u] then intel[u] = { uid = u, arenaPower = 0, crossArenaPower = 0, totalPower = 0, camp = 0, name = "", abbr = "", serverId = 0, scoutRss = nil, scoutPower = 0 } end
+        return intel[u]
+    end
+    local function readCampFromArmy(army)
+        if type(army) ~= "table" or type(army.heroes) ~= "table" then return 0 end
+        local cc = {}
+        for _, h in pairs(army.heroes) do
+            local c = tonumber(type(h) == "table" and (h.camp or h.faction) or 0) or 0
+            if c >= 1 and c <= 3 then cc[c] = (cc[c] or 0) + 1 end
+        end
+        local topC, topN = 0, 0
+        for c, n in pairs(cc) do if n > topN then topN = n; topC = c end end
+        return topC
+    end
+    local dc = DataCenter
+    if dc then
+        local function ingestArena(mgr, isCross)
+            if type(mgr) ~= "table" then return end
+            for _, listKey in ipairs({ "rankList", "challengeList", "opponents", "targetList", "matchList" }) do
+                local tbl = mgr[listKey]
+                if type(tbl) == "table" then
+                    for _, row in pairs(tbl) do
+                        if type(row) == "table" and row.uid then
+                            local rec = ensure(row.uid)
+                            if rec then
+                                local pw = tonumber(row.power or 0) or 0
+                                if isCross then
+                                    if pw > rec.crossArenaPower then rec.crossArenaPower = pw end
+                                else
+                                    if pw > rec.arenaPower then rec.arenaPower = pw end
+                                end
+                                if row.name and tostring(row.name) ~= "" then rec.name = tostring(row.name) end
+                                if row.abbr and tostring(row.abbr) ~= "" then rec.abbr = tostring(row.abbr) end
+                                if row.serverId and (tonumber(row.serverId) or 0) > 0 then rec.serverId = tonumber(row.serverId) end
+                                local c = readCampFromArmy(row.army)
+                                if c > 0 and rec.camp == 0 then rec.camp = c end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        pcall(ingestArena, dc.ArenaManager, false)
+        pcall(ingestArena, dc.CrossArenaManager, true)
+        -- Also ingest Alliance member arenaPower / power if loaded
+        pcall(function()
+            local am = dc.AllianceDataManager or dc.AllianceManager
+            if type(am) ~= "table" then return end
+            for k, tbl in pairs(am) do
+                if type(tbl) == "table" and tostring(k):lower():find("member") then
+                    for _, m in pairs(tbl) do
+                        if type(m) == "table" and m.uid then
+                            local rec = ensure(m.uid)
+                            if rec then
+                                local ap = tonumber(m.arenaPower or 0) or 0
+                                local tp = tonumber(m.power or 0) or 0
+                                if ap > rec.arenaPower then rec.arenaPower = ap end
+                                if tp > rec.totalPower then rec.totalPower = tp end
+                                if m.name and tostring(m.name) ~= "" and rec.name == "" then rec.name = tostring(m.name) end
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+        -- Enrich from any already-received Scout reports in MailDataManager (zero extra scouting)
+        pcall(function()
+            local mm = dc.MailDataManager
+            if type(mm) ~= "table" then return end
+            for k, tbl in pairs(mm) do
+                if type(tbl) == "table" and tostring(k):lower():find("mail") then
+                    for _, mail in pairs(tbl) do
+                        if type(mail) == "table" and (mail.scoutData or mail.detectData or mail.targetUid) then
+                            local sd = mail.scoutData or mail.detectData or mail
+                            local tUid = tostring(sd.targetUid or sd.uid or mail.targetUid or "")
+                            local rec = ensure(tUid)
+                            if rec and type(sd) == "table" then
+                                local f = tonumber(sd.food or sd.resFood or 0) or 0
+                                local w = tonumber(sd.wood or sd.resWood or 0) or 0
+                                local e = tonumber(sd.electricity or sd.iron or sd.resElec or 0) or 0
+                                local z = tonumber(sd.money or sd.zent or sd.resMoney or 0) or 0
+                                if (f + w + e + z) > 0 then
+                                    rec.scoutRss = { food = f, wood = w, elec = e, zent = z, total = f + w + e + z }
+                                end
+                                local sp = tonumber(sd.defPower or sd.totalPower or sd.power or 0) or 0
+                                if sp > 0 then rec.scoutPower = sp end
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+    _G._HeinZArenaIntelMap = intel
+    -- Persist lightweight cache for Hub Interactive Map & VS Duel Exporter
+    if flushToDisk and io and io.open then
+        pcall(function()
+            local myPow, myCamp, myIdx = _hzGetMyBestFormationStats()
+            local jsonDir = _G._HeinZJsonCacheDir or (os.getenv and os.getenv("HEINZ_DATA_DIR") and (os.getenv("HEINZ_DATA_DIR") .. "\\json cache"))
+            if not jsonDir or jsonDir == "" then return end
+            local fp = jsonDir .. "\\live_arena_intel.json"
+            local parts = { string.format('{"updated_at":%d,"my_f1_power":%d,"my_f1_camp":%d,"my_f1_index":%d,"players":{', os.time(), math.floor(myPow), math.floor(myCamp), math.floor(myIdx)) }
+            local first = true
+            for uid, rec in pairs(intel) do
+                if rec.arenaPower > 0 or rec.crossArenaPower > 0 or rec.totalPower > 0 or rec.scoutRss then
+                    if not first then table.insert(parts, ",") end
+                    first = false
+                    local nm = tostring(rec.name or ""):gsub('\\', '\\\\'):gsub('"', '\\"')
+                    local ab = tostring(rec.abbr or ""):gsub('\\', '\\\\'):gsub('"', '\\"')
+                    local rssJson = "null"
+                    if rec.scoutRss then
+                        rssJson = string.format('{"food":%d,"wood":%d,"elec":%d,"zent":%d,"total":%d}',
+                            math.floor(rec.scoutRss.food or 0), math.floor(rec.scoutRss.wood or 0),
+                            math.floor(rec.scoutRss.elec or 0), math.floor(rec.scoutRss.zent or 0),
+                            math.floor(rec.scoutRss.total or 0))
+                    end
+                    table.insert(parts, string.format('"%s":{"uid":"%s","name":"%s","abbr":"%s","server_id":%d,"arena_power":%d,"cross_arena_power":%d,"total_power":%d,"camp":%d,"scout_power":%d,"scout_rss":%s}',
+                        uid, uid, nm, ab, math.floor(rec.serverId or 0), math.floor(rec.arenaPower or 0),
+                        math.floor(rec.crossArenaPower or 0), math.floor(rec.totalPower or 0),
+                        math.floor(rec.camp or 0), math.floor(rec.scoutPower or 0), rssJson))
+                end
+            end
+            table.insert(parts, "}}")
+            local fh = io.open(fp, "w")
+            if fh then fh:write(table.concat(parts)); fh:close() end
+        end)
+    end
+    return intel
+end
+
 -- Index all loaded Player HQs (pointType == 6) on the current or requested state for instant search
 function _G.HeinZIndexLoadedHQs(filterServerId)
     local st = _G._GTAMenuState
     local wpm = DataCenter and DataCenter.WorldPointManager
     local wantSid = math.floor(tonumber(filterServerId) or 0)
+    local intel = _G.HeinZBuildArenaIntelMap(true) or {}
+    local myPow, myCamp = _hzGetMyBestFormationStats()
     local out = {}
     local seenMain = {}
     if wpm and type(wpm.allViewPoints) == "table" then
@@ -1447,6 +1660,7 @@ function _G.HeinZIndexLoadedHQs(filterServerId)
                             end
                             local name = tostring((bInfo and (bInfo.name or bInfo.playerName or bInfo.nickName)) or (pi and (pi.ownerName or pi.name)) or "")
                             local tag = tostring((bInfo and (bInfo.alAbbr or bInfo.abbr or bInfo.allianceAbbr)) or (pi and (pi.alAbbr or pi.abbr or pi.allianceAbbr)) or "")
+                            local uid = tostring((bInfo and (bInfo.ownerUid or bInfo.uid)) or (pi and (pi.ownerUid or pi.uid)) or "")
                             local lv = tonumber((bInfo and (bInfo.level or bInfo.hqLevel or bInfo.cityLevel)) or (pi and pi.level) or 0) or 0
                             local shieldEnd = tonumber((bInfo and (bInfo.protectEndTime or bInfo.shieldTime or bInfo.protectTime)) or (pi and (pi.protectEndTime or pi.shieldTime)) or 0) or 0
                             local shielded = (shieldEnd > nowTs)
@@ -1462,7 +1676,16 @@ function _G.HeinZIndexLoadedHQs(filterServerId)
                             end
                             if name ~= "" or lv > 0 then
                                 seenMain[dedupKey] = true
+                                local rec = (uid ~= "" and intel[uid]) or nil
+                                local ap = (rec and rec.arenaPower) or 0
+                                local cap = (rec and rec.crossArenaPower) or 0
+                                local effPow = (rec and rec.scoutPower and rec.scoutPower > 0) and rec.scoutPower or (ap > 0 and ap or (cap > 0 and math.floor(cap / 3) or 0))
+                                local winPct, lossPct = nil, nil
+                                if effPow > 0 and myPow > 0 then
+                                    winPct, lossPct = _G.HeinZEstimateBattle(effPow, rec and rec.camp or 0, myPow, myCamp)
+                                end
                                 table.insert(out, {
+                                    uid = uid,
                                     name = name ~= "" and name or ("Base #" .. tostring(mainIdx)),
                                     tag = tag,
                                     lv = lv,
@@ -1470,6 +1693,12 @@ function _G.HeinZIndexLoadedHQs(filterServerId)
                                     y = math.floor(tonumber(py) or 0),
                                     serverId = pSid > 0 and pSid or wantSid,
                                     shielded = shielded,
+                                    arenaPower = ap,
+                                    crossArenaPower = cap,
+                                    camp = rec and rec.camp or 0,
+                                    winPct = winPct,
+                                    lossPct = lossPct,
+                                    scoutRss = rec and rec.scoutRss or nil,
                                     searchKey = string.lower((tag ~= "" and ("[" .. tag .. "] ") or "") .. name .. " hq" .. tostring(lv) .. " " .. tostring(px) .. "," .. tostring(py)),
                                 })
                             end
@@ -1510,6 +1739,13 @@ function _G.HeinZFilterHQSearch(query)
         table.sort(filtered, function(a, b)
             local na, nb = string.lower(a.name or ""), string.lower(b.name or "")
             if na ~= nb then return na < nb end
+            return (a.lv or 0) > (b.lv or 0)
+        end)
+    elseif st.sortMode == "arena" then
+        table.sort(filtered, function(a, b)
+            local apA = (a.arenaPower and a.arenaPower > 0) and a.arenaPower or (a.crossArenaPower or 0)
+            local apB = (b.arenaPower and b.arenaPower > 0) and b.arenaPower or (b.crossArenaPower or 0)
+            if apA ~= apB then return apA > apB end
             return (a.lv or 0) > (b.lv or 0)
         end)
     else
@@ -2400,7 +2636,10 @@ function _G.RefreshGTAMenuUI()
         end)
         shieldBtnTmp.fontSize = 11
         local _, _, _, sortBtnTmp = _gtaMakeButton("BtnSortMode", scoutPane.transform, uiLayer, font, "Sort: HQ Lv", 240, -68, pw - 240, 26, C_SLATE, C_TEXT, function()
-            _G._GTAMenuState.sortMode = (_G._GTAMenuState.sortMode == "hq") and "name" or "hq"
+            local sm = _G._GTAMenuState.sortMode or "hq"
+            if sm == "hq" then _G._GTAMenuState.sortMode = "arena"
+            elseif sm == "arena" then _G._GTAMenuState.sortMode = "name"
+            else _G._GTAMenuState.sortMode = "hq" end
             _G.HeinZFilterHQSearch(nil)
             pcall(_G.RefreshGTAMenuUI)
         end)
@@ -2416,7 +2655,18 @@ function _G.RefreshGTAMenuUI()
                 local item = curSt.filtered and curSt.filtered[idx]
                 if item then
                     local okJ = _G.HeinZSnapCameraToTile(item.x, item.y, item.serverId)
-                    curSt.statusText = string.format("%s (%d, %d) S%d %s", item.name, item.x, item.y, item.serverId or 0, okJ and "[SNAPPED]" or "[RETRY]")
+                    local ap = (item.arenaPower and item.arenaPower > 0) and item.arenaPower or (item.crossArenaPower or 0)
+                    local intelStr = ""
+                    if ap > 0 then
+                        intelStr = " | AP " .. _hzFmtCompact(ap)
+                        if item.winPct then
+                            intelStr = intelStr .. string.format(" | W:%d%% L:~%d%%", item.winPct, item.lossPct or 0)
+                        end
+                    end
+                    if item.scoutRss and (item.scoutRss.total or 0) > 0 then
+                        intelStr = intelStr .. " | RSS " .. _hzFmtCompact(item.scoutRss.total)
+                    end
+                    curSt.statusText = string.format("%s (%d,%d)%s %s", item.name, item.x, item.y, intelStr, okJ and "[OK]" or "")
                     pcall(_G.RefreshGTAMenuUI)
                 end
             end)
@@ -2704,7 +2954,7 @@ function _G.RefreshGTAMenuUI()
             w.shieldBtnTmp.text = (shF == "open" and "Shield: OPEN") or (shF == "shielded" and "Shield: SHD") or "Shield: ALL"
         end
         if w.sortBtnTmp then
-            w.sortBtnTmp.text = (st.sortMode == "name") and "Sort: Name" or "Sort: HQ Lv"
+            w.sortBtnTmp.text = (st.sortMode == "name" and "Sort: Name") or (st.sortMode == "arena" and "Sort: Arena") or "Sort: HQ Lv"
         end
         local list = st.filtered or {}
         local total = #list
@@ -2719,7 +2969,14 @@ function _G.RefreshGTAMenuUI()
                 if not row.go.activeSelf then row.go:SetActive(true) end
                 local tagPart = (item.tag and item.tag ~= "") and ("[" .. item.tag .. "] ") or ""
                 local shPart = item.shielded and "<color=#94A3B8>SHD</color>" or "<color=#86EFAC>OPEN</color>"
-                row.tmp.text = string.format(" %s<b>%s</b>  HQ%d  (%d,%d)  %s", tagPart, item.name, item.lv, item.x, item.y, shPart)
+                local ap = (item.arenaPower and item.arenaPower > 0) and item.arenaPower or (item.crossArenaPower or 0)
+                local midPart = string.format("(%d,%d)", item.x, item.y)
+                if ap > 0 then
+                    midPart = "AP:" .. _hzFmtCompact(ap) .. (item.winPct and string.format(" %d%%W", item.winPct) or "")
+                elseif item.scoutRss and (item.scoutRss.total or 0) > 0 then
+                    midPart = "RSS:" .. _hzFmtCompact(item.scoutRss.total)
+                end
+                row.tmp.text = string.format(" %s<b>%s</b>  HQ%d  %s  %s", tagPart, item.name, item.lv, midPart, shPart)
             else
                 if row.go.activeSelf then row.go:SetActive(false) end
             end

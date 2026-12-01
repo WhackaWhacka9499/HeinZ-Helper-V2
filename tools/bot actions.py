@@ -10526,7 +10526,16 @@ local function _calc_form_power(formObj)
       local maxSol = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
       local aid = maxSol and tonumber(maxSol.armyId or maxSol.id or 0) or 0
       local cs = (af and af.GetCurSoldierNum and formObj.uuid) and (tonumber(_safe_call(function() return af:GetCurSoldierNum(formObj.uuid) end, 0)) or 0) or 0
+      if cs <= 0 and af and af.GetOneArmyInfoByIndex then
+        local matchAf = _safe_call(function() return af:GetOneArmyInfoByIndex(formObj.index or 1) end, nil)
+        if matchAf and matchAf.uuid and af.GetCurSoldierNum then
+          cs = tonumber(_safe_call(function() return af:GetCurSoldierNum(matchAf.uuid) end, 0)) or 0
+        end
+      end
       if cs <= 0 then cs = tonumber(formObj.totalSoldierNum or formObj.maxNum or 0) or 0 end
+      if cs <= 0 and f1 and f1.uuid and af and af.GetCurSoldierNum then
+        cs = tonumber(_safe_call(function() return af:GetCurSoldierNum(f1.uuid) end, 0)) or 0
+      end
       if aid > 0 and cs > 0 then solTbl[tostring(aid)] = cs end
       local ok, mp = pcall(function() return MarchUtil.GetFormationPower(hArg, solTbl, formObj.index or 1) end)
       if ok and tonumber(mp) then pw = math.floor(tonumber(mp) or 0) end
@@ -10543,7 +10552,16 @@ local function _calc_form_power(formObj)
       local maxSol2 = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
       local aid2 = maxSol2 and (maxSol2.armyId or maxSol2.id) or nil
       local cs2 = (af and af.GetCurSoldierNum and formObj.uuid) and (tonumber(_safe_call(function() return af:GetCurSoldierNum(formObj.uuid) end, 0)) or 0) or 0
+      if cs2 <= 0 and af and af.GetOneArmyInfoByIndex then
+        local matchAf2 = _safe_call(function() return af:GetOneArmyInfoByIndex(formObj.index or 1) end, nil)
+        if matchAf2 and matchAf2.uuid and af.GetCurSoldierNum then
+          cs2 = tonumber(_safe_call(function() return af:GetCurSoldierNum(matchAf2.uuid) end, 0)) or 0
+        end
+      end
       if cs2 <= 0 then cs2 = tonumber(formObj.totalSoldierNum or formObj.maxNum or 0) or 0 end
+      if cs2 <= 0 and f1 and f1.uuid and af and af.GetCurSoldierNum then
+        cs2 = tonumber(_safe_call(function() return af:GetCurSoldierNum(f1.uuid) end, 0)) or 0
+      end
       local solStr = {{}}
       if aid2 and cs2 > 0 then solStr[tostring(aid2)] = cs2 end
       local ok2, mp2 = pcall(function() return MarchUtil.GetFormationPower(hMap, solStr, formObj.index or 1) end)
@@ -10725,6 +10743,7 @@ elseif atkEnabled and td and out.rob_count < atkLimit and out.f1_power > 0 then
     or (st.GetAttackFormationByIndex and _safe_call(function() return st:GetAttackFormationByIndex(1) end, nil))
     or f1
   local atkPower = (atkForm and _calc_form_power(atkForm)) or out.f1_power
+  if atkForm and tonumber(atkForm.index or 0) == 1 and out.f1_power > atkPower then atkPower = out.f1_power end
   if atkPower <= 0 then atkPower = out.f1_power end
   local effMargin = math.min(atkMargin, math.floor(atkPower * 0.25))
   local maxTargetPower = atkPower - effMargin
@@ -10874,6 +10893,27 @@ if atkForm then
   atkPower = tonumber(atkForm.power or atkForm.battlePower or atkForm.totalPower or 0) or 0
   if atkPower <= 0 and atkForm.GetPower then atkPower = tonumber(_safe_call(function() return atkForm:GetPower() end, 0)) or 0 end
   if atkPower <= 0 and atkForm.GetTotalPower then atkPower = tonumber(_safe_call(function() return atkForm:GetTotalPower() end, 0)) or 0 end
+  if atkPower <= 0 and MarchUtil and MarchUtil.GetFormationPower then
+    local hm = DataCenter and DataCenter.HeroDataManager
+    local hMap = {{}}
+    if hm and hm.GetHeroByUuid and type(atkForm.heroes) == 'table' then
+      for hk, hv in pairs(atkForm.heroes) do
+        local ho = hm:GetHeroByUuid(hk) or hm:GetHeroByUuid(hv)
+        if type(ho) == 'table' and ho.uuid then hMap[ho.uuid] = ho end
+      end
+    end
+    if next(hMap) ~= nil then
+      local maxSolP = am and am.GetSelfMaxPowerSoldier and _safe_call(function() return am:GetSelfMaxPowerSoldier() end, nil) or nil
+      local aidP = maxSolP and (maxSolP.armyId or maxSolP.id) or nil
+      local f1Obj = af and af.GetOneArmyInfoByIndex and _safe_call(function() return af:GetOneArmyInfoByIndex(tonumber(atkForm.index or 1) or 1) end, nil)
+      local csP = (f1Obj and f1Obj.uuid and af and af.GetCurSoldierNum) and (tonumber(_safe_call(function() return af:GetCurSoldierNum(f1Obj.uuid) end, 0)) or 0) or 0
+      local solP = {{}}
+      if aidP and csP > 0 then solP[tostring(aidP)] = csP end
+      local okP, mpP = pcall(function() return MarchUtil.GetFormationPower(hMap, solP, tonumber(atkForm.index or 1) or 1) end)
+      if okP and tonumber(mpP) then atkPower = math.floor(tonumber(mpP) or 0) end
+    end
+  end
+  if tonumber(atkForm.index or 0) == 1 and f1PowerBase > atkPower then atkPower = f1PowerBase end
 end
 if atkPower <= 0 then atkPower = f1PowerBase end
 local effMargin = math.min(atkMargin, math.floor(atkPower * 0.25))

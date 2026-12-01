@@ -1185,13 +1185,44 @@ def _discover_world_map_caches(data_dir: str, cache_file: str = "") -> tuple[lis
     return [], available_meta
 
 
+def _estimate_battle_win_loss(
+    enemy_power: int | None,
+    enemy_camp: int = 0,
+    my_power: int = 0,
+    my_camp: int = 0,
+) -> tuple[int | None, int | None]:
+    """Estimate Win % and Troops Lost % from formation power ratio and faction counter ring."""
+    ep = int(enemy_power or 0)
+    mp = int(my_power or 0)
+    if ep <= 0 or mp <= 0:
+        return None, None
+    mult = 1.0
+    mc = int(my_camp or 0)
+    ec = int(enemy_camp or 0)
+    if 1 <= mc <= 3 and 1 <= ec <= 3 and mc != ec:
+        if (mc == 1 and ec == 2) or (mc == 2 and ec == 3) or (mc == 3 and ec == 1):
+            mult = 1.10
+        else:
+            mult = 0.90
+    ratio = (mp * mult) / max(1.0, float(ep))
+    win_pct = int(round(100.0 / (1.0 + math.exp(-5.0 * (ratio - 1.0)))))
+    win_pct = max(1, min(99, win_pct))
+    inv = 1.0 / max(0.15, ratio)
+    loss_pct = int(round((inv ** 1.35) * 32.0))
+    loss_pct = max(1, min(95, loss_pct))
+    return win_pct, loss_pct
+
+
 def _load_roster_power_map(
     data_dir: str,
 ) -> tuple[tuple[tuple[str, int, int, int, int], ...], dict[tuple[int, str], dict[str, Any]]]:
-    """Load top10_alliance_rosters.json across states keyed by (server_id, uid), cached safely by stat sig."""
+    """Load top10_alliance_rosters.json + live_arena_intel.json keyed by (server_id, uid), cached safely by stat sig."""
     abs_data_dir = os.path.abspath(data_dir)
     pattern = os.path.join(abs_data_dir, "json cache", "bracket data", "state_*", "top10_alliance_rosters.json")
     paths = sorted(glob.glob(pattern))
+    live_intel_path = os.path.join(abs_data_dir, "json cache", "live_arena_intel.json")
+    if os.path.isfile(live_intel_path):
+        paths.append(live_intel_path)
     sig_parts: list[tuple[str, int, int, int, int]] = []
     expected_sigs: dict[str, tuple[int, int, int, int]] = {}
     valid_paths: list[str] = []
@@ -1216,7 +1247,55 @@ def _load_roster_power_map(
                 return sig_tuple, {k: dict(v) for k, v in cached_map.items()}
 
     roster_map: dict[tuple[int, str], dict[str, Any]] = {}
+    live_intel_abs = os.path.abspath(live_intel_path)
     for ap in valid_paths:
+        if ap == live_intel_abs:
+            try:
+                with open(ap, "rb") as fh:
+                    raw_live = fh.read().decode("utf-8", errors="replace")
+                ldata = json.loads(raw_live)
+                if isinstance(ldata, dict):
+                    my_f1_pow = _safe_int(ldata.get("my_f1_power"), 0) or 0
+                    my_f1_camp = _safe_int(ldata.get("my_f1_camp"), 0) or 0
+                    if my_f1_pow > 0:
+                        roster_map[(0, "__self_f1__")] = {"my_f1_power": my_f1_pow, "my_f1_camp": my_f1_camp}
+                    players_obj = ldata.get("players") or {}
+                    if isinstance(players_obj, dict):
+                        for puid, prec in players_obj.items():
+                            if not isinstance(prec, dict):
+                                continue
+                            uid = str(prec.get("uid") or puid or "").strip()
+                            if not uid:
+                                continue
+                            psid = _safe_int(prec.get("server_id"), 0) or 0
+                            ap_val = _safe_int(prec.get("arena_power"), 0) or 0
+                            cap_val = _safe_int(prec.get("cross_arena_power"), 0) or 0
+                            tp_val = _safe_int(prec.get("total_power"), 0) or 0
+                            sp_val = _safe_int(prec.get("scout_power"), 0) or 0
+                            camp_val = _safe_int(prec.get("camp"), 0) or 0
+                            rss_val = prec.get("scout_rss") if isinstance(prec.get("scout_rss"), dict) else None
+                            for key_cand in ((psid, uid), (0, uid)):
+                                if key_cand[0] < 0:
+                                    continue
+                                existing = roster_map.get(key_cand) or {}
+                                merged = dict(existing)
+                                if tp_val > 0 and not merged.get("power"):
+                                    merged["power"] = tp_val
+                                if ap_val > int(merged.get("arena_power") or 0):
+                                    merged["arena_power"] = ap_val
+                                if cap_val > int(merged.get("cross_arena_power") or 0):
+                                    merged["cross_arena_power"] = cap_val
+                                if sp_val > int(merged.get("scout_power") or 0):
+                                    merged["scout_power"] = sp_val
+                                if camp_val > 0 and not merged.get("arena_camp"):
+                                    merged["arena_camp"] = camp_val
+                                if rss_val:
+                                    merged["scout_rss"] = rss_val
+                                roster_map[key_cand] = merged
+            except Exception:
+                had_read_error = True
+            continue
+
         parent_name = os.path.basename(os.path.dirname(ap))
         dir_sid = _safe_int(parent_name[6:], 0) if parent_name.startswith("state_") else 0
         try:
@@ -1248,14 +1327,19 @@ def _load_roster_power_map(
                         continue
                     cur_sid = _safe_int(m.get("curServerId") or m.get("serverId") or dir_sid, dir_sid)
                     pwr_val = _safe_int(m.get("power"), None)
+                    arena_val = _safe_int(m.get("arenaPower"), None)
                     info = {
                         "power": pwr_val,
+                        "arena_power": arena_val if (arena_val and arena_val > 0) else None,
                         "army_kill": _safe_int(m.get("armyKill"), 0),
                         "online": bool(m.get("online", False)),
                         "roster_rank": al_rank or _safe_int(m.get("rank"), 0),
                     }
                     if dir_sid > 0:
-                        roster_map[(dir_sid, uid)] = dict(info)
+                        prev = roster_map.get((dir_sid, uid)) or {}
+                        merged = dict(prev)
+                        merged.update({k: v for k, v in info.items() if v is not None})
+                        roster_map[(dir_sid, uid)] = merged
                     if cur_sid > 0 and (cur_sid, uid) not in roster_map:
                         roster_map[(cur_sid, uid)] = dict(info)
                 except (TypeError, ValueError):
@@ -1429,8 +1513,21 @@ def _get_world_map_index(data_dir: str, dedup_by_uid: bool = True, cache_file: s
                         if dedup_by_uid and not is_winner:
                             continue
 
-                        r_info = roster_map.get(dkey)
-                        pwr_val = r_info["power"] if r_info is not None else None
+                        r_info = roster_map.get(dkey) or roster_map.get((0, owner_uid))
+                        pwr_val = r_info.get("power") if r_info is not None else None
+                        arena_val = r_info.get("arena_power") if r_info is not None else None
+                        cross_arena_val = r_info.get("cross_arena_power") if r_info is not None else None
+                        arena_camp_val = _safe_int(r_info.get("arena_camp"), 0) if r_info is not None else 0
+                        scout_rss_val = r_info.get("scout_rss") if r_info is not None else None
+                        scout_pow_val = _safe_int(r_info.get("scout_power"), 0) if r_info is not None else 0
+                        self_f1 = roster_map.get((0, "__self_f1__")) or {}
+                        eff_enemy_pow = scout_pow_val or (arena_val or 0) or (int((cross_arena_val or 0) // 3) if cross_arena_val else 0)
+                        win_pct_val, loss_pct_val = _estimate_battle_win_loss(
+                            eff_enemy_pow,
+                            arena_camp_val,
+                            int(self_f1.get("my_f1_power") or 0),
+                            int(self_f1.get("my_f1_camp") or 0),
+                        )
                         al_abbr = str(bi.get("alAbbr") or "").strip()
                         pname = str(bi.get("name") or "").strip() or f"Player #{owner_uid[-6:]}"
                         lv_raw = bi.get("level")
@@ -1455,10 +1552,16 @@ def _get_world_map_index(data_dir: str, dedup_by_uid: bool = True, cache_file: s
                             "fire_end_time": fe_raw if (isinstance(fe_raw, int) and not isinstance(fe_raw, bool)) else _fast_int(fe_raw, 0),
                             "aoi_version": aoi_ver,
                             "power": pwr_val,
-                            "known_power": pwr_val is not None,
-                            "army_kill": r_info["army_kill"] if r_info is not None else None,
-                            "online": r_info["online"] if r_info is not None else None,
-                            "roster_rank": r_info["roster_rank"] if r_info is not None else None,
+                            "arena_power": arena_val,
+                            "cross_arena_power": cross_arena_val,
+                            "arena_camp": arena_camp_val,
+                            "win_pct": win_pct_val,
+                            "troops_lost_pct": loss_pct_val,
+                            "scout_rss": scout_rss_val,
+                            "known_power": (pwr_val is not None) or (arena_val is not None),
+                            "army_kill": r_info.get("army_kill") if r_info is not None else None,
+                            "online": r_info.get("online") if r_info is not None else None,
+                            "roster_rank": r_info.get("roster_rank") if r_info is not None else None,
                         }
                         if is_winner:
                             hq_dedup_local[dkey] = (tie_score, rec)
@@ -9956,6 +10059,11 @@ return rjson.encode({{
                     "server_id": int(pt.get("server_id") or 0),
                     "has_shield": bool(is_sh) if kind_flag == 0 else bool(pt.get("has_shield")),
                     "power": pt.get("power"),
+                    "arena_power": pt.get("arena_power"),
+                    "cross_arena_power": pt.get("cross_arena_power"),
+                    "win_pct": pt.get("win_pct"),
+                    "troops_lost_pct": pt.get("troops_lost_pct"),
+                    "scout_rss": pt.get("scout_rss"),
                     "resource_type": pt.get("resource_type"),
                     "resource_name": pt.get("resource_name") or "",
                     "reserve": pt.get("reserve") or 0,
