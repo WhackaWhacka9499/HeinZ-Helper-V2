@@ -1550,7 +1550,11 @@ local function _hzGetMyHomeXY()
     local p = LuaEntry and LuaEntry.Player
     local mainIdx = 0
     if p then
-        local okM, mv = pcall(function() return p.GetMainPos and p:GetMainPos() or p.mainPos or 0 end)
+        local okM, mv = pcall(function()
+            return (p.GetMainWorldPos and p:GetMainWorldPos())
+                or (p.GetMainPos and p:GetMainPos())
+                or p.mainPos or 0
+        end)
         if okM then mainIdx = tonumber(mv or 0) or 0 end
     end
     if mainIdx > 0 then
@@ -1563,10 +1567,10 @@ end
 function _G.HeinZFindNearestRss(resName, wantLv, doSnap)
     local st = _G._GTAMenuState
     local targetType = _HZ_RSS_NAME_TO_ID[tostring(resName or st.rssType or "Food")] or 1
-    local targetLv = math.max(1, math.min(10, math.floor(tonumber(wantLv or st.rssLevel or 8) or 8)))
+    local targetLv = math.max(1, math.min(10, math.floor(tonumber(wantLv or st.rssLevel or 6) or 6)))
     local wpm = DataCenter and DataCenter.WorldPointManager
     if not (wpm and type(wpm.allViewPoints) == "table") then
-        st.rssPreview = "World map not loaded yet. Press Scan Area first."
+        st.rssPreview = "World map not loaded yet. Press Scan Map Tiles first."
         st.statusText = st.rssPreview
         return nil, 0
     end
@@ -1576,23 +1580,31 @@ function _G.HeinZFindNearestRss(resName, wantLv, doSnap)
     local resPtType = (PointType and PointType.WorldResource) or 7
     local best = nil
     local matchCount = 0
+    local maxSeenLv = 0
     for ptIdx, entry in pairs(wpm.allViewPoints) do
         if type(entry) == "table" then
             local pi = entry.pointInfo or entry
             local pType = tonumber(entry.pointType or (pi and (pi.pointType or pi.PointType)) or -1) or -1
             local pnum = tonumber(ptIdx) or tonumber(pi and (pi.pointIndex or pi.mainIndex or pi.pointId)) or 0
             if pType == resPtType and pnum > 0 then
-                local info = (wpm.GetPointInfo and pcall(function() return wpm:GetPointInfo(pnum) end)) and wpm:GetPointInfo(pnum) or pi
+                local info = pi
+                if wpm.GetPointInfo then
+                    local okI, gi = pcall(function() return wpm:GetPointInfo(pnum) end)
+                    if okI and gi then info = gi end
+                end
                 local ri = info and info.resourceInfo or nil
                 if ri and (tonumber(ri.gatherUuid or 0) or 0) == 0 and tostring(ri.ownerUid or "") == "" then
                     local meta = _hzGetRssTileMeta(ri.resourceId or 0)
-                    if meta and meta.resource_type == targetType and meta.level == targetLv then
-                        local tx, ty = FastIndexToXY(pnum)
-                        if tx and ty then
-                            matchCount = matchCount + 1
-                            local dist = math.sqrt((tx - hx) * (tx - hx) + (ty - hy) * (ty - hy))
-                            if (not best) or dist < best.dist then
-                                best = { pointId = pnum, x = tx, y = ty, dist = dist, lv = targetLv, resName = _HZ_RSS_TYPE_MAP[targetType] or resName, serverId = homeSid }
+                    if meta and meta.resource_type == targetType then
+                        if meta.level > maxSeenLv then maxSeenLv = meta.level end
+                        if meta.level == targetLv then
+                            local tx, ty = FastIndexToXY(pnum)
+                            if tx and ty then
+                                matchCount = matchCount + 1
+                                local dist = math.sqrt((tx - hx) * (tx - hx) + (ty - hy) * (ty - hy))
+                                if (not best) or dist < best.dist then
+                                    best = { pointId = pnum, x = tx, y = ty, dist = dist, lv = targetLv, resName = _HZ_RSS_TYPE_MAP[targetType] or resName, serverId = homeSid }
+                                end
                             end
                         end
                     end
@@ -1601,7 +1613,8 @@ function _G.HeinZFindNearestRss(resName, wantLv, doSnap)
         end
     end
     if not best then
-        st.rssPreview = string.format("0 unoccupied Lv%d %s tiles in cache. Try Scan Area.", targetLv, _HZ_RSS_TYPE_MAP[targetType] or tostring(resName))
+        local hint = maxSeenLv > 0 and string.format(" (max loaded: Lv%d)", maxSeenLv) or " (press Scan Map Tiles)"
+        st.rssPreview = string.format("0 free Lv%d %s tiles%s", targetLv, _HZ_RSS_TYPE_MAP[targetType] or tostring(resName), hint)
         st.statusText = st.rssPreview
         return nil, 0
     end
