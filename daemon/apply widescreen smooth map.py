@@ -1099,11 +1099,59 @@ local function _overlayBadge(val)
     return val and "<color=#4ADE80>ON</color>" or "<color=#F87171>OFF</color>"
 end
 
-function _G.RefreshMasterOverlayUI()
+local function _hzEnsureOverlayCanvasParent()
+    -- Unit-test / legacy path: if um.m_topCanvas exists and is valid, use it; otherwise create our own ScreenSpaceOverlay Canvas
     local um = UIManager and UIManager:GetInstance()
-    if not um or not um.m_topCanvas or IsNull(um.m_topCanvas) then return end
-    local parentRect = um.m_topCanvas
-    local uiLayer = parentRect.gameObject and parentRect.gameObject.layer or 5
+    if um and um.m_topCanvas and not IsNull(um.m_topCanvas) then
+        return um.m_topCanvas, (um.m_topCanvas.gameObject and um.m_topCanvas.gameObject.layer or 5), um
+    end
+    local existingGo = _G._HeinZOverlayCanvasGo
+    if existingGo and not IsNull(existingGo) then
+        local rt = existingGo:GetComponent(typeof(CS.UnityEngine.RectTransform))
+        if rt and not IsNull(rt) then
+            return rt, existingGo.layer or 5, um
+        end
+    end
+    if not (CS and CS.UnityEngine and CS.UnityEngine.GameObject and CS.UnityEngine.Canvas) then
+        return nil, 5, um
+    end
+    local found = CS.UnityEngine.GameObject.Find and CS.UnityEngine.GameObject.Find("HeinZOverlayCanvas")
+    if found and not IsNull(found) then
+        _G._HeinZOverlayCanvasGo = found
+        local rt = found:GetComponent(typeof(CS.UnityEngine.RectTransform))
+        if rt and not IsNull(rt) then return rt, found.layer or 5, um end
+    end
+    local cGo = CS.UnityEngine.GameObject("HeinZOverlayCanvas")
+    cGo.layer = 5
+    local rt = cGo:AddComponent(typeof(CS.UnityEngine.RectTransform))
+    local canvas = cGo:AddComponent(typeof(CS.UnityEngine.Canvas))
+    if CS.UnityEngine.RenderMode and CS.UnityEngine.RenderMode.ScreenSpaceOverlay ~= nil then
+        canvas.renderMode = CS.UnityEngine.RenderMode.ScreenSpaceOverlay
+    end
+    canvas.sortingOrder = 32700
+    if CS.UnityEngine.UI and CS.UnityEngine.UI.CanvasScaler then
+        local scaler = cGo:AddComponent(typeof(CS.UnityEngine.UI.CanvasScaler))
+        pcall(function()
+            if CS.UnityEngine.UI.CanvasScaler.ScaleMode and CS.UnityEngine.UI.CanvasScaler.ScaleMode.ScaleWithScreenSize ~= nil then
+                scaler.uiScaleMode = CS.UnityEngine.UI.CanvasScaler.ScaleMode.ScaleWithScreenSize
+            end
+            scaler.referenceResolution = CS.UnityEngine.Vector2(1920, 1080)
+            scaler.matchWidthOrHeight = 0.5
+        end)
+    end
+    if CS.UnityEngine.UI and CS.UnityEngine.UI.GraphicRaycaster then
+        pcall(function() cGo:AddComponent(typeof(CS.UnityEngine.UI.GraphicRaycaster)) end)
+    end
+    if CS.UnityEngine.Object and CS.UnityEngine.Object.DontDestroyOnLoad then
+        pcall(CS.UnityEngine.Object.DontDestroyOnLoad, cGo)
+    end
+    _G._HeinZOverlayCanvasGo = cGo
+    return rt, 5, um
+end
+
+function _G.RefreshMasterOverlayUI()
+    local parentRect, uiLayer, um = _hzEnsureOverlayCanvasParent()
+    if not parentRect or IsNull(parentRect) then return end
 
     local barGo = _G._MasterOverlayBarGo
     local tmp = _G._MasterOverlayTmp
@@ -1126,7 +1174,16 @@ function _G.RefreshMasterOverlayUI()
 
         local bgImg = barGo:AddComponent(typeof(CS.UnityEngine.UI.Image))
         bgImg.color = CS.UnityEngine.Color(0.05, 0.07, 0.11, 0.86)
-        bgImg.raycastTarget = false
+        bgImg.raycastTarget = true
+        if CS.UnityEngine.UI and CS.UnityEngine.UI.Button then
+            local okBtn, barBtn = pcall(function() return barGo:AddComponent(typeof(CS.UnityEngine.UI.Button)) end)
+            if okBtn and barBtn and barBtn.onClick then
+                barBtn.targetGraphic = bgImg
+                barBtn.onClick:AddListener(function()
+                    if _G.ToggleGTAMenu then pcall(_G.ToggleGTAMenu) end
+                end)
+            end
+        end
 
         local txtGo = CS.UnityEngine.GameObject("OverlayText")
         txtGo.layer = uiLayer
@@ -1138,7 +1195,7 @@ function _G.RefreshMasterOverlayUI()
         txtRect.offsetMax = CS.UnityEngine.Vector2(-10, 0)
 
         tmp = txtGo:AddComponent(typeof(CS.TMPro.TextMeshProUGUI))
-        local tmps = um.container and um.container:GetComponentsInChildren(typeof(CS.TMPro.TextMeshProUGUI), true)
+        local tmps = um and um.container and um.container:GetComponentsInChildren(typeof(CS.TMPro.TextMeshProUGUI), true)
         if tmps and tmps.Length > 0 and tmps[0].font then
             tmp.font = tmps[0].font
         end
@@ -1207,7 +1264,7 @@ function _G.RefreshMasterOverlayUI()
         barRect.sizeDelta = CS.UnityEngine.Vector2(1060, 32)
     end
     local newText = string.format(
-        "<b><color=#38BDF8>LAST Z PC</color></b>  |  <b>[F1] Map:</b> %s  |  <b>[F2] Zom:</b> %s  |  <b>[F3] Res:</b> %s  |  <b>[F4] Boom:</b> %s  |  <b>[F5] HQs:</b> %s  |  <b>[F6] Full Load:</b> %s  |  <color=#FBBF24>[INS] Menu</color>  |  <color=#94A3B8>[Home]</color>",
+        "<b><color=#38BDF8>LAST Z PC</color></b>  |  <b>[F1] Map:</b> %s  |  <b>[F2] Zom:</b> %s  |  <b>[F3] Res:</b> %s  |  <b>[F4] Boom:</b> %s  |  <b>[F5] HQs:</b> %s  |  <b>[F6] Full Load:</b> %s  |  <color=#FBBF24>[INS/F8] Menu</color>  |  <color=#94A3B8>[Home]</color>",
         _overlayBadge(t.masterEnabled),
         _overlayBadge(t.showZombies),
         _overlayBadge(t.showResources),
@@ -1332,6 +1389,7 @@ function _G.HeinZIndexLoadedHQs(filterServerId)
     local wpm = DataCenter and DataCenter.WorldPointManager
     local wantSid = math.floor(tonumber(filterServerId) or 0)
     local out = {}
+    local seenMain = {}
     if wpm and type(wpm.allViewPoints) == "table" then
         local nowTs = os.time()
         for ptIdx, entry in pairs(wpm.allViewPoints) do
@@ -1339,36 +1397,47 @@ function _G.HeinZIndexLoadedHQs(filterServerId)
                 local pi = entry.pointInfo or entry
                 local pType = tonumber(entry.pointType or (pi and (pi.pointType or pi.PointType)) or -1) or -1
                 if pType == 6 then
-                    local pSid = tonumber((pi and (pi.serverId or pi.srcServerId)) or entry.serverId or 0) or 0
-                    if wantSid <= 0 or pSid <= 0 or pSid == wantSid then
-                        local bInfo = pi and (pi.playerBuilding or pi.cityInfo or pi.ownerInfo or pi._parsedCity) or nil
-                        if (not bInfo) and pi and pi.extraInfo and PBController and PBController.ParsePbFromBytes then
-                            local okPb, pb = pcall(PBController.ParsePbFromBytes, pi.extraInfo, "protobuf.WorldPointCity")
-                            if okPb and type(pb) == "table" then
-                                bInfo = pb
-                                pi._parsedCity = pb
+                    local mainIdx = tonumber((pi and pi.mainIndex) or entry.mainIndex or ptIdx) or 0
+                    local dedupKey = mainIdx > 0 and tostring(mainIdx) or tostring(ptIdx)
+                    if not seenMain[dedupKey] then
+                        local pSid = tonumber((pi and (pi.serverId or pi.srcServerId)) or entry.serverId or 0) or 0
+                        if wantSid <= 0 or pSid <= 0 or pSid == wantSid then
+                            local bInfo = pi and (pi.buildInfo or pi.playerBuilding or pi.cityInfo or pi.ownerInfo or pi._parsedCity) or nil
+                            if (not bInfo) and pi and pi.extraInfo and pi.extraInfo ~= "" and PBController and PBController.ParsePbFromBytes then
+                                local okPb, pb = pcall(PBController.ParsePbFromBytes, pi.extraInfo, "protobuf.WorldPointCity")
+                                if okPb and type(pb) == "table" then
+                                    bInfo = pb
+                                    pi._parsedCity = pb
+                                end
                             end
-                        end
-                        local name = tostring((bInfo and (bInfo.name or bInfo.playerName or bInfo.nickName)) or (pi and (pi.ownerName or pi.name)) or "")
-                        local tag = tostring((bInfo and (bInfo.abbr or bInfo.allianceAbbr or bInfo.alAbbr)) or (pi and (pi.abbr or pi.allianceAbbr)) or "")
-                        local lv = tonumber((bInfo and (bInfo.level or bInfo.hqLevel or bInfo.cityLevel)) or (pi and pi.level) or 0) or 0
-                        local shieldEnd = tonumber((bInfo and (bInfo.shieldTime or bInfo.protectTime)) or (pi and pi.shieldTime) or 0) or 0
-                        local shielded = (shieldEnd > nowTs)
-                        local px, py = entry._px, entry._py
-                        if px == nil or py == nil then
-                            px, py = FastIndexToXY(tonumber(ptIdx) or tonumber(pi and pi.pointId) or 0)
-                        end
-                        if name ~= "" or lv > 0 then
-                            table.insert(out, {
-                                name = name ~= "" and name or ("Base #" .. tostring(ptIdx)),
-                                tag = tag,
-                                lv = lv,
-                                x = math.floor(tonumber(px) or 0),
-                                y = math.floor(tonumber(py) or 0),
-                                serverId = pSid > 0 and pSid or wantSid,
-                                shielded = shielded,
-                                searchKey = string.lower((tag ~= "" and ("[" .. tag .. "] ") or "") .. name .. " hq" .. tostring(lv) .. " " .. tostring(px) .. "," .. tostring(py)),
-                            })
+                            local name = tostring((bInfo and (bInfo.name or bInfo.playerName or bInfo.nickName)) or (pi and (pi.ownerName or pi.name)) or "")
+                            local tag = tostring((bInfo and (bInfo.alAbbr or bInfo.abbr or bInfo.allianceAbbr)) or (pi and (pi.alAbbr or pi.abbr or pi.allianceAbbr)) or "")
+                            local lv = tonumber((bInfo and (bInfo.level or bInfo.hqLevel or bInfo.cityLevel)) or (pi and pi.level) or 0) or 0
+                            local shieldEnd = tonumber((bInfo and (bInfo.protectEndTime or bInfo.shieldTime or bInfo.protectTime)) or (pi and (pi.protectEndTime or pi.shieldTime)) or 0) or 0
+                            local shielded = (shieldEnd > nowTs)
+                            local px, py = nil, nil
+                            if mainIdx > 0 then
+                                px, py = FastIndexToXY(mainIdx)
+                            end
+                            if px == nil or py == nil then
+                                px, py = entry._px, entry._py
+                                if px == nil or py == nil then
+                                    px, py = FastIndexToXY(tonumber(ptIdx) or tonumber(pi and pi.pointId) or 0)
+                                end
+                            end
+                            if name ~= "" or lv > 0 then
+                                seenMain[dedupKey] = true
+                                table.insert(out, {
+                                    name = name ~= "" and name or ("Base #" .. tostring(mainIdx)),
+                                    tag = tag,
+                                    lv = lv,
+                                    x = math.floor(tonumber(px) or 0),
+                                    y = math.floor(tonumber(py) or 0),
+                                    serverId = pSid > 0 and pSid or wantSid,
+                                    shielded = shielded,
+                                    searchKey = string.lower((tag ~= "" and ("[" .. tag .. "] ") or "") .. name .. " hq" .. tostring(lv) .. " " .. tostring(px) .. "," .. tostring(py)),
+                                })
+                            end
                         end
                     end
                 end
@@ -1623,10 +1692,8 @@ end
 
 function _G.RefreshGTAMenuUI()
     local st = _G._GTAMenuState
-    local um = UIManager and UIManager:GetInstance()
-    if not um or not um.m_topCanvas or IsNull(um.m_topCanvas) then return end
-    local parentRect = um.m_topCanvas
-    local uiLayer = parentRect.gameObject and parentRect.gameObject.layer or 5
+    local parentRect, uiLayer, um = _hzEnsureOverlayCanvasParent()
+    if not parentRect or IsNull(parentRect) then return end
     local rootGo = _G._GTAMenuRootGo
 
     if not st.open then
@@ -6063,7 +6130,8 @@ if TimerManager then
         { code = kc.F5,     field = "showHQs",       isWorldToggle = true },
         { code = kc.F6,     field = "__fullMapLoad", isFullLoad = true },
         { code = kc.Home,   field = "showOverlay",   isWorldToggle = false },
-        { code = kc.Insert, field = "__gtaMenu",     isGtaMenu = true },
+        { code = kc.Insert, field = "__gtaMenuIns",  isGtaMenu = true },
+        { code = kc.F8,     field = "__gtaMenuF8",   isGtaMenu = true },
     }
 
     local function _pollHotkeysWork()
