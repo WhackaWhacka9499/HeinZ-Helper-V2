@@ -187,6 +187,65 @@ class TestChatBridge(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["skipped"], "enhanced_inactive")
 
+    def test_enrich_strips_tmp_tags_and_decodes_rich_cards_stickers_and_photos(self) -> None:
+        # 1. Mention with Unity TMP tags stripped cleanly
+        m_mention = self.cb.enrich_chat_message({
+            "post": 0,
+            "msg": "<color=#3982c6><link=abc><u>@Eggman74</u></link> </color>congratulations",
+            "displayMsg": "",
+            "translatedMsg": "",
+        })
+        self.assertEqual(m_mention["msg"], "@Eggman74 congratulations")
+        self.assertNotIn("<color", m_mention["msg"])
+        self.assertIsNone(m_mention["richCard"])
+
+        # 2. Truck rich card + coords
+        m_truck = self.cb.enrich_chat_message({
+            "post": 604,
+            "msg": "?",
+            "displayMsg": "State 695[KGR7]Pilot's A Truck",
+            "attachmentId": json.dumps({"sid": 695, "x": 435, "y": 304, "power": 94872194, "quality": 4, "truckCfgId": 120}),
+        })
+        self.assertEqual(m_truck["richCard"]["kind"], "truck")
+        self.assertEqual(m_truck["richCard"]["iconKey"], "truck")
+        self.assertIn("Tier A", m_truck["richCard"]["subtitle"])
+        self.assertEqual(m_truck["coords"], {"state": 695, "x": 435, "y": 304})
+
+        # 3. Dynamic sticker (<e:4;6/> -> Joy Dice Roll 6)
+        m_sticker = self.cb.enrich_chat_message({
+            "post": 334,
+            "msg": "<e:4;6/>",
+            "displayMsg": "",
+        })
+        self.assertIsNotNone(m_sticker["sticker"])
+        self.assertEqual(m_sticker["sticker"]["iconKey"], "chat_emoji_4")
+        self.assertIn("Roll 6", m_sticker["sticker"]["name"])
+
+        # 4. Shared photo (post 335 -> live CDN URL)
+        m_photo = self.cb.enrich_chat_message({
+            "post": 335,
+            "msg": "?",
+            "displayMsg": "[Image]",
+            "imageInfo": "20261201/abcd1234|558|738|jpg|387|511",
+            "imgBaseUrl": "https://lm-s3.omnilojoapps.com/chat/",
+        })
+        self.assertIsNotNone(m_photo["image"])
+        self.assertEqual(m_photo["image"]["url"], "https://lm-s3.omnilojoapps.com/chat/20261201/abcd1234.jpg")
+        self.assertEqual(m_photo["image"]["thumbUrl"], "https://lm-s3.omnilojoapps.com/chat/20261201/abcd1234_small.jpg")
+
+    def test_revert_chat_message_sends_chat_revert_packet(self) -> None:
+        captured: list[str] = []
+
+        def fake_eval(_pid: int, lua: str) -> tuple[bool, str]:
+            captured.append(lua)
+            return True, json.dumps({"ok": True, "roomId": "alliance_702_demo", "seqId": 77})
+
+        res = self.cb.revert_chat_message(9991, "alliance_702_demo", 77, eval_fn=fake_eval)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(captured), 1)
+        self.assertIn("ChatRevert", captured[0])
+        self.assertIn("msgSeq = seq", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()

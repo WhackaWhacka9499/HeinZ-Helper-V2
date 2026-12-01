@@ -126,6 +126,311 @@ def sanitize_outbound_message(text: str) -> tuple[bool, str]:
     return True, cleaned
 
 
+_TMP_TAG_RE = re.compile(r"</?(?:color|link|u|b|i|size|sprite|mark|align|indent|line-height|alpha|cspace|mspace|noparse|pos|space|voffset|width)(?:=[^>]*)?>", re.IGNORECASE)
+_STICKER_RE = re.compile(r"<e:(\d+)(?:;(\d+))?/?>")
+_COORD_TEXT_RE = re.compile(r"(?:State\s*(\d+)\s*)?X\s*:\s*(\d+)\s+Y\s*:\s*(\d+)", re.IGNORECASE)
+_TRUCK_QUALITY_NAMES = {1: "D", 2: "C", 3: "B", 4: "A", 5: "S"}
+_SHELTER_EMOJI_NAMES: dict[int, str] = {
+    1: "You're in trouble",
+    2: "Taunt",
+    3: "Wink",
+    4: "Joy Dice",
+    5: "Give Gifts",
+    6: "Angelina",
+    7: "Like",
+    101: "Wink",
+    102: "Cheers",
+    103: "Pathetic",
+    104: "Oh My Love",
+    105: "Bloom Boom",
+    106: "Trick or Treat",
+    107: "Merry Xmas",
+    116: "Grimace",
+    117: "Pyroclaw",
+    118: "Goal",
+    119: "Overjoyed",
+    120: "Only You",
+    121: "Clap",
+    122: "Curious Glance",
+    123: "Trickster",
+}
+
+
+def strip_unity_rich_tags(text: str) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
+    out = _TMP_TAG_RE.sub("", text)
+    return out.strip()
+
+
+def _parse_chat_image_info(image_info: str, base_url: str) -> dict[str, Any] | None:
+    raw = str(image_info or "").strip()
+    if not raw or "|" not in raw:
+        return None
+    parts = raw.split("|")
+    if len(parts) < 4:
+        return None
+    uri = parts[0].strip().lstrip("/")
+    ext = parts[3].strip().lower() or "jpg"
+    if not uri or ext not in ("jpg", "jpeg", "png", "webp", "gif"):
+        ext = "jpg"
+    base = str(base_url or "https://lm-s3.omnilojoapps.com/chat/").strip()
+    if not base.startswith("https://"):
+        base = "https://lm-s3.omnilojoapps.com/chat/"
+    if not base.endswith("/"):
+        base += "/"
+    try:
+        w = int(parts[1]) if len(parts) > 1 else 0
+        h = int(parts[2]) if len(parts) > 2 else 0
+    except Exception:
+        w, h = 0, 0
+    return {
+        "url": f"{base}{uri}.{ext}",
+        "thumbUrl": f"{base}{uri}_small.{ext}",
+        "width": w,
+        "height": h,
+    }
+
+
+def _format_power_short(val: Any) -> str:
+    try:
+        n = float(val)
+    except Exception:
+        return ""
+    if n <= 0:
+        return ""
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.0f}K"
+    return str(int(n))
+
+
+def enrich_chat_message(m: dict[str, Any]) -> dict[str, Any]:
+    """Decode Unity TMP tags, stickers, recalled status, and attachmentId rich cards."""
+    if not isinstance(m, dict):
+        return m
+    post = int(m.get("post") or 0)
+    revert = int(m.get("revert") or 0)
+    raw_msg = str(m.get("msg") or "")
+    raw_display = str(m.get("displayMsg") or "")
+    raw_trans = str(m.get("translatedMsg") or "")
+    att_raw = str(m.get("attachmentId") or "").strip()
+    image_info = str(m.get("imageInfo") or "").strip()
+    img_base_url = str(m.get("imgBaseUrl") or "").strip()
+    resolved_emoji = str(m.get("resolvedEmoji") or "").strip()
+
+    sticker: dict[str, Any] | None = None
+    sm = _STICKER_RE.search(raw_msg)
+    if sm:
+        eid = int(sm.group(1))
+        eparam = int(sm.group(2)) if sm.group(2) else 0
+        if eid in _SHELTER_EMOJI_NAMES:
+            sname = _SHELTER_EMOJI_NAMES[eid]
+            label = f"{sname} (Roll {eparam})" if (eid == 4 and eparam > 0) else sname
+            sticker = {
+                "id": eid,
+                "param": eparam,
+                "iconKey": f"chat_emoji_{eid}",
+                "webIcon": f"/game-assets/icons/chat-emoji-{eid}.webp",
+                "name": label,
+            }
+        elif resolved_emoji:
+            raw_msg = _STICKER_RE.sub(resolved_emoji, raw_msg)
+        else:
+            raw_msg = _STICKER_RE.sub(f"[Sticker #{eid}]", raw_msg)
+
+    chat_image = _parse_chat_image_info(image_info, img_base_url) if (post == 335 or image_info) else None
+
+    clean_raw = strip_unity_rich_tags(raw_msg)
+    clean_display = strip_unity_rich_tags(raw_display)
+    clean_trans = strip_unity_rich_tags(raw_trans)
+
+    att: dict[str, Any] = {}
+    if att_raw.startswith("{") and att_raw.endswith("}"):
+        try:
+            parsed = json.loads(att_raw)
+            if isinstance(parsed, dict):
+                att = parsed
+        except Exception:
+            att = {}
+
+    is_recalled = (revert > 0) or (post == 631)
+    if is_recalled:
+        visible_text = clean_display or f"{m.get('senderName') or 'Player'} recalled a message."
+    elif sticker is not None:
+        visible_text = sticker["name"]
+    elif chat_image is not None:
+        visible_text = "Shared Photo"
+    elif clean_display and (clean_raw in ("", "?") or post != 0 or clean_raw.startswith("|")):
+        visible_text = clean_display
+    else:
+        visible_text = clean_raw or clean_display
+
+    coords: dict[str, int] | None = None
+    try:
+        ax = att.get("x")
+        ay = att.get("y")
+        asid = att.get("sid") or att.get("serverId") or att.get("server") or 0
+        if ax is not None and ay is not None and (int(ax) > 0 or int(ay) > 0):
+            coords = {"state": int(asid or 0), "x": int(ax), "y": int(ay)}
+    except Exception:
+        coords = None
+    if coords is None:
+        cm = _COORD_TEXT_RE.search(visible_text)
+        if cm:
+            coords = {
+                "state": int(cm.group(1) or 0),
+                "x": int(cm.group(2)),
+                "y": int(cm.group(3)),
+            }
+
+    rich_card: dict[str, Any] | None = None
+    if is_recalled:
+        rich_card = {"kind": "recalled", "badge": "RECALLED", "iconKey": "", "title": visible_text, "subtitle": ""}
+    elif sticker is not None or chat_image is not None:
+        rich_card = None
+    elif post == 604 or "trainUuid" in att or "truckCfgId" in att:
+        q = int(att.get("quality") or 0)
+        q_lbl = _TRUCK_QUALITY_NAMES.get(q, f"Q{q}" if q else "")
+        pow_str = _format_power_short(att.get("power"))
+        sub_parts = []
+        if q_lbl:
+            sub_parts.append(f"Tier {q_lbl}")
+        if pow_str:
+            sub_parts.append(f"Power {pow_str}")
+        if coords:
+            st_lbl = f"S{coords['state']} " if coords["state"] else ""
+            sub_parts.append(f"{st_lbl}({coords['x']}, {coords['y']})")
+        rich_card = {
+            "kind": "truck",
+            "badge": "TRUCK",
+            "iconKey": "truck",
+            "title": visible_text or "Shared Trade Truck",
+            "subtitle": " | ".join(sub_parts),
+        }
+    elif post == 630 or "dispatchTaskId" in att or "dispatchTaskUuid" in att:
+        lv = int(att.get("dispatchTaskLevel") or 0)
+        sub_parts = []
+        if lv > 0:
+            sub_parts.append(f"Lv.{lv} Supplies")
+        if coords:
+            st_lbl = f"S{coords['state']} " if coords["state"] else ""
+            sub_parts.append(f"{st_lbl}({coords['x']}, {coords['y']})")
+        rich_card = {
+            "kind": "bounty",
+            "badge": "BOUNTY / SUPPLIES",
+            "iconKey": "bounty",
+            "title": visible_text or "Shared Supplies Task",
+            "subtitle": " | ".join(sub_parts),
+        }
+    elif post == 13 or "sharePointType" in att or "cityLevel" in att:
+        clv = int(att.get("cityLevel") or 0)
+        sub_parts = []
+        if clv > 0:
+            sub_parts.append(f"HQ Lv.{clv}")
+        if att.get("abbr"):
+            sub_parts.append(f"[{att['abbr']}]")
+        if coords:
+            st_lbl = f"S{coords['state']} " if coords["state"] else ""
+            sub_parts.append(f"{st_lbl}({coords['x']}, {coords['y']})")
+        rich_card = {
+            "kind": "location",
+            "badge": "HQ LOCATION" if clv > 0 else "LOCATION",
+            "iconKey": "hq" if clv > 0 else "teleport",
+            "title": visible_text or "Shared Location",
+            "subtitle": " | ".join(sub_parts),
+        }
+    elif post == 56:
+        rdata = att.get("data") if isinstance(att.get("data"), dict) else {}
+        left = str(rdata.get("leftName") or "").strip()
+        target = str(rdata.get("targetName") or "").strip()
+        sub = f"{left} vs {target}" if (left and target) else (left or target)
+        rich_card = {
+            "kind": "rally",
+            "badge": "RALLY",
+            "iconKey": "alliance_team",
+            "title": visible_text or "Shared Rally Invitation",
+            "subtitle": sub,
+        }
+    elif post == 330 or "mailType" in att:
+        rich_card = {
+            "kind": "report",
+            "badge": "SCOUT / REPORT",
+            "iconKey": "radar",
+            "title": visible_text or "Shared Report",
+            "subtitle": "",
+        }
+    elif post == 614 or "monsterId" in att:
+        sid = int(att.get("serverId") or att.get("server") or 0)
+        rich_card = {
+            "kind": "monster",
+            "badge": "BOSS / MONSTER",
+            "iconKey": "boomer",
+            "title": visible_text or f"Shared Boss #{att.get('monsterId', '')}",
+            "subtitle": f"State #{sid}" if sid else "",
+        }
+    elif post in (501, 502, 619, 635):
+        vlow = visible_text.lower()
+        r_icon = "diamonds" if "diamond" in vlow else ("alliance_gift" if "rose" in vlow or "gift" in vlow else "chest")
+        rich_card = {
+            "kind": "reward",
+            "badge": "REWARD / GIFT",
+            "iconKey": r_icon,
+            "title": visible_text or "Shared Reward",
+            "subtitle": "",
+        }
+    elif post == 623 or (post != 0 and visible_text and (raw_msg in ("", "?") or att)):
+        sub = ""
+        if coords:
+            st_lbl = f"S{coords['state']} " if coords["state"] else ""
+            sub = f"{st_lbl}({coords['x']}, {coords['y']})"
+        rich_card = {
+            "kind": "event",
+            "badge": "SHARED",
+            "iconKey": "alliance_duel",
+            "title": visible_text,
+            "subtitle": sub,
+        }
+
+    m["msg"] = visible_text
+    if clean_trans and clean_trans != visible_text:
+        m["translatedMsg"] = clean_trans
+    else:
+        m["translatedMsg"] = ""
+    m["coords"] = coords
+    m["richCard"] = rich_card
+    m["sticker"] = sticker
+    m["image"] = chat_image
+    if is_recalled:
+        m["canRevert"] = False
+    m.pop("displayMsg", None)
+    m.pop("attachmentId", None)
+    m.pop("imageInfo", None)
+    m.pop("imgBaseUrl", None)
+    m.pop("resolvedEmoji", None)
+    return m
+
+
+def _enrich_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(snap, dict) or not snap.get("ok"):
+        return snap
+    rooms = snap.get("rooms")
+    if isinstance(rooms, list):
+        for r in rooms:
+            if isinstance(r, dict):
+                prev = strip_unity_rich_tags(str(r.get("lastPreview") or ""))
+                r["lastPreview"] = prev
+    msgs_by_room = snap.get("messages")
+    if isinstance(msgs_by_room, dict):
+        for rid, lst in msgs_by_room.items():
+            if isinstance(lst, list):
+                msgs_by_room[rid] = [enrich_chat_message(item) if isinstance(item, dict) else item for item in lst]
+    return snap
+
+
 def _lua_quote(s: str) -> str:
     escaped = (
         s.replace("\\", "\\\\")
@@ -208,6 +513,12 @@ end
 
 local rm = cm.Room
 local um = cm.User
+local chatImgBase = ""
+if type(cm.GetChatImgUrl) == "function" then
+    local ok_iu, iu = pcall(function() return cm:GetChatImgUrl() end)
+    if ok_iu and type(iu) == "string" then chatImgBase = iu end
+end
+local emojiNames = rawget(_G, "ChatEmojiNames")
 local myUid = tostring(cm.cur_gameuid or "")
 if myUid == "" and rawget(_G, "ChatInterface") and ChatInterface.getPlayerUid then
     local ok_u, u = pcall(function() return ChatInterface.getPlayerUid() end)
@@ -337,6 +648,32 @@ local function serialize_msg(m, rid)
     elseif type(m.translateMsgGoogle) == "string" and m.translateMsgGoogle ~= "" then
         transText = m.translateMsgGoogle
     end
+    local displayMsg = ""
+    if type(m.getMessageWithExtra) == "function" then
+        local ok_ex, ex_txt = pcall(function() return m:getMessageWithExtra() end)
+        if ok_ex and type(ex_txt) == "string" then
+            displayMsg = ex_txt
+        end
+    end
+    local canRevert = false
+    if myUid ~= "" and suid == myUid and (tonumber(m.revert) or 0) == 0 and (tonumber(m.seqId) or 0) > 0 then
+        if type(m.CanShowRevert) == "function" then
+            local ok_rv, rv = pcall(function() return m:CanShowRevert() end)
+            if ok_rv then canRevert = (rv == true) end
+        else
+            canRevert = true
+        end
+    end
+    local imageInfo = ""
+    if type(m.extra) == "table" and type(m.extra.imageInfo) == "string" then
+        imageInfo = m.extra.imageInfo
+    end
+    local resolvedEmoji = ""
+    local eIdStr = origText:match("<e:(%d+)/?>")
+    if eIdStr and type(emojiNames) == "table" then
+        local ev = emojiNames[tonumber(eIdStr)]
+        if type(ev) == "string" then resolvedEmoji = ev end
+    end
     return {{
         roomId = tostring(rid),
         seqId = tonumber(m.seqId) or 0,
@@ -349,10 +686,16 @@ local function serialize_msg(m, rid)
         senderServer = ssrv,
         isSelf = (myUid ~= "" and suid == myUid),
         msg = origText,
+        displayMsg = displayMsg,
         translatedMsg = transText,
+        attachmentId = tostring(m.attachmentId or ""),
+        imageInfo = imageInfo,
+        imgBaseUrl = chatImgBase,
+        resolvedEmoji = resolvedEmoji,
         post = tonumber(m.post) or 0,
         group = tostring(m.group or ""),
         revert = tonumber(m.revert) or 0,
+        canRevert = canRevert,
         isAt = m.isAt == true,
     }}
 end
@@ -415,7 +758,14 @@ for i = 1, #ordered do
         local preview = ""
         local lastSender = ""
         if type(lastMsg) == "table" then
-            preview = tostring(lastMsg.msg or "")
+            local ptxt = tostring(lastMsg.msg or "")
+            if (ptxt == "" or ptxt == "?" or (tonumber(lastMsg.post) or 0) ~= 0) and type(lastMsg.getMessageWithExtra) == "function" then
+                local ok_p, ex_p = pcall(function() return lastMsg:getMessageWithExtra() end)
+                if ok_p and type(ex_p) == "string" and ex_p ~= "" then
+                    ptxt = ex_p
+                end
+            end
+            preview = ptxt
             lastSender = tostring(lastMsg.senderName or "")
         end
         rooms_out[#rooms_out + 1] = {{
@@ -502,6 +852,36 @@ return _j_enc({{
     )
 
 
+def build_revert_lua(room_id: str, seq_id: int) -> str:
+    rid_q = _lua_quote(room_id)
+    seq_n = int(seq_id)
+    return (
+        _LUA_JSON_HELPER
+        + f"""
+local cm = rawget(_G, "ChatManager2") and ChatManager2.Instance or nil
+if not cm or not cm.Net or not cm.Net.SendMessage then
+    return _j_enc({{ ok = false, error = "ChatManager2.Net not ready" }})
+end
+if tonumber(cm.status) ~= 3 then
+    return _j_enc({{ ok = false, error = "In-game chat WebSocket is not connected (status=" .. tostring(cm.status) .. ")" }})
+end
+local cmd = rawget(_G, "ChatMsgDefines") and ChatMsgDefines.ChatRevert or "chat.revert"
+local rid = {rid_q}
+local seq = {seq_n}
+local ok_r, err_r = pcall(function()
+    cm.Net:SendMessage(cmd, {{
+        roomId = rid,
+        msgSeq = seq,
+    }})
+end)
+if not ok_r then
+    return _j_enc({{ ok = false, error = "ChatRevert failed: " .. tostring(err_r) }})
+end
+return _j_enc({{ ok = true, roomId = rid, seqId = seq }})
+"""
+    )
+
+
 def build_history_lua(room_id: str, before_sec: int = 0) -> str:
     rid_q = _lua_quote(room_id)
     bsec = int(max(0, before_sec))
@@ -558,10 +938,39 @@ def fetch_live_chat_snapshot(
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
             parsed["pid"] = int(pid)
-            return parsed
+            return _enrich_snapshot(parsed)
         return {"ok": False, "error": "Unexpected chat snapshot payload."}
     except Exception as exc:
         return {"ok": False, "error": f"Invalid JSON from ChatManager2: {exc}"}
+
+
+def revert_chat_message(
+    pid: int,
+    room_id: str,
+    seq_id: int,
+    *,
+    eval_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    if not pid or int(pid) <= 0:
+        return {"ok": False, "error": "No live game client PID selected."}
+    rid = str(room_id or "").strip()
+    try:
+        seq = int(seq_id)
+    except Exception:
+        seq = 0
+    if not rid:
+        return {"ok": False, "error": "roomId is required."}
+    if seq <= 0:
+        return {"ok": False, "error": "Valid seqId is required to delete a message."}
+    lua = build_revert_lua(rid, seq)
+    fn = eval_fn or _load_client_discovery().frida_eval_lua
+    ok, raw = fn(int(pid), lua)
+    if not ok:
+        return {"ok": False, "error": str(raw or "Frida Lua evaluation failed.")}
+    try:
+        return json.loads(raw)
+    except Exception as exc:
+        return {"ok": False, "error": f"Invalid JSON from ChatRevert: {exc}"}
 
 
 def request_chat_history(
@@ -827,12 +1236,14 @@ class ChatBridgeRelay:
                 if not isinstance(item, dict):
                     continue
                 oid = str(item.get("id") or "")
+                action = str(item.get("action") or "send").strip().lower()
                 rid = str(item.get("roomId") or "").strip()
                 txt = str(item.get("text") or "")
+                seq_val = int(item.get("seqId") or 0)
                 if not oid:
                     continue
                 if not cfg.get("allow_web_send", True):
-                    acks.append({"id": oid, "status": "failed", "error": "Web sending is disabled on desktop."})
+                    acks.append({"id": oid, "status": "failed", "error": "Web actions are disabled on desktop."})
                     continue
                 rcat = cat_map.get(rid, "")
                 if rcat not in channels:
@@ -844,7 +1255,10 @@ class ChatBridgeRelay:
                         }
                     )
                     continue
-                sres = send_chat_message(pid, rid, txt, eval_fn=self._eval_fn)
+                if action == "revert":
+                    sres = revert_chat_message(pid, rid, seq_val, eval_fn=self._eval_fn)
+                else:
+                    sres = send_chat_message(pid, rid, txt, eval_fn=self._eval_fn)
                 if sres.get("ok"):
                     delivered += 1
                     acks.append({"id": oid, "status": "sent", "error": ""})

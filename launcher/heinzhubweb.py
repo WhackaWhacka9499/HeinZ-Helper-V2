@@ -11074,6 +11074,26 @@ return rjson.encode({{
             self.log(f"[Chat Bridge] Sent message to {room_id}", "ok")
         return res
 
+    def revert_chat_bridge_message(
+        self,
+        room_id: str,
+        seq_id: int,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Recall/delete one of your own chat messages in-game via ChatMsgDefines.ChatRevert."""
+        if not bool(getattr(self, "_enhanced_active", False)):
+            return {"ok": False, "error": "Activate Enhanced Mode to delete chat messages."}
+        mod = self._load_chat_bridge_mod()
+        if mod is None:
+            return {"ok": False, "error": "Chat bridge module unavailable."}
+        _running, target_pid, _proc, _lbl, _clean = self._resolve_client_context(pid)
+        if not target_pid:
+            return {"ok": False, "error": "No live Last Z client detected."}
+        res = mod.revert_chat_message(target_pid, str(room_id or "").strip(), int(seq_id or 0))
+        if res.get("ok"):
+            self.log(f"[Chat Bridge] Recalled message seq={seq_id} in {room_id}", "ok")
+        return res
+
     def request_chat_bridge_history(
         self,
         room_id: str,
