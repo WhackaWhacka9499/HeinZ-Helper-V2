@@ -1099,6 +1099,22 @@ local function _overlayBadge(val)
     return val and "<color=#4ADE80>ON</color>" or "<color=#F87171>OFF</color>"
 end
 
+local function _hzConfigureOverlayScaler(cGo)
+    if not (cGo and not IsNull(cGo) and CS and CS.UnityEngine and CS.UnityEngine.UI and CS.UnityEngine.UI.CanvasScaler) then return end
+    pcall(function()
+        local scaler = cGo:GetComponent(typeof(CS.UnityEngine.UI.CanvasScaler))
+        if not scaler or IsNull(scaler) then
+            scaler = cGo:AddComponent(typeof(CS.UnityEngine.UI.CanvasScaler))
+        end
+        if CS.UnityEngine.UI.CanvasScaler.ScaleMode and CS.UnityEngine.UI.CanvasScaler.ScaleMode.ConstantPixelSize ~= nil then
+            scaler.uiScaleMode = CS.UnityEngine.UI.CanvasScaler.ScaleMode.ConstantPixelSize
+        end
+        local sh = (CS.UnityEngine.Screen and CS.UnityEngine.Screen.height) or 1080
+        local sf = math.max(0.78, math.min(0.95, sh / 1440.0))
+        scaler.scaleFactor = sf
+    end)
+end
+
 local function _hzEnsureOverlayCanvasParent()
     -- Always prefer our dedicated ScreenSpaceOverlay Canvas (with its own GraphicRaycaster at sortingOrder=32700)
     -- because the game's UIContainer/TopCanvas has NO GraphicRaycaster (blocking all clicks) and uses ScreenSpaceCamera.
@@ -1112,6 +1128,7 @@ local function _hzEnsureOverlayCanvasParent()
     end
     local existingGo = _G._HeinZOverlayCanvasGo
     if existingGo and not IsNull(existingGo) then
+        _hzConfigureOverlayScaler(existingGo)
         local rt = existingGo:GetComponent(typeof(CS.UnityEngine.RectTransform))
         if rt and not IsNull(rt) then
             return rt, existingGo.layer or 5, um
@@ -1120,6 +1137,7 @@ local function _hzEnsureOverlayCanvasParent()
     local found = CS.UnityEngine.GameObject.Find and CS.UnityEngine.GameObject.Find("HeinZOverlayCanvas")
     if found and not IsNull(found) then
         _G._HeinZOverlayCanvasGo = found
+        _hzConfigureOverlayScaler(found)
         local rt = found:GetComponent(typeof(CS.UnityEngine.RectTransform))
         if rt and not IsNull(rt) then return rt, found.layer or 5, um end
     end
@@ -1131,16 +1149,7 @@ local function _hzEnsureOverlayCanvasParent()
         canvas.renderMode = CS.UnityEngine.RenderMode.ScreenSpaceOverlay
     end
     canvas.sortingOrder = 32700
-    if CS.UnityEngine.UI and CS.UnityEngine.UI.CanvasScaler then
-        local scaler = cGo:AddComponent(typeof(CS.UnityEngine.UI.CanvasScaler))
-        pcall(function()
-            if CS.UnityEngine.UI.CanvasScaler.ScaleMode and CS.UnityEngine.UI.CanvasScaler.ScaleMode.ScaleWithScreenSize ~= nil then
-                scaler.uiScaleMode = CS.UnityEngine.UI.CanvasScaler.ScaleMode.ScaleWithScreenSize
-            end
-            scaler.referenceResolution = CS.UnityEngine.Vector2(1920, 1080)
-            scaler.matchWidthOrHeight = 0.5
-        end)
-    end
+    _hzConfigureOverlayScaler(cGo)
     if CS.UnityEngine.UI and CS.UnityEngine.UI.GraphicRaycaster then
         pcall(function() cGo:AddComponent(typeof(CS.UnityEngine.UI.GraphicRaycaster)) end)
     end
@@ -1166,13 +1175,13 @@ function _G.RefreshMasterOverlayUI()
 
         barGo = CS.UnityEngine.GameObject("LastZMasterOverlayBar")
         barGo.layer = uiLayer
-        barGo.transform:SetParent(parentRect, false)
         local barRect = barGo:AddComponent(typeof(CS.UnityEngine.RectTransform))
+        barGo.transform:SetParent(parentRect, false)
         barRect.anchorMin = CS.UnityEngine.Vector2(0.5, 1.0)
         barRect.anchorMax = CS.UnityEngine.Vector2(0.5, 1.0)
         barRect.pivot = CS.UnityEngine.Vector2(0.5, 1.0)
         barRect.anchoredPosition = CS.UnityEngine.Vector2(0, -6)
-        barRect.sizeDelta = CS.UnityEngine.Vector2(1060, 32)
+        barRect.sizeDelta = CS.UnityEngine.Vector2(880, 26)
 
         local bgImg = barGo:AddComponent(typeof(CS.UnityEngine.UI.Image))
         bgImg.color = CS.UnityEngine.Color(0.05, 0.07, 0.11, 0.86)
@@ -1189,19 +1198,19 @@ function _G.RefreshMasterOverlayUI()
 
         local txtGo = CS.UnityEngine.GameObject("OverlayText")
         txtGo.layer = uiLayer
-        txtGo.transform:SetParent(barGo.transform, false)
         local txtRect = txtGo:AddComponent(typeof(CS.UnityEngine.RectTransform))
+        txtGo.transform:SetParent(barGo.transform, false)
         txtRect.anchorMin = CS.UnityEngine.Vector2.zero
         txtRect.anchorMax = CS.UnityEngine.Vector2.one
-        txtRect.offsetMin = CS.UnityEngine.Vector2(10, 0)
-        txtRect.offsetMax = CS.UnityEngine.Vector2(-10, 0)
+        txtRect.offsetMin = CS.UnityEngine.Vector2(8, 0)
+        txtRect.offsetMax = CS.UnityEngine.Vector2(-8, 0)
 
         tmp = txtGo:AddComponent(typeof(CS.TMPro.TextMeshProUGUI))
         local tmps = um and um.container and um.container:GetComponentsInChildren(typeof(CS.TMPro.TextMeshProUGUI), true)
         if tmps and tmps.Length > 0 and tmps[0].font then
             tmp.font = tmps[0].font
         end
-        tmp.fontSize = 14.5
+        tmp.fontSize = 12.5
         tmp.alignment = CS.TMPro.TextAlignmentOptions.Center
         tmp.raycastTarget = false
         tmp.enableWordWrapping = false
