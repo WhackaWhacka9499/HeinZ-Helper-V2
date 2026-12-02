@@ -22633,7 +22633,8 @@ local out = {
     battle_pass_ground = { claimable_count = 0, act_ids = {} },
     season_weekly_pass = { claimable_count = 0, free_claimable = 0, owned_claimable = 0, act_ids = {} },
     season_week_buff = { claimable_count = 0, can_receive = false, has_buff = false, end_time = 0 },
-    season_influence = { claimable_count = 0, cur_stage = 0, stage_claimable = 0, daily_force_claimable = 0 },
+    season_buildings = { claimable_count = 0, building_res_num = 0, quick_left = 0, quick_max = 0, desert_res_ready = false, storage_full = false },
+    season_influence = { claimable_count = 0, cur_stage = 0, glory_score = 0, glory_rank = 0, stage_claimable = 0, daily_force_claimable = 0, settlement_package_id = 0, declare_claimable_index = 0 },
     season_trial = { claimable_count = 0, act_id = 0, red_count = 0, claimable_indices = {}, chronicle_joined_id = 0 },
     snowman_mania = { claimable_count = 0, in_progress = false, act_id = 0, level = 0, task_red = 0, lv_red = 0, log_red = 0, claimable_levels = {} },
     fossil_album = { claimable_count = 0, is_open = false, act_id = 0, red_count = 0, claimable_books = {}, claimable_stages = {} },
@@ -23088,44 +23089,141 @@ pcall(function()
   cat.claimable_count = cat.can_receive and 1 or 0
 end)
 
--- 8) Category 5: DesertDataManager (Season Influence / Force - shared S1-S5)
+-- 8) Category 5: DesertDataManager + SeasonUtil + GloryManager (Season Buildings + Season Glory across S2-S5+)
 pcall(function()
   local ddm = dc and dc.DesertDataManager
+  local su = SeasonUtil or (Util and Util.SeasonUtil)
+  local bCat = out.categories.season_buildings
   local cat = out.categories.season_influence
   if not ddm then return end
+
+  -- 8a) Season Buildings resource harvest + free daily quick-harvest (shared S2-S5+)
+  local resTypeFlint = (type(ResourceType) == 'table' and ResourceType.FLINT) or 13
+  local resTypeOil = (type(ResourceType) == 'table' and ResourceType.Oil) or 0
+  local flintFull = false
+  local oilFull = false
+  pcall(function()
+    local resMod = LuaEntry and LuaEntry.Resource
+    if resMod and resMod.GetCntByResType and resMod.GetMaxStorageByResType then
+      local ownF = _num(_safe_call(function() return resMod:GetCntByResType(resTypeFlint) end, 0), 0)
+      local maxF = _num(_safe_call(function() return resMod:GetMaxStorageByResType(resTypeFlint) end, 0), 0)
+      if maxF > 0 and ownF >= maxF then flintFull = true end
+      local ownO = _num(_safe_call(function() return resMod:GetCntByResType(resTypeOil) end, 0), 0)
+      local maxO = _num(_safe_call(function() return resMod:GetMaxStorageByResType(resTypeOil) end, 0), 0)
+      if maxO > 0 and ownO >= maxO then oilFull = true end
+    end
+  end)
+  bCat.storage_full = flintFull
+  local buildResNum = 0
+  if ddm.GetCanGatherSeasonBuildResNum then
+    buildResNum = _num(_safe_call(function() return ddm:GetCanGatherSeasonBuildResNum() end, 0), 0)
+  end
+  bCat.building_res_num = buildResNum
+  local quickLeft = 0
+  local quickMax = 0
+  if su and su.IsSeasonResQuickOpen and _safe_call(function() return su:IsSeasonResQuickOpen() end, false)
+    and su.IsSeasonResQuickUnlock and _safe_call(function() return su:IsSeasonResQuickUnlock() end, false) then
+    quickLeft = (su.GetSeasonResQuickLeftCount and _num(_safe_call(function() return su:GetSeasonResQuickLeftCount() end, 0), 0)) or 0
+    quickMax = (su.GetSeasonResQuickMaxCount and _num(_safe_call(function() return su:GetSeasonResQuickMaxCount() end, 0), 0)) or 0
+  end
+  bCat.quick_left = quickLeft
+  bCat.quick_max = quickMax
+  local isDesertMode = (su and su.IsInSeasonDesertMode and _safe_call(function() return su:IsInSeasonDesertMode() end, false)) and true or false
+  local desertReady = false
+  if isDesertMode and buildResNum <= 0 then
+    if ddm.CanGatherResNum and _safe_call(function() return ddm:CanGatherResNum() end, false) then
+      desertReady = not (flintFull and oilFull)
+    elseif ddm.GetCanGatherResNum and ddm.GetSeasonResourceCollectSpeed then
+      local gSpd = _num(_safe_call(function() return ddm:GetSeasonResourceCollectSpeed(resTypeOil) end, 0), 0)
+      local fSpd = _num(_safe_call(function() return ddm:GetSeasonResourceCollectSpeed(resTypeFlint) end, 0), 0)
+      local okG, gNum, fNum = pcall(function() return ddm:GetCanGatherResNum(gSpd, fSpd) end)
+      if okG and (_num(gNum, 0) + _num(fNum, 0) > 0) and not (flintFull and oilFull) then
+        desertReady = true
+      end
+    end
+  end
+  bCat.desert_res_ready = desertReady
+  local bldClaimable = 0
+  if buildResNum > 0 and not flintFull then bldClaimable = bldClaimable + 1 end
+  if desertReady then bldClaimable = bldClaimable + 1 end
+  if quickLeft > 0 and not flintFull then bldClaimable = bldClaimable + quickLeft end
+  bCat.claimable_count = bldClaimable
+
+  -- 8b) Season Glory milestone chests (150, 750, 1500...), Glory Rewards button, Settlement & Declare War rewards
   if ddm.GetCurrentRewardStage then
     cat.cur_stage = _num(_safe_call(function() return ddm:GetCurrentRewardStage() end, 0), 0)
   end
-  if ddm.GetSeasonRewardList then
+  if ddm.GetSelfDesertForceNum then
+    cat.glory_score = _num(_safe_call(function() return ddm:GetSelfDesertForceNum() end, 0), 0)
+  end
+  if ddm.GetSelfForceRank then
+    cat.glory_rank = _num(_safe_call(function() return ddm:GetSelfForceRank() end, 0), 0)
+  end
+  local stageCnt = 0
+  if ddm.CanGetSeasonBoxReward then
+    stageCnt = _num(_safe_call(function() return ddm:CanGetSeasonBoxReward() end, 0), 0)
+  end
+  if stageCnt <= 0 and ddm.HasForceBoxReward then
+    if _safe_call(function() return ddm:HasForceBoxReward() end, false) then stageCnt = 1 end
+  end
+  if stageCnt <= 0 and ddm.GetSeasonRewardList then
     local rList = _safe_call(function() return ddm:GetSeasonRewardList() end, nil)
-    if type(rList) == 'table' then
+    if type(rList) == 'table' and rList.rewardMap == nil then
       for _, rw in pairs(rList) do
         if type(rw) == 'table' then
           local st = _num(rw.state or rw.status, 0)
           if st == 1 or rw.canReceive == true or rw.canGet == true then
-            cat.stage_claimable = cat.stage_claimable + 1
+            stageCnt = stageCnt + 1
           end
         end
       end
     end
   end
-  local fr = ddm.force_rewards
-  if type(fr) == 'table' then
-    local fCnt = 0
-    for _, v in pairs(fr) do
-      if type(v) == 'table' then
-        if _num(v.state or v.status, 0) == 1 or v.canReceive == true or _num(v.num or v.count, 0) > 0 then
+  cat.stage_claimable = stageCnt
+
+  local fCnt = 0
+  local hasLiveForceFn = (type(ddm.CanGetForceRewardNum) == 'function') or (type(ddm.GetCanGetForceRewardNum) == 'function')
+  if type(ddm.CanGetForceRewardNum) == 'function' then
+    fCnt = _num(_safe_call(function() return ddm:CanGetForceRewardNum() end, 0), 0)
+  elseif type(ddm.GetCanGetForceRewardNum) == 'function' then
+    fCnt = _num(_safe_call(function() return ddm:GetCanGetForceRewardNum() end, 0), 0)
+  end
+  if fCnt <= 0 and type(ddm.HasSeasonForceReward) == 'function' then
+    if _safe_call(function() return ddm:HasSeasonForceReward() end, false) then fCnt = 1 end
+  end
+  if not hasLiveForceFn then
+    local fr = ddm.force_rewards
+    if type(fr) == 'table' then
+      for _, v in pairs(fr) do
+        if type(v) == 'table' then
+          if _num(v.state or v.status, 0) == 1 or v.canReceive == true or _num(v.num or v.count, 0) > 0 then
+            fCnt = fCnt + 1
+          end
+        elseif _num(v, 0) > 0 then
           fCnt = fCnt + 1
         end
-      elseif _num(v, 0) > 0 then
-        fCnt = fCnt + 1
       end
+    elseif ddm.hasOldCrystal or ddm.hasOldMoney then
+      fCnt = 1
     end
-    cat.daily_force_claimable = fCnt
-  elseif ddm.hasOldCrystal or ddm.hasOldMoney then
-    cat.daily_force_claimable = 1
   end
-  cat.claimable_count = cat.stage_claimable + cat.daily_force_claimable
+  cat.daily_force_claimable = fCnt
+
+  local settlePkgId = 0
+  if ddm.GetRewardRed and _num(_safe_call(function() return ddm:GetRewardRed() end, 0), 0) > 0 and ddm.GetSelfPackageId then
+    settlePkgId = _num(_safe_call(function() return ddm:GetSelfPackageId() end, 0), 0)
+  end
+  cat.settlement_package_id = settlePkgId
+
+  local declIdx = 0
+  local gm = dc and dc.GloryManager
+  if gm and gm.GetGloryDeclareRedNum and _num(_safe_call(function() return gm:GetGloryDeclareRedNum() end, 0), 0) > 0
+    and gm.GetDeclareWarRewardUnClaimedIndex then
+    declIdx = _num(_safe_call(function() return gm:GetDeclareWarRewardUnClaimedIndex() end, 0), 0)
+  end
+  cat.declare_claimable_index = declIdx
+
+  cat.claimable_count = cat.stage_claimable + cat.daily_force_claimable + (settlePkgId > 0 and 1 or 0) + (declIdx > 0 and 1 or 0)
   -- Seasonal resource metrics if exposed on DesertDataManager
   for _, rk in ipairs({'sandsoul', 'sapphire', 'frostCore', 'icebloom', 'dinoScale', 'fernleaf', 'sanguineCrystal', 'holyWater', 'force', 'honor', 'influence'}) do
     if ddm[rk] ~= nil and _num(ddm[rk], -1) >= 0 then
@@ -23604,7 +23702,7 @@ return _enc(out)
     res["claimables_summary"] = {
         "total_claimable": int(res.get("total_claimable") or 0),
         "daily_tasks": _cat_cnt("snowman_mania") + _cat_cnt("season_trial"),
-        "free_supplies": _cat_cnt("season_weekly_pass") + _cat_cnt("season_week_buff") + _cat_cnt("present_and_lucky"),
+        "free_supplies": _cat_cnt("season_buildings") + _cat_cnt("season_weekly_pass") + _cat_cnt("season_week_buff") + _cat_cnt("present_and_lucky"),
         "season_pass": _cat_cnt("season_pass") + _cat_cnt("battle_pass_ground"),
         "milestones": _cat_cnt("season_influence") + _cat_cnt("fossil_album") + _cat_cnt("moonlit_chests"),
     }
@@ -23628,6 +23726,7 @@ def run_seasonal_dailies(
     c_bp = bool(task_cfg.get("claim_battle_pass", True))
     c_swp = bool(task_cfg.get("claim_season_weekly_pass", True))
     c_swb = bool(task_cfg.get("claim_season_week_buff", True))
+    c_bld = bool(task_cfg.get("claim_season_buildings", True))
     c_inf = bool(task_cfg.get("claim_season_influence", True))
     c_tri = bool(task_cfg.get("claim_season_trial", True))
     c_evt = bool(task_cfg.get("claim_season_events", True))
@@ -23639,6 +23738,7 @@ local cSp = {str(c_sp).lower()}
 local cBp = {str(c_bp).lower()}
 local cSwp = {str(c_swp).lower()}
 local cSwb = {str(c_swb).lower()}
+local cBld = {str(c_bld).lower()}
 local cInf = {str(c_inf).lower()}
 local cTri = {str(c_tri).lower()}
 local cEvt = {str(c_evt).lower()}
@@ -23672,6 +23772,7 @@ local out = {{
     battle_pass_ground = 0,
     season_weekly_pass = 0,
     season_week_buff = 0,
+    season_buildings = 0,
     season_influence = 0,
     season_trial = 0,
     snowman_mania = 0,
@@ -23996,14 +24097,101 @@ if cSwb and dc and dc.SeasonWeekManager then
   end)
 end
 
--- 5) Season Influence / Force Stage & Daily Rewards (DesertDataManager, shared S1-S5)
+-- 5a) Season Buildings Resource Collection & Daily Free Quick Harvest (shared S2-S5+)
+if cBld and dc and dc.DesertDataManager then
+  pcall(function()
+    local ddm = dc.DesertDataManager
+    local su = SeasonUtil or (Util and Util.SeasonUtil)
+    local resTypeFlint = (type(ResourceType) == 'table' and ResourceType.FLINT) or 13
+    local resTypeOil = (type(ResourceType) == 'table' and ResourceType.Oil) or 0
+    local flintFull = false
+    local oilFull = false
+    pcall(function()
+      local resMod = LuaEntry and LuaEntry.Resource
+      if resMod and resMod.GetCntByResType and resMod.GetMaxStorageByResType then
+        local ownF = _num(_safe_call(function() return resMod:GetCntByResType(resTypeFlint) end, 0), 0)
+        local maxF = _num(_safe_call(function() return resMod:GetMaxStorageByResType(resTypeFlint) end, 0), 0)
+        if maxF > 0 and ownF >= maxF then flintFull = true end
+        local ownO = _num(_safe_call(function() return resMod:GetCntByResType(resTypeOil) end, 0), 0)
+        local maxO = _num(_safe_call(function() return resMod:GetMaxStorageByResType(resTypeOil) end, 0), 0)
+        if maxO > 0 and ownO >= maxO then oilFull = true end
+      end
+    end)
+
+    local buildResNum = 0
+    if ddm.GetCanGatherSeasonBuildResNum then
+      buildResNum = _num(_safe_call(function() return ddm:GetCanGatherSeasonBuildResNum() end, 0), 0)
+    end
+    if buildResNum > 0 and not flintFull then
+      if not dryRun and SFSNetwork and MsgDefines and MsgDefines.UserResSynNew then
+        local okR, errR = pcall(function() SFSNetwork.SendMessage(MsgDefines.UserResSynNew, {{ resourceType = resTypeFlint }}) end)
+        if not okR then table.insert(out.errors, 'UserResSynNew(FLINT): ' .. tostring(errR)) end
+      end
+      _record_claim('season_buildings', 'Season Buildings Collect Resources (' .. tostring(math.floor(buildResNum)) .. ')', 'UserResSynNew', 0, 1)
+    else
+      local isDesertMode = (su and su.IsInSeasonDesertMode and _safe_call(function() return su:IsInSeasonDesertMode() end, false)) and true or false
+      local desertReady = false
+      if isDesertMode then
+        if ddm.CanGatherResNum and _safe_call(function() return ddm:CanGatherResNum() end, false) then
+          desertReady = not (flintFull and oilFull)
+        elseif ddm.GetCanGatherResNum and ddm.GetSeasonResourceCollectSpeed then
+          local gSpd = _num(_safe_call(function() return ddm:GetSeasonResourceCollectSpeed(resTypeOil) end, 0), 0)
+          local fSpd = _num(_safe_call(function() return ddm:GetSeasonResourceCollectSpeed(resTypeFlint) end, 0), 0)
+          local okG, gNum, fNum = pcall(function() return ddm:GetCanGatherResNum(gSpd, fSpd) end)
+          if okG and (_num(gNum, 0) + _num(fNum, 0) > 0) and not (flintFull and oilFull) then
+            desertReady = true
+          end
+        end
+      end
+      if desertReady then
+        if not dryRun and SFSNetwork and MsgDefines and MsgDefines.UserCollectDesertRes then
+          local okD, errD = pcall(function() SFSNetwork.SendMessage(MsgDefines.UserCollectDesertRes) end)
+          if not okD then table.insert(out.errors, 'UserCollectDesertRes: ' .. tostring(errD)) end
+        end
+        _record_claim('season_buildings', 'Season Desert Resource Collect', 'UserCollectDesertRes', 0, 1)
+      end
+    end
+
+    if su and not flintFull
+      and su.IsSeasonResQuickOpen and _safe_call(function() return su:IsSeasonResQuickOpen() end, false)
+      and su.IsSeasonResQuickUnlock and _safe_call(function() return su:IsSeasonResQuickUnlock() end, false) then
+      local quickLeft = (su.GetSeasonResQuickLeftCount and _num(_safe_call(function() return su:GetSeasonResQuickLeftCount() end, 0), 0)) or 0
+      if quickLeft > 0 then
+        local qRuns = math.min(math.floor(quickLeft), 5)
+        if not dryRun then
+          for _ = 1, qRuns do
+            if su.RequestSeasonResQuick then
+              local okQ, errQ = pcall(function() su:RequestSeasonResQuick() end)
+              if not okQ then table.insert(out.errors, 'RequestSeasonResQuick: ' .. tostring(errQ)) end
+            elseif SFSNetwork and MsgDefines and MsgDefines.SeasonBuildingResQuick then
+              local okQ, errQ = pcall(function() SFSNetwork.SendMessage(MsgDefines.SeasonBuildingResQuick) end)
+              if not okQ then table.insert(out.errors, 'SeasonBuildingResQuick: ' .. tostring(errQ)) end
+            end
+          end
+        end
+        _record_claim('season_buildings', 'Season Buildings Free Quick Harvest', 'SeasonBuildingResQuick', 0, qRuns)
+      end
+    end
+  end)
+end
+
+-- 5b) Season Glory Milestones, Glory Reward Boxes, Settlement Package & Declare War Rewards (shared S2-S5+)
 if cInf and dc and dc.DesertDataManager then
   pcall(function()
     local ddm = dc.DesertDataManager
+    if not dryRun and ddm.forceRewardList == nil and SFSNetwork and MsgDefines and MsgDefines.SeasonForceReward then
+      pcall(function() SFSNetwork.SendMessage(MsgDefines.SeasonForceReward) end)
+    end
     local stageCnt = 0
-    if ddm.GetSeasonRewardList then
+    if ddm.CanGetSeasonBoxReward then
+      stageCnt = _num(_safe_call(function() return ddm:CanGetSeasonBoxReward() end, 0), 0)
+    end
+    if stageCnt <= 0 and ddm.HasForceBoxReward then
+      if _safe_call(function() return ddm:HasForceBoxReward() end, false) then stageCnt = 1 end
+    end
+    if stageCnt <= 0 and ddm.GetSeasonRewardList then
       local rList = _safe_call(function() return ddm:GetSeasonRewardList() end, nil)
-      if type(rList) == 'table' then
+      if type(rList) == 'table' and rList.rewardMap == nil then
         for _, rw in pairs(rList) do
           if type(rw) == 'table' and (_num(rw.state or rw.status, 0) == 1 or rw.canReceive == true or rw.canGet == true) then
             stageCnt = stageCnt + 1
@@ -24016,26 +24204,62 @@ if cInf and dc and dc.DesertDataManager then
         local okF, errF = pcall(function() SFSNetwork.SendMessage(MsgDefines.ReceiveAllSeasonForceStageReward) end)
         if not okF then table.insert(out.errors, 'ReceiveAllSeasonForceStageReward: ' .. tostring(errF)) end
       end
-      _record_claim('season_influence', 'Season Influence Stage Milestones', 'ReceiveAllSeasonForceStageReward', 0, stageCnt)
+      _record_claim('season_influence', 'Season Glory Milestone Chests', 'ReceiveAllSeasonForceStageReward', 0, stageCnt)
     end
+
     local dailyCnt = 0
-    if type(ddm.force_rewards) == 'table' then
-      for _, v in pairs(ddm.force_rewards) do
-        if type(v) == 'table' then
-          if _num(v.state or v.status, 0) == 1 or v.canReceive == true or _num(v.num or v.count, 0) > 0 then dailyCnt = dailyCnt + 1 end
-        elseif _num(v, 0) > 0 then
-          dailyCnt = dailyCnt + 1
+    local hasLiveForceFn = (type(ddm.CanGetForceRewardNum) == 'function') or (type(ddm.GetCanGetForceRewardNum) == 'function')
+    if type(ddm.CanGetForceRewardNum) == 'function' then
+      dailyCnt = _num(_safe_call(function() return ddm:CanGetForceRewardNum() end, 0), 0)
+    elseif type(ddm.GetCanGetForceRewardNum) == 'function' then
+      dailyCnt = _num(_safe_call(function() return ddm:GetCanGetForceRewardNum() end, 0), 0)
+    end
+    if dailyCnt <= 0 and type(ddm.HasSeasonForceReward) == 'function' then
+      if _safe_call(function() return ddm:HasSeasonForceReward() end, false) then dailyCnt = 1 end
+    end
+    if not hasLiveForceFn then
+      if type(ddm.force_rewards) == 'table' then
+        for _, v in pairs(ddm.force_rewards) do
+          if type(v) == 'table' then
+            if _num(v.state or v.status, 0) == 1 or v.canReceive == true or _num(v.num or v.count, 0) > 0 then dailyCnt = dailyCnt + 1 end
+          elseif _num(v, 0) > 0 then
+            dailyCnt = dailyCnt + 1
+          end
         end
+      elseif ddm.hasOldCrystal or ddm.hasOldMoney then
+        dailyCnt = 1
       end
-    elseif ddm.hasOldCrystal or ddm.hasOldMoney then
-      dailyCnt = 1
     end
     if dailyCnt > 0 then
       if not dryRun and SFSNetwork and MsgDefines and MsgDefines.SeasonForceGetAllReward then
         local okD, errD = pcall(function() SFSNetwork.SendMessage(MsgDefines.SeasonForceGetAllReward) end)
         if not okD then table.insert(out.errors, 'SeasonForceGetAllReward: ' .. tostring(errD)) end
       end
-      _record_claim('season_influence', 'Season Influence Daily Boxes', 'SeasonForceGetAllReward', 0, dailyCnt)
+      _record_claim('season_influence', 'Season Glory Reward Boxes', 'SeasonForceGetAllReward', 0, dailyCnt)
+    end
+
+    if ddm.GetRewardRed and _num(_safe_call(function() return ddm:GetRewardRed() end, 0), 0) > 0 and ddm.GetSelfPackageId then
+      local pkgId = _num(_safe_call(function() return ddm:GetSelfPackageId() end, 0), 0)
+      if pkgId > 0 then
+        if not dryRun and SFSNetwork and MsgDefines and MsgDefines.SeasonBalanceReceivePackage then
+          local okP, errP = pcall(function() SFSNetwork.SendMessage(MsgDefines.SeasonBalanceReceivePackage, pkgId) end)
+          if not okP then table.insert(out.errors, 'SeasonBalanceReceivePackage(' .. tostring(pkgId) .. '): ' .. tostring(errP)) end
+        end
+        _record_claim('season_influence', 'Season Glory Settlement Package', 'SeasonBalanceReceivePackage', 0, 1)
+      end
+    end
+
+    local gm = dc.GloryManager
+    if gm and gm.GetGloryDeclareRedNum and _num(_safe_call(function() return gm:GetGloryDeclareRedNum() end, 0), 0) > 0
+      and gm.GetDeclareWarRewardUnClaimedIndex then
+      local declIdx = _num(_safe_call(function() return gm:GetDeclareWarRewardUnClaimedIndex() end, 0), 0)
+      if declIdx > 0 then
+        if not dryRun and SFSNetwork and MsgDefines and MsgDefines.AllianceDeclareWarGetResultReward then
+          local okG, errG = pcall(function() SFSNetwork.SendMessage(MsgDefines.AllianceDeclareWarGetResultReward, declIdx) end)
+          if not okG then table.insert(out.errors, 'AllianceDeclareWarGetResultReward(' .. tostring(declIdx) .. '): ' .. tostring(errG)) end
+        end
+        _record_claim('season_influence', 'Season Glory Declare Milestone Reward', 'AllianceDeclareWarGetResultReward', 0, 1)
+      end
     end
   end)
 end

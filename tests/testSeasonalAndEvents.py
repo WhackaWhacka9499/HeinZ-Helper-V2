@@ -487,6 +487,131 @@ class TestSeasonalLuaContractsAndZeroSpendSafety(unittest.TestCase):
         ):
             self.assertIn(expected_mgr, mgrs_live)
 
+    def test_s2_plus_season_buildings_and_season_glory_claims_and_guards(self) -> None:
+        """Verify S2+ Season Buildings collect/quick-harvest, storage-full guard, and all Season Glory rewards."""
+        # 1) S3/S4/S5+ Season Buildings + Season Glory full live claim
+        lua_s4 = """
+        ResourceType = { Oil = 0, FLINT = 13 }
+        LuaEntry = {
+          Resource = {
+            GetCntByResType = function(_, rt) return 174000 end,
+            GetMaxStorageByResType = function(_, rt) return 15000000 end,
+          },
+        }
+        SeasonUtil = {
+          IsInSeasonMonsterMode = function() return true end,
+          IsInSeasonDesertMode = function() return false end,
+          IsSeasonResQuickOpen = function() return true end,
+          IsSeasonResQuickUnlock = function() return true end,
+          GetSeasonResQuickLeftCount = function() return 2 end,
+          GetSeasonResQuickMaxCount = function() return 3 end,
+          RequestSeasonResQuick = function() __py_record_mgr('SeasonUtil:RequestSeasonResQuick') end,
+        }
+        DataCenter = {
+          SeasonDataManager = {
+            GetSeason = function() return 2 end,
+            GetConfigSeason = function() return 2 end,
+            GetBuildSeason = function() return 3 end,
+            GetSeasonPlayType = function() return 3 end,
+            IsSeasonOpen = function() return true end,
+          },
+          DesertDataManager = {
+            forceRewardList = {},
+            GetCanGatherSeasonBuildResNum = function() return 759 end,
+            GetSelfDesertForceNum = function() return 1680 end,
+            GetSelfForceRank = function() return 3730 end,
+            CanGetSeasonBoxReward = function() return 2 end,
+            HasForceBoxReward = function() return true end,
+            CanGetForceRewardNum = function() return 3 end,
+            GetCanGetForceRewardNum = function() return 3 end,
+            HasSeasonForceReward = function() return true end,
+            GetRewardRed = function() return 1 end,
+            GetSelfPackageId = function() return 204 end,
+            GetSeasonRewardList = function() return { rewardMap = {}, ownerType = 0 } end,
+          },
+          GloryManager = {
+            GetGloryDeclareRedNum = function() return 1 end,
+            GetDeclareWarRewardUnClaimedIndex = function() return 3 end,
+          },
+        }
+        """
+        cd_insp, _, _, _ = _build_lupa_mock_cd(lua_s4)
+        insp = ba.inspect_seasonal_state(cd_insp, 9999)
+        self.assertTrue(insp["ok"])
+        self.assertEqual(insp["categories"]["season_buildings"]["building_res_num"], 759)
+        self.assertEqual(insp["categories"]["season_buildings"]["quick_left"], 2)
+        self.assertEqual(insp["categories"]["season_buildings"]["claimable_count"], 3)
+        self.assertEqual(insp["categories"]["season_influence"]["glory_score"], 1680)
+        self.assertEqual(insp["categories"]["season_influence"]["stage_claimable"], 2)
+        self.assertEqual(insp["categories"]["season_influence"]["daily_force_claimable"], 3)
+        self.assertEqual(insp["categories"]["season_influence"]["settlement_package_id"], 204)
+        self.assertEqual(insp["categories"]["season_influence"]["declare_claimable_index"], 3)
+        self.assertEqual(insp["categories"]["season_influence"]["claimable_count"], 7)
+
+        cd_dry, rpcs_dry, mgrs_dry, _ = _build_lupa_mock_cd(lua_s4)
+        dry = ba.run_seasonal_dailies(cd_dry, 9999, {}, {}, dry_run=True)
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["action"], "would_claim")
+        self.assertEqual(dry["categories_claimed"]["season_buildings"], 3)
+        self.assertEqual(dry["categories_claimed"]["season_influence"], 7)
+        self.assertEqual(rpcs_dry, [])
+        self.assertEqual(mgrs_dry, [])
+
+        cd_live, rpcs_live, mgrs_live, _ = _build_lupa_mock_cd(lua_s4)
+        live = ba.run_seasonal_dailies(cd_live, 9999, {}, {}, dry_run=False)
+        self.assertTrue(live["ok"])
+        self.assertEqual(live["action"], "claimed")
+        rpc_names = {r["msg"] for r in rpcs_live}
+        for exp in (
+            "UserResSynNew",
+            "ReceiveAllSeasonForceStageReward",
+            "SeasonForceGetAllReward",
+            "SeasonBalanceReceivePackage",
+            "AllianceDeclareWarGetResultReward",
+        ):
+            self.assertIn(exp, rpc_names)
+        self.assertEqual(mgrs_live.count("SeasonUtil:RequestSeasonResQuick"), 2)
+
+        # 2) Storage-full guard prevents wasting building resources or quick-harvest charges
+        lua_full = lua_s4.replace("return 174000", "return 15000000")
+        cd_full, rpcs_full, mgrs_full, _ = _build_lupa_mock_cd(lua_full)
+        full_res = ba.run_seasonal_dailies(cd_full, 9999, {}, {}, dry_run=False)
+        self.assertTrue(full_res["ok"])
+        self.assertEqual(full_res["categories_claimed"]["season_buildings"], 0)
+        self.assertNotIn("UserResSynNew", {r["msg"] for r in rpcs_full})
+        self.assertEqual(mgrs_full, [])
+
+        # 3) S1/S2 Desert tile resource mode uses UserCollectDesertRes
+        lua_s2 = """
+        ResourceType = { Oil = 0, FLINT = 13 }
+        LuaEntry = {
+          Resource = {
+            GetCntByResType = function() return 100 end,
+            GetMaxStorageByResType = function() return 100000 end,
+          },
+        }
+        SeasonUtil = {
+          IsInSeasonDesertMode = function() return true end,
+          IsSeasonResQuickOpen = function() return false end,
+          IsSeasonResQuickUnlock = function() return false end,
+        }
+        DataCenter = {
+          SeasonDataManager = { GetSeason = function() return 1 end, IsSeasonOpen = function() return true end },
+          DesertDataManager = {
+            forceRewardList = {},
+            GetCanGatherSeasonBuildResNum = function() return 0 end,
+            CanGatherResNum = function() return true end,
+            CanGetSeasonBoxReward = function() return 0 end,
+            CanGetForceRewardNum = function() return 0 end,
+          },
+        }
+        """
+        cd_s2, rpcs_s2, _, _ = _build_lupa_mock_cd(lua_s2)
+        s2_res = ba.run_seasonal_dailies(cd_s2, 9999, {}, {}, dry_run=False)
+        self.assertTrue(s2_res["ok"])
+        self.assertEqual(s2_res["categories_claimed"]["season_buildings"], 1)
+        self.assertIn("UserCollectDesertRes", {r["msg"] for r in rpcs_s2})
+
 
 class TestHubSeasonalBackendAndLogCleanups(unittest.TestCase):
     """Verify HubBackend seasonal hub cache, APIs, auto-cycle toggle, and console log cleanups."""
