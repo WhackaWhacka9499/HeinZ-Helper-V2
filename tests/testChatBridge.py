@@ -188,15 +188,16 @@ class TestChatBridge(unittest.TestCase):
         self.assertEqual(res["skipped"], "enhanced_inactive")
 
     def test_enrich_strips_tmp_tags_and_decodes_rich_cards_stickers_and_photos(self) -> None:
-        # 1. Mention with Unity TMP tags stripped cleanly
+        # 1. Mention with Unity TMP tags stripped cleanly + inline <sprite name="1f602"> decoded to real emoji
         m_mention = self.cb.enrich_chat_message({
             "post": 0,
-            "msg": "<color=#3982c6><link=abc><u>@Eggman74</u></link> </color>congratulations",
+            "msg": '<color=#3982c6><link=abc><u>@Eggman74</u></link> </color>congratulations <sprite name="1f602">',
             "displayMsg": "",
             "translatedMsg": "",
         })
-        self.assertEqual(m_mention["msg"], "@Eggman74 congratulations")
+        self.assertEqual(m_mention["msg"], "@Eggman74 congratulations " + chr(0x1F602))
         self.assertNotIn("<color", m_mention["msg"])
+        self.assertNotIn("<sprite", m_mention["msg"])
         self.assertIsNone(m_mention["richCard"])
 
         # 2. Truck rich card + coords

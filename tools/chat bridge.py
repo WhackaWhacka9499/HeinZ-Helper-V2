@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-VALID_CATEGORIES = ("alliance", "country", "r4r5", "cross", "group", "dm")
+VALID_CATEGORIES = ("alliance", "country", "lang", "r4r5", "cross", "group", "dm")
 DEFAULT_RELAY_CHANNELS = ["alliance", "dm", "group"]
 MAX_MESSAGE_CHARS = 500
 MIN_SEND_INTERVAL_SEC = 1.5
@@ -131,6 +131,7 @@ def sanitize_outbound_message(text: str) -> tuple[bool, str]:
     return True, cleaned
 
 
+_SPRITE_TAG_RE = re.compile(r'<sprite(?:\s+name)?\s*=\s*"?([0-9a-fA-F\-]{4,32})"?\s*/?>', re.IGNORECASE)
 _TMP_TAG_RE = re.compile(r"</?(?:color|link|u|b|i|size|sprite|mark|align|indent|line-height|alpha|cspace|mspace|noparse|pos|space|voffset|width)(?:=[^>]*)?>", re.IGNORECASE)
 _STICKER_RE = re.compile(r"<e:(\d+)(?:;(\d+))?/?>")
 _COORD_TEXT_RE = re.compile(r"(?:State\s*(\d+)\s*)?X\s*:\s*(\d+)\s+Y\s*:\s*(\d+)", re.IGNORECASE)
@@ -161,10 +162,20 @@ _SHELTER_EMOJI_NAMES: dict[int, str] = {
 }
 
 
+def _decode_sprite_emoji(match: re.Match[str]) -> str:
+    raw = match.group(1).strip()
+    try:
+        chars = [chr(int(part, 16)) for part in raw.split("-") if part]
+        return "".join(chars)
+    except Exception:
+        return ""
+
+
 def strip_unity_rich_tags(text: str) -> str:
     if not isinstance(text, str) or not text:
         return ""
-    out = _TMP_TAG_RE.sub("", text)
+    out = _SPRITE_TAG_RE.sub(_decode_sprite_emoji, text)
+    out = _TMP_TAG_RE.sub("", out)
     return out.strip()
 
 
@@ -584,8 +595,11 @@ local function classify_room(rid, rd)
     if rid == rm.allianceRoomId or rd.group == "alliance" then return "alliance" end
     if rid == rm.r4r5RoomId then return "r4r5" end
     if rid == rm.countryRoomId or rd.group == "country" then return "country" end
+    if rid == rm.langRoomId or rd._isLangRoom or tostring(rid):sub(1, 12) == "custom_lang_" then
+        return "lang"
+    end
     if rid == rm.crossServerRoomId or rid == rm.svsRoomId or rid == rm.seasonRoomId
-       or rid == rm.langRoomId or rd._isCross or rd._isLangRoom or rd._isSeasonRoom
+       or rd._isCross or rd._isSeasonRoom
        or rd._isStrongestKingdomRoom or rd._isVolcanoRoom or rd._isVolcanoCampRoom then
         return "cross"
     end
@@ -636,8 +650,14 @@ local function resolve_room_title(rid, rd, cat, otherUid)
         return srv ~= "" and ("State #" .. srv .. " Chat") or "State Chat"
     elseif cat == "r4r5" then
         return "R4/R5 Leadership"
+    elseif cat == "lang" then
+        local lc, lsrv = tostring(rid):match("custom_lang_([%a%-]+)_(%d+)")
+        if lc and lsrv then
+            local lname = (lc:lower() == "en") and "English" or lc:upper()
+            return lname .. " #" .. lsrv .. " Chat"
+        end
+        return "Language Chat"
     elseif cat == "cross" then
-        if rid == rm.langRoomId or rd._isLangRoom then return "Language Chat" end
         if rid == rm.svsRoomId then return "SvS Chat" end
         if rid == rm.seasonRoomId or rd._isSeasonRoom then return "Season Chat" end
         return (rd.name and rd.name ~= "" and tostring(rd.name)) or "Cross-Server Chat"
@@ -873,6 +893,13 @@ return _j_enc({{
     allianceTag = myAlliance,
     serverId = myServer,
     ownedEmojis = ownedEmojiList,
+    specialRooms = {{
+        alliance = tostring(rm.allianceRoomId or ""),
+        country = tostring(rm.countryRoomId or ""),
+        lang = tostring(rm.langRoomId or ""),
+        r4r5 = tostring(rm.r4r5RoomId or ""),
+        cross = tostring(rm.crossServerRoomId or ""),
+    }},
     rooms = rooms_out,
     messages = messages_by_room,
 }})
@@ -1678,6 +1705,7 @@ class ChatBridgeRelay:
                 "allianceTag": str(snap.get("allianceTag") or ""),
                 "serverId": int(snap.get("serverId") or 0),
                 "ownedEmojis": list(snap.get("ownedEmojis") or [1, 2, 3, 4, 5, 6, 7]),
+                "specialRooms": snap.get("specialRooms") if isinstance(snap.get("specialRooms"), dict) else {},
                 "channels": channels,
                 "allowWebSend": bool(cfg.get("allow_web_send", True)),
                 "rooms": rooms,
