@@ -1351,12 +1351,12 @@ class TestEventsTabSidebarAndLiveMapUpgrades(unittest.TestCase):
             self.assertEqual(rest_labels, sorted(rest_labels, key=lambda s: s.lower()), f"Sidebar below Overview not A-Z in {root_dir.name}: {rest_labels}")
             view_ids = [vid for vid, _ in btns]
             self.assertIn("events", view_ids)
-            self.assertIn("seasonal", view_ids)
+            self.assertNotIn("seasonal", view_ids)
 
             ev_sec = re.search(r'<section class="view-pane" id="view-events">(.*?)</section>', html, flags=re.S)
             se_sec = re.search(r'<section class="view-pane" id="view-seasonal">(.*?)</section>', html, flags=re.S)
             self.assertIsNotNone(ev_sec)
-            self.assertIsNotNone(se_sec)
+            self.assertIsNone(se_sec)
             # Events holds clocks, World Schedule, Golden Windows & VS (Lucky Number is header-only)
             self.assertIn('id="seasonal-clock-bar"', ev_sec.group(1))
             self.assertNotIn('id="card-lucky-number"', ev_sec.group(1))
@@ -1365,12 +1365,6 @@ class TestEventsTabSidebarAndLiveMapUpgrades(unittest.TestCase):
             self.assertIn('id="seasonal-fp-panel"', ev_sec.group(1))
             self.assertIn('id="seasonal-vs-panel"', ev_sec.group(1))
             self.assertIn('id="events-subtabs"', ev_sec.group(1))
-            # Seasonal holds pure Season 1+ progression, account cards, and collapsed themes reference
-            self.assertNotIn('id="seasonal-clock-bar"', se_sec.group(1))
-            self.assertNotIn('id="card-lucky-number"', se_sec.group(1))
-            self.assertIn('id="seasonal-account-cards"', se_sec.group(1))
-            self.assertIn('id="seasonal-selected-detail"', se_sec.group(1))
-            self.assertIn('id="seasonal-playbook-details"', se_sec.group(1))
 
     def test_get_live_map_delta_merges_live_camera_and_points_into_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
