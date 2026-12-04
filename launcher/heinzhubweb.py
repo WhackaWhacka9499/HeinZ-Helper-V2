@@ -9260,6 +9260,18 @@ elseif p and p.GetSelfServerId then
   local okS, s = pcall(p.GetSelfServerId, p)
   if okS and tonumber(s) then sid = tonumber(s) end
 end
+local isBattlefield = (sid >= 8000) or (p and tonumber(p.serverType or 0) ~= 0) or (mgr and tonumber(mgr.worldType or 0) ~= 0)
+if (not isBattlefield) and type(SlgCanyonUtil) == 'table' and type(SlgCanyonUtil.IsInCanyonActivity) == 'function' then
+  local okC, inC = pcall(SlgCanyonUtil.IsInCanyonActivity)
+  if okC and inC == true then isBattlefield = true end
+end
+if isBattlefield then
+  return rjson.encode({{
+    in_world = false, battlefield = true, srv = sid, latest_seq = {seq_in},
+    updated_points = {{}}, removed_uids = {{}}, world_cache_epoch = 0, session_id = '',
+    has_more = false, next_cursor = ''
+  }})
+end
 local inWorld = (mgr ~= nil and mgr.isInit == true)
 local tw = TileCountX or 1000
 local function toXY(idx)

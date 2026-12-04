@@ -116,6 +116,35 @@ local function ResolveCacheServerId(serverId, mgr)
     return sid
 end
 
+local function IsInstancedBattlefieldWorld(serverId, mgr)
+    if type(SlgCanyonUtil) == "table" and type(SlgCanyonUtil.IsInCanyonActivity) == "function" then
+        local okC, inCanyon = pcall(SlgCanyonUtil.IsInCanyonActivity)
+        if okC and inCanyon == true then
+            return true
+        end
+    end
+    local p = LuaEntry and LuaEntry.Player
+    if p then
+        local st = tonumber(p.serverType or 0) or 0
+        if st ~= 0 then
+            return true
+        end
+        local chkSid = tonumber(p.checkServerId or 0) or 0
+        if chkSid >= 8000 then
+            return true
+        end
+    end
+    if mgr and tonumber(mgr.worldType or 0) ~= 0 then
+        return true
+    end
+    local sid = ResolveCacheServerId(serverId, mgr)
+    if sid >= 8000 then
+        return true
+    end
+    return false
+end
+_G.IsInstancedBattlefieldWorld = IsInstancedBattlefieldWorld
+
 _G._PersistentWorldPointCacheByServer = _G._PersistentWorldPointCacheByServer or {}
 _G._PersistentDesertCacheByServer = _G._PersistentDesertCacheByServer or {}
 _G._MonsterIdSet = _G._MonsterIdSet or {}
@@ -204,7 +233,9 @@ local _DISK_SAVE_MIN_INTERVAL_SEC = 20
 
 function _G.SaveWorldCacheToDisk(serverId, forceSave)
     pcall(function()
+        if IsInstancedBattlefieldWorld(serverId) then return end
         local cache, _, sid = GetServerCacheTables(serverId)
+        if IsInstancedBattlefieldWorld(sid) then return end
         if not cache or not next(cache) then return end
         local dirty = _G._WorldCacheDirtyCount[sid] or 0
         local lastSave = _G._WorldCacheLastSaveTs[sid] or 0
@@ -657,6 +688,7 @@ local function _reconcileSectorPoints(mgr, cx, cy, svLod, newIdSet, serverId, al
     if (not allowEmpty) and next(newIdSet) == nil then return 0 end
 
     local sid = ResolveCacheServerId(serverId, mgr)
+    if IsInstancedBattlefieldWorld(sid, mgr) then return 0 end
     local ptCache = GetServerCacheTables(sid, mgr)
     local tw = TileCountX or 1000
     local th = TileCountY or 1000
@@ -748,6 +780,7 @@ local function _reconcileSectorDeserts(mgr, cx, cy, svLod, newIdSet, serverId, a
     if (not allowEmpty) and next(newIdSet) == nil then return 0 end
 
     local sid = ResolveCacheServerId(serverId, mgr)
+    if IsInstancedBattlefieldWorld(sid, mgr) then return 0 end
     local _, desertCache = GetServerCacheTables(sid, mgr)
     local tw = TileCountX or 1000
     local th = TileCountY or 1000
@@ -801,6 +834,7 @@ end
 function _G.PurgeStaleWorldGhosts(serverId)
     local mgr = DataCenter and DataCenter.WorldPointManager
     local sid = ResolveCacheServerId(serverId, mgr)
+    if IsInstancedBattlefieldWorld(sid, mgr) then return 0 end
     local ptCache = GetServerCacheTables(sid, mgr)
     local avp = mgr and mgr.allViewPoints or nil
     local hqs = {}
@@ -914,6 +948,17 @@ function _G.RestoreWorldMapCache(serverId)
     local mgr = DataCenter and DataCenter.WorldPointManager
     if not mgr then return end
     local sid = ResolveCacheServerId(serverId, mgr)
+    if IsInstancedBattlefieldWorld(sid, mgr) then
+        if type(_G._PersistentWorldPointCacheByServer) == "table" then _G._PersistentWorldPointCacheByServer[sid] = nil end
+        if type(_G._PersistentDesertCacheByServer) == "table" then _G._PersistentDesertCacheByServer[sid] = nil end
+        if type(_G._MasterHqByOwnerUid) == "table" then _G._MasterHqByOwnerUid[sid] = nil end
+        if type(_G._MasterHqByMainIdx) == "table" then _G._MasterHqByMainIdx[sid] = nil end
+        if type(_G._MasterCacheGridByServer) == "table" then _G._MasterCacheGridByServer[sid] = nil end
+        mgr.allViewPoints = mgr.allViewPoints or {}
+        SyncSpatialGridIfReplaced(mgr)
+        mgr._masterRestoredAllViewRef = mgr.allViewPoints
+        return
+    end
     local ptCache, desertCache = GetServerCacheTables(sid, mgr)
     -- Never auto-load stale hours-old disk cache into WorldPointManager; restore ONLY live-session in-memory points.
     if next(ptCache) == nil and next(desertCache) == nil then
@@ -5964,7 +6009,8 @@ function _G.ApplyLastZWorldMaster()
     -- Persistent Cache Lifecycle Hooks (Per-server live-session cache; never wipe viewpoints across scene switches)
     local mt = getmetatable(mgr)
     local proto = (mt and type(mt.__index) == "table") and mt.__index or mgr
-    if proto and not proto._masterCacheLifecycleHookedV85 then
+    if proto and not proto._masterCacheLifecycleHookedV86 then
+        proto._masterCacheLifecycleHookedV86 = true
         proto._masterCacheLifecycleHookedV85 = true
         proto._masterCacheLifecycleHookedV84 = true
         proto._masterCacheLifecycleHookedV82 = true
@@ -6094,6 +6140,52 @@ function _G.ApplyLastZWorldMaster()
                     pInfo = arg2
                 end
                 local sid = ResolveCacheServerId(nil, self)
+                if IsInstancedBattlefieldWorld(sid, self) then
+                    if pKey and pInfo then
+                        local ptVal, bidVal, ownerUid = _extractPointMeta(pInfo)
+                        local numKey = tonumber(pKey)
+                        local mainIdx = (type(pInfo) == "table" and tonumber(pInfo.mainIndex or pInfo.id)) or numKey or pKey
+                        if type(mainIdx) == "number" and mainIdx <= 0 and numKey then
+                            mainIdx = numKey
+                        end
+                        -- In instanced battlefields (e.g. Canyon Clash), never cache HQs; immediately destroy any prior 3D HQ for a teleporting ownerUid
+                        if ptVal == 6 and bidVal == 400000 and ownerUid ~= "" and type(mainIdx) == "number" and mainIdx > 0 and type(self.allObj) == "table" then
+                            local staleKeys = nil
+                            for okK, okObj in pairs(self.allObj) do
+                                local nOkK = tonumber(okK)
+                                if nOkK ~= mainIdx and okK ~= mainIdx then
+                                    local oPi = type(okObj) == "table" and okObj.pointInfo or nil
+                                    if type(oPi) == "table" then
+                                        local oPt, oBid, oUid = _extractPointMeta(oPi)
+                                        if oPt == 6 and oBid == 400000 and oUid == ownerUid then
+                                            staleKeys = staleKeys or {}
+                                            staleKeys[#staleKeys + 1] = okK
+                                        end
+                                    end
+                                end
+                            end
+                            if staleKeys then
+                                for _, sk in ipairs(staleKeys) do
+                                    if type(self.DestroyObject) == "function" then
+                                        pcall(self.DestroyObject, self, sk)
+                                    end
+                                    if type(self._origRemovePointInfo) == "function" then
+                                        pcall(self._origRemovePointInfo, self, sk, true, false)
+                                    end
+                                    if self.allObj and self.allObj[sk] ~= nil then
+                                        self.allObj[sk] = nil
+                                    end
+                                    UnindexViewPoint(sk, nil)
+                                end
+                            end
+                        end
+                    end
+                    local ret = origAddPointInfo(self, arg1, arg2, ...)
+                    if pKey and self.allViewPoints and self.allViewPoints[pKey] then
+                        IndexViewPoint(self, pKey, self.allViewPoints[pKey], true)
+                    end
+                    return ret
+                end
                 local nowSec = os.time()
                 local sessId = _G._MasterLiveSessionId
                 if pKey and pInfo then
@@ -6255,6 +6347,13 @@ function _G.ApplyLastZWorldMaster()
                     dInfo = arg2
                 end
                 local sid = ResolveCacheServerId(nil, self)
+                if IsInstancedBattlefieldWorld(sid, self) then
+                    local ret = origAddDesertInfo(self, arg1, arg2, ...)
+                    if dKey and self.allViewPoints and self.allViewPoints[dKey] then
+                        IndexViewPoint(self, dKey, self.allViewPoints[dKey], true)
+                    end
+                    return ret
+                end
                 if dKey and dInfo then
                     local _, desertCache = GetServerCacheTables(sid, self)
                     if desertCache[dKey] ~= dInfo then
@@ -6281,15 +6380,38 @@ function _G.ApplyLastZWorldMaster()
     if not mgr._origForceDeletePoint and mgr.ForceDeletePoint then mgr._origForceDeletePoint = mgr.ForceDeletePoint end
     if not mgr._origRemovePointInfo and mgr.RemovePointInfo then mgr._origRemovePointInfo = mgr.RemovePointInfo end
 
-    -- Keep all offscreen objects loaded across the entire world map
-    mgr.AddToDeleteList = function(self, index) end
-    mgr.DeleteOutOfView = function(self) end
-    mgr.CalcOutOfViewZones = function(self) end
+    -- Keep all offscreen objects loaded across normal world maps, but pass through natively on instanced battlefields (e.g. Canyon Clash)
+    local origAddToDeleteList = mgr._origAddToDeleteList
+    local origDeleteOutOfView = mgr._origDeleteOutOfView
+    local origCalcOutOfViewZones = mgr._origCalcOutOfViewZones
+    mgr.AddToDeleteList = function(self, index)
+        if IsInstancedBattlefieldWorld(nil, self) and type(origAddToDeleteList) == "function" then
+            return origAddToDeleteList(self, index)
+        end
+    end
+    mgr.DeleteOutOfView = function(self)
+        if IsInstancedBattlefieldWorld(nil, self) and type(origDeleteOutOfView) == "function" then
+            return origDeleteOutOfView(self)
+        end
+    end
+    mgr.CalcOutOfViewZones = function(self)
+        if IsInstancedBattlefieldWorld(nil, self) and type(origCalcOutOfViewZones) == "function" then
+            return origCalcOutOfViewZones(self)
+        end
+    end
 
-    -- Only allow real server removals (when an entity actually dies or despawns, not out-of-view culling)
+    -- Only allow real server removals on normal maps; pass all removals through natively on instanced battlefields
     local origRemovePointInfo = mgr._origRemovePointInfo
     if origRemovePointInfo then
         mgr.RemovePointInfo = function(self, pointIndex, forceRemove, isOutOfView)
+            if IsInstancedBattlefieldWorld(nil, self) then
+                local numKey = tonumber(pointIndex)
+                local key = numKey or pointIndex
+                local prevEntry = self.allViewPoints and (self.allViewPoints[key] or self.allViewPoints[pointIndex])
+                local ret = origRemovePointInfo(self, pointIndex, forceRemove, isOutOfView)
+                UnindexViewPoint(key, prevEntry)
+                return ret
+            end
             if (forceRemove == true or forceRemove == nil) and isOutOfView ~= true then
                 local sid = ResolveCacheServerId(nil, self)
                 local numKey = tonumber(pointIndex)
@@ -6975,6 +7097,17 @@ function _G.StartBackgroundWorldPreloader(forceRestart)
     if not mgr or not TimerManager or not LuaEntry or not LuaEntry.Player then return false end
     local serverId = GetActiveWorldServerId(mgr)
     if not serverId or serverId <= 0 then return false end
+    if IsInstancedBattlefieldWorld(serverId, mgr) then
+        mgr._bgSweepToken = (mgr._bgSweepToken or 0) + 1
+        mgr._bgSweepActive = false
+        mgr._bgSweepServerId = serverId
+        if _G._FullMapLoadState then
+            _G._FullMapLoadState.active = false
+            _G._FullMapLoadState.serverId = serverId
+        end
+        pcall(_G.RefreshMasterOverlayUI)
+        return false
+    end
 
     if mgr._bgSweepActive and not forceRestart and mgr._bgSweepServerId == serverId then
         return true
@@ -7115,6 +7248,12 @@ function _G.StartBackgroundWorldPreloader(forceRestart)
         end
 
         local liveSid = GetActiveWorldServerId(mgr)
+        if IsInstancedBattlefieldWorld(liveSid, mgr) then
+            mgr._bgSweepActive = false
+            _G._FullMapLoadState.active = false
+            pcall(_G.RefreshMasterOverlayUI)
+            return
+        end
         if liveSid > 0 and liveSid ~= serverId then
             -- User switched to another state (e.g. VS Duel cross-state visit); reset live state and restart sweep!
             _G._MasterActiveWorldSid = liveSid
@@ -8635,7 +8774,7 @@ end
 
 _G._MasterAppliedForThisWorldSession = true
 _G._MasterReady = true
-_G._MasterPatchVersion = "v8.5"
+_G._MasterPatchVersion = "v8.6"
 
 return _FORCE_FULL_LOAD and "SUCCESS_FULL_MAP_LOAD_SCHEDULED_V8" or "SUCCESS_SCHEDULED_MAIN_THREAD_V8"
 """

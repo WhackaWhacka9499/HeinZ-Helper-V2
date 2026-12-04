@@ -2737,6 +2737,7 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
                 _G._b1Cleared = (DataCenter.BuildManager.inViewWorldBuild["b1"] == nil)
 
                 -- 4c. Verify StartUp re-asserts aoiReconcileEnabled=true after vanilla resets it, and OnClickWorld uses dot-call
+                mgr._masterCacheLifecycleHookedV86 = nil
                 mgr._masterCacheLifecycleHookedV85 = nil
                 mgr._origStartUpV8 = function(self) self.aoiReconcileEnabled = false; self.outOfViewOffX = 10 end
                 mgr.StartUp = mgr._origStartUpV8
@@ -2816,6 +2817,72 @@ class TestR2HookAndBridgeContracts(unittest.TestCase):
             self.assertTrue(lua.eval("_G._removedB"), "Clashing HQ uid_B must appear in _MasterLiveRemovedRing")
             self.assertTrue(lua.eval("_G._removedVacated"), "Vacated HQ uid_Vacated must appear in _MasterLiveRemovedRing")
             self.assertTrue(lua.eval("_G._removedRssDead"), "Depleted RSS uid must appear in _MasterLiveRemovedRing")
+
+    def test_lua_canyon_clash_instanced_battlefield_never_caches_or_duplicates_hqs(self) -> None:
+        """lupa: During Canyon Clash (serverType=8 / sid=9044), HQs are never cached and teleporting destroys old 3D HQ."""
+        with tempfile.TemporaryDirectory() as tmp:
+            lua, _ = _boot_master_lua_in_lupa(self.master_lua, cache_dir=tmp, active_sid=9044)
+            lua.execute(
+                r"""
+                _G._bfRemoved = {}
+                _G._bfDestroyed = {}
+                _G._bfDeletedOov = 0
+                LuaEntry.Player.serverId = 702
+                LuaEntry.Player.checkServerId = 9044
+                LuaEntry.Player.serverType = 8
+                SlgCanyonUtil = { IsInCanyonActivity = function() return true end }
+
+                local mgr = DataCenter.WorldPointManager
+                mgr.aoiServerId = 9044
+                mgr.allObj = {}
+                mgr._masterCacheLifecycleHookedV86 = nil
+                mgr._origAddPointInfoV8 = function(self, idx, pi)
+                    self.allViewPoints[idx] = { pointIndex = idx, mainIndex = pi.mainIndex or idx, pointInfo = pi }
+                    self.allObj[idx] = { pointIndex = idx, pointInfo = pi }
+                end
+                mgr.AddPointInfo = mgr._origAddPointInfoV8
+                mgr._origDestroyObjectV8 = function(self, idx)
+                    _G._bfDestroyed[idx] = true
+                    self.allObj[idx] = nil
+                end
+                mgr.DestroyObject = mgr._origDestroyObjectV8
+                mgr._origRemovePointInfo = function(self, idx, forceRemove, isOutOfView)
+                    _G._bfRemoved[idx] = { force = forceRemove, oov = isOutOfView }
+                    self.allViewPoints[idx] = nil
+                    self.allObj[idx] = nil
+                end
+                mgr.RemovePointInfo = mgr._origRemovePointInfo
+                mgr._origDeleteOutOfView = function(self) _G._bfDeletedOov = _G._bfDeletedOov + 1 end
+                mgr.DeleteOutOfView = mgr._origDeleteOutOfView
+
+                _G.ApplyLastZWorldMaster()
+                _G._isBf9044 = _G.IsInstancedBattlefieldWorld(9044, mgr)
+                _G._sweepStarted = _G.StartBackgroundWorldPreloader(true)
+
+                -- Player teleports HQ from tile 465479 -> 470500 during Canyon Clash
+                mgr:AddPointInfo(465479, { pointType = 6, mainIndex = 465479, serverId = 9044, buildInfo = { buildId = 400000, ownerUid = "u_tele", name = "Teleporter" } })
+                mgr:AddPointInfo(470500, { pointType = 6, mainIndex = 470500, serverId = 9044, buildInfo = { buildId = 400000, ownerUid = "u_tele", name = "Teleporter" } })
+
+                -- Out-of-view removal passes straight through natively on Canyon Clash
+                mgr:RemovePointInfo(470500, false, true)
+                mgr:DeleteOutOfView()
+
+                local c9044 = _G._PersistentWorldPointCacheByServer and _G._PersistentWorldPointCacheByServer[9044]
+                local cn = 0
+                if type(c9044) == "table" then for _ in pairs(c9044) do cn = cn + 1 end end
+                _G._cache9044Cnt = cn
+                _G._oldObjGone = (mgr.allObj[465479] == nil)
+                _G._oldObjDestroyed = (_G._bfDestroyed[465479] == true)
+                _G._oovPassedThrough = (_G._bfRemoved[470500] ~= nil and _G._bfRemoved[470500].oov == true)
+                """
+            )
+            self.assertTrue(lua.eval("_G._isBf9044"))
+            self.assertFalse(lua.eval("_G._sweepStarted"))
+            self.assertEqual(lua.eval("_G._cache9044Cnt"), 0)
+            self.assertTrue(lua.eval("_G._oldObjGone"))
+            self.assertTrue(lua.eval("_G._oldObjDestroyed"))
+            self.assertTrue(lua.eval("_G._oovPassedThrough"))
+            self.assertGreaterEqual(lua.eval("_G._bfDeletedOov"), 1)
 
     def test_hub_map_rip_2x2_overlap_and_live_removed_uids_eviction(self) -> None:
         """Python: _get_world_map_index and _merge_live_map_points evict 2x2-clashing ghosts, removed_uids, and update rss_by_server."""
