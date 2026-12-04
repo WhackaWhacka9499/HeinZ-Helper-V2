@@ -170,6 +170,8 @@ class TestChatBridge(unittest.TestCase):
         self.assertEqual(res["delivered"], 1)
 
         ack_call = next(b for (_m, p, b) in api_calls if p == "/api/chat-bridge/ack")
+        push_call = next(b for (_m, p, b) in api_calls if p == "/api/chat-bridge/push")
+        self.assertEqual(push_call.get("playerUid"), "1000000001000999")
         acks_by_id = {a["id"]: a for a in ack_call["acks"]}
         self.assertEqual(acks_by_id["cb_1"]["status"], "sent")
         self.assertEqual(acks_by_id["cb_2"]["status"], "failed")

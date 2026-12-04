@@ -1701,6 +1701,7 @@ class ChatBridgeRelay:
 
         if should_push:
             payload = {
+                "playerUid": str(snap.get("playerUid") or ""),
                 "playerName": str(snap.get("playerName") or ""),
                 "allianceTag": str(snap.get("allianceTag") or ""),
                 "serverId": int(snap.get("serverId") or 0),

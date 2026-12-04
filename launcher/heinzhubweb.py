@@ -5350,6 +5350,9 @@ class HubBackend:
 
                     self._update_dropdown_values(running)
 
+                if running:
+                    self._sync_communityz_desktop_uids(force=False)
+
                 if active_proc is not None:
                     pid = int(active_proc["pid"])
                     disp_name = self._client_display_name(active_proc)
@@ -11528,7 +11531,97 @@ return rjson.encode({{
 
         hydrate_src = boot_resp.get("data") if boot_resp.get("status") == 200 and boot_resp.get("data") else data
         session = self._hydrate_communityz_session(hydrate_src, persist_email=bool(remember), remember=bool(remember))
+        self._sync_communityz_desktop_uids(force=True)
         return {"ok": True, "status": "authorized", **session}
+
+    def _sync_communityz_desktop_uids(self, force: bool = False) -> None:
+        """Auto-sync live Last Z Game UIDs (UID, State #, IGN) to CommunityZ whenever paired."""
+        try:
+            av = self._load_account_vault_mod()
+            if av is None:
+                return
+            token = av.get_communityz_bearer_token()
+            if not token:
+                return
+            with self._lock:
+                running = list(self.running_clients or [])
+                live_map = {k: dict(v) for k, v in (self._live_info_by_pid or {}).items() if isinstance(v, dict)}
+                uid_names = dict(self._uid_name_cache or {})
+            by_uid: dict[str, dict[str, Any]] = {}
+            for item in running:
+                if not isinstance(item, dict):
+                    continue
+                pid = item.get("pid")
+                live = live_map.get(int(pid)) if pid is not None else {}
+                uid_raw = str(item.get("uid") or (live or {}).get("uid") or "").strip()
+                if not uid_raw.isdigit() or not (6 <= len(uid_raw) <= 20):
+                    continue
+                srv_raw = (
+                    (live or {}).get("selfServerId")
+                    or (live or {}).get("serverId")
+                    or item.get("selfServerId")
+                    or item.get("serverId")
+                    or 0
+                )
+                try:
+                    srv_int = int(srv_raw or 0)
+                except Exception:
+                    srv_int = 0
+                if srv_int < 1 or srv_int > 99999:
+                    continue
+                ign = str(
+                    (live or {}).get("name")
+                    or item.get("name")
+                    or uid_names.get(uid_raw)
+                    or ""
+                ).strip()[:40]
+                is_main = str(item.get("role") or "").lower() == "main"
+                prev = by_uid.get(uid_raw)
+                if prev is None or (is_main and not prev.get("isMain")):
+                    by_uid[uid_raw] = {
+                        "gameUid": uid_raw,
+                        "serverId": srv_int,
+                        "ign": ign,
+                        "isMain": is_main,
+                    }
+            accounts = list(by_uid.values())
+            if not accounts:
+                return
+            digest = tuple(sorted((a["gameUid"], a["serverId"], a["ign"], bool(a["isMain"])) for a in accounts))
+            now_m = time.monotonic()
+            with self._lock:
+                if (
+                    not force
+                    and getattr(self, "_last_cz_uid_sync_digest", None) == digest
+                    and (now_m - float(getattr(self, "_last_cz_uid_sync_ts", 0.0))) < 300.0
+                ):
+                    return
+                if getattr(self, "_cz_uid_sync_inflight", False):
+                    return
+                self._cz_uid_sync_inflight = True
+
+            def _worker(tok: str, payload_accounts: list[dict[str, Any]], dig: tuple[Any, ...]) -> None:
+                try:
+                    resp = self._communityz_request(
+                        "POST",
+                        "/api/desktop/sync-uids",
+                        body={"accounts": payload_accounts},
+                        headers={"Authorization": f"Bearer {tok}"},
+                        timeout=8.0,
+                    )
+                    if int(resp.get("status") or 0) == 200 and resp.get("data", {}).get("ok"):
+                        with self._lock:
+                            self._last_cz_uid_sync_digest = dig
+                            self._last_cz_uid_sync_ts = time.monotonic()
+                except Exception:
+                    pass
+                finally:
+                    with self._lock:
+                        self._cz_uid_sync_inflight = False
+
+            threading.Thread(target=_worker, args=(token, accounts, digest), daemon=True, name="cz-uid-sync").start()
+        except Exception:
+            pass
 
     def request_communityz_otp(self, email: str = "") -> dict[str, Any]:
         """Run precheck + SHA-256 PoW challenge and request a 6-digit CommunityZ email OTP."""
@@ -11729,6 +11822,7 @@ return rjson.encode({{
         code = str(boot.get("code") or "")
         if status == 200 and boot.get("data", {}).get("ok"):
             session = self._hydrate_communityz_session(boot["data"], persist_email=False, remember=True)
+            self._sync_communityz_desktop_uids(force=False)
             return {"ok": True, "has_dpapi_token": True, "communityz_url": base_url, **session}
 
         if status == 401:
