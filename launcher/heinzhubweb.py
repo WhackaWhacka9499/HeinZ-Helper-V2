@@ -11270,7 +11270,7 @@ return rjson.encode({{
         pref_url = str(prefs.get("communityz_url") or "").strip().rstrip("/")
         if pref_url.startswith(("http://", "https://")):
             return pref_url
-        return "http://127.0.0.1:8787"
+        return "https://communityz.heinz-web.workers.dev"
 
     @staticmethod
     def _parse_set_cookie_headers(headers: Any) -> dict[str, str]:
