@@ -612,6 +612,87 @@ class TestSeasonalLuaContractsAndZeroSpendSafety(unittest.TestCase):
         self.assertEqual(s2_res["categories_claimed"]["season_buildings"], 1)
         self.assertIn("UserCollectDesertRes", {r["msg"] for r in rpcs_s2})
 
+    def test_s2_plus_season_buildings_upgrade_priority_lab_then_greenhouses_then_others(self) -> None:
+        """Season buildings auto-upgrade must strictly prioritize Bio/Virus Lab -> Greenhouses (lowest lv) -> Others."""
+        def _make_lua(affordable_uuids: str, free_queue: bool = True) -> str:
+            return f"""
+            ResourceType = {{ Oil = 0, FLINT = 13 }}
+            BuildUpgradeUseGoldType = {{ No = 0, Yes = 1 }}
+            SeasonUtil = {{
+              IsSeasonResBuild = function(_, bid) return bid >= 860000 and bid <= 864000 end,
+              IsInSeasonDesertMode = function() return false end,
+              IsSeasonResQuickOpen = function() return false end,
+              IsSeasonResQuickUnlock = function() return false end,
+            }}
+            local _aff = {affordable_uuids}
+            local _bldgs = {{
+              u_other = {{ uuid = 'u_other', itemId = 866000, level = 1, state = 0, updateTime = 0, name = 'Dino Camp' }},
+              u_gh4 = {{ uuid = 'u_gh4', itemId = 860000, level = 4, state = 0, updateTime = 0, name = 'Bio Greenhouse I' }},
+              u_gh1 = {{ uuid = 'u_gh1', itemId = 862000, level = 1, state = 0, updateTime = 0, name = 'Bio Greenhouse III' }},
+              u_lab = {{ uuid = 'u_lab', itemId = 865000, level = 3, state = 0, updateTime = 0, name = 'Biotech Lab' }},
+            }}
+            DataCenter = {{
+              SeasonDataManager = {{ GetSeason = function() return 2 end, IsSeasonOpen = function() return true end }},
+              DesertDataManager = {{
+                forceRewardList = {{}},
+                GetCanGatherSeasonBuildResNum = function() return 0 end,
+                CanGetSeasonBoxReward = function() return 0 end,
+                CanGetForceRewardNum = function() return 0 end,
+                GetSeasonBuildList = function() return _bldgs end,
+              }},
+              BuildManager = {{
+                GetBuildingDataByUuid = function(_, u) return _bldgs[u] end,
+                isReachMax = function() return false end,
+                IsMeetPreconditionbyUuid = function() return true end,
+                CheckBuildUpgradeResAndItem = function(_, u) return {{ enough = (_aff[u] == true) }} end,
+              }},
+              BuildTemplateManager = {{
+                GetBuildingLevelTemplate = function() return {{ time = 120 }} end,
+              }},
+              BuildQueueManager = {{
+                IsCanUpgrade = function() return {str(free_queue).lower()} end,
+                GetFreeQueue = function(_, isSeason)
+                  if {str(free_queue).lower()} and isSeason then return {{ uuid = 'season_robot_1' }} end
+                  return nil
+                end,
+              }},
+            }}
+            """
+
+        # Case 1: All affordable -> Biotech Lab (865000) MUST be picked first!
+        cd1, rpcs1, _, _ = _build_lupa_mock_cd(_make_lua("{ u_other = true, u_gh4 = true, u_gh1 = true, u_lab = true }"))
+        r1 = ba.run_seasonal_dailies(cd1, 9999, {}, {}, dry_run=False)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["categories_claimed"]["season_building_upgrades"], 1)
+        up1 = [r for r in rpcs1 if r["msg"] == "FreeBuildingUpNew"]
+        self.assertEqual(len(up1), 1)
+        self.assertIn("Biotech Lab Lv.3 -> Lv.4 (P1)", r1["detail_lines"][0])
+        self.assertEqual(r1["claims_detail"][0]["activityId"], 865000)
+
+        # Case 2: Lab unaffordable -> lowest-level Bio Greenhouse (862000 Lv.1) MUST be picked before Lv.4 Greenhouse or Other!
+        cd2, rpcs2, _, _ = _build_lupa_mock_cd(_make_lua("{ u_other = true, u_gh4 = true, u_gh1 = true, u_lab = false }"))
+        r2 = ba.run_seasonal_dailies(cd2, 9999, {}, {}, dry_run=False)
+        self.assertEqual(r2["categories_claimed"]["season_building_upgrades"], 1)
+        up2 = [r for r in rpcs2 if r["msg"] == "FreeBuildingUpNew"]
+        self.assertEqual(len(up2), 1)
+        self.assertEqual(r2["claims_detail"][0]["activityId"], 862000)
+        self.assertIn("Bio Greenhouse III Lv.1 -> Lv.2 (P2)", r2["detail_lines"][0])
+
+        # Case 3: Lab & Greenhouses unaffordable -> Other seasonal building (866000) gets upgraded!
+        cd3, rpcs3, _, _ = _build_lupa_mock_cd(_make_lua("{ u_other = true, u_gh4 = false, u_gh1 = false, u_lab = false }"))
+        r3 = ba.run_seasonal_dailies(cd3, 9999, {}, {}, dry_run=False)
+        self.assertEqual(r3["categories_claimed"]["season_building_upgrades"], 1)
+        up3 = [r for r in rpcs3 if r["msg"] == "FreeBuildingUpNew"]
+        self.assertEqual(len(up3), 1)
+        self.assertEqual(r3["claims_detail"][0]["activityId"], 866000)
+        self.assertIn("Dino Camp Lv.1 -> Lv.2 (P3)", r3["detail_lines"][0])
+
+        # Case 4: Busy seasonal queue -> skips cleanly with 0 RPCs
+        cd4, rpcs4, _, _ = _build_lupa_mock_cd(_make_lua("{ u_lab = true }", free_queue=False))
+        r4 = ba.run_seasonal_dailies(cd4, 9999, {}, {}, dry_run=False)
+        self.assertEqual(r4["categories_claimed"]["season_building_upgrades"], 0)
+        self.assertEqual(rpcs4, [])
+
 
 class TestHubSeasonalBackendAndLogCleanups(unittest.TestCase):
     """Verify HubBackend seasonal hub cache, APIs, auto-cycle toggle, and console log cleanups."""

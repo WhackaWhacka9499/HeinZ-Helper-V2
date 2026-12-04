@@ -541,6 +541,7 @@ def _build_default_config() -> dict[str, Any]:
             "claim_season_weekly_pass": True,
             "claim_season_week_buff": True,
             "claim_season_buildings": True,
+            "upgrade_season_buildings": True,
             "claim_season_influence": True,
             "claim_season_trial": True,
             "claim_season_events": True,

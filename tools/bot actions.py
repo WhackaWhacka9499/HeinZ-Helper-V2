@@ -22633,7 +22633,7 @@ local out = {
     battle_pass_ground = { claimable_count = 0, act_ids = {} },
     season_weekly_pass = { claimable_count = 0, free_claimable = 0, owned_claimable = 0, act_ids = {} },
     season_week_buff = { claimable_count = 0, can_receive = false, has_buff = false, end_time = 0 },
-    season_buildings = { claimable_count = 0, building_res_num = 0, quick_left = 0, quick_max = 0, desert_res_ready = false, storage_full = false },
+    season_buildings = { claimable_count = 0, building_res_num = 0, quick_left = 0, quick_max = 0, desert_res_ready = false, storage_full = false, upgradeable_count = 0, next_upgrade_target = '' },
     season_influence = { claimable_count = 0, cur_stage = 0, glory_score = 0, glory_rank = 0, stage_claimable = 0, daily_force_claimable = 0, settlement_package_id = 0, declare_claimable_index = 0 },
     season_trial = { claimable_count = 0, act_id = 0, red_count = 0, claimable_indices = {}, chronicle_joined_id = 0 },
     snowman_mania = { claimable_count = 0, in_progress = false, act_id = 0, level = 0, task_red = 0, lv_red = 0, log_red = 0, claimable_levels = {} },
@@ -23147,6 +23147,84 @@ pcall(function()
   if buildResNum > 0 and not flintFull then bldClaimable = bldClaimable + 1 end
   if desertReady then bldClaimable = bldClaimable + 1 end
   if quickLeft > 0 and not flintFull then bldClaimable = bldClaimable + quickLeft end
+
+  -- 8a2) Read-only preview of upgradeable Season Buildings (Priority: 1=Bio/Resistance Lab, 2=Greenhouses/Res Producers, 3=Others)
+  pcall(function()
+    local bm = dc and dc.BuildManager
+    local btm = dc and dc.BuildTemplateManager
+    local bqm = dc and dc.BuildQueueManager
+    if not bm then return end
+    local labIds = { [741000] = true, [746000] = true, [747000] = true, [748000] = true, [856000] = true, [865000] = true }
+    local resIds = { [851000] = true, [852000] = true, [853000] = true, [854000] = true, [855000] = true, [860000] = true, [861000] = true, [862000] = true, [863000] = true, [864000] = true, [871000] = true, [872000] = true, [873000] = true, [874000] = true, [875000] = true }
+    local function _classify_sb(itemId, nmLower)
+      if labIds[itemId] or string.find(nmLower, 'biotech', 1, true) or string.find(nmLower, 'bio lab', 1, true) or string.find(nmLower, 'virus lab', 1, true) or string.find(nmLower, 'bio medical', 1, true) or string.find(nmLower, 'serum lab', 1, true) or string.find(nmLower, 'resistance lab', 1, true) then
+        return 1
+      end
+      local isRes = resIds[itemId] or false
+      if not isRes and su and su.IsSeasonResBuild then isRes = _safe_call(function() return su:IsSeasonResBuild(itemId) end, false) and true or false end
+      if not isRes and ddm.IsS3ResourceBuild then isRes = _safe_call(function() return ddm:IsS3ResourceBuild(itemId) end, false) and true or false end
+      if not isRes and bm.GetOutResourceTypeByBuildId then
+        local rt = _num(_safe_call(function() return bm:GetOutResourceTypeByBuildId(itemId) end, -1), -1)
+        if rt == resTypeFlint then isRes = true end
+      end
+      if isRes or string.find(nmLower, 'greenhouse', 1, true) or string.find(nmLower, 'shadow spring', 1, true) or string.find(nmLower, 'fernleaf', 1, true) or string.find(nmLower, 'cactus', 1, true) then
+        return 2
+      end
+      return 3
+    end
+    local sbl = (ddm.GetSeasonBuildList and _safe_call(function() return ddm:GetSeasonBuildList() end, nil)) or ddm.seasonBuildList
+    if type(sbl) ~= 'table' then return end
+    local upCnt = 0
+    local bestScore = 999999999
+    local bestLabel = ''
+    for k, sb in pairs(sbl) do
+      local uuid = (type(sb) == 'table' and (sb.uuid or k)) or sb
+      local b = (bm.GetBuildingDataByUuid and _safe_call(function() return bm:GetBuildingDataByUuid(uuid) end, nil)) or (type(sb) == 'table' and sb) or nil
+      if type(b) == 'table' and _num(b.state, 0) == 0 and _num(b.updateTime, 0) == 0 then
+        local bid = _num(b.itemId or b.type, 0)
+        local lv = _num(b.level or b.lv, 0)
+        local atMax = (bm.isReachMax and _safe_call(function() return bm:isReachMax(uuid) end, false)) and true or false
+        local preOk = (not bm.IsMeetPreconditionbyUuid) or (_safe_call(function() return bm:IsMeetPreconditionbyUuid(uuid) end, true) and true or false)
+        local resOk = false
+        if bm.CheckBuildUpgradeResAndItem then
+          local okR, rInfo = pcall(function() return bm:CheckBuildUpgradeResAndItem(uuid) end)
+          if okR then resOk = (type(rInfo) == 'table' and rInfo.enough == true) or (type(rInfo) ~= 'table' and rInfo and true or false) end
+        end
+        local nextTime = 0
+        local hasNextTpl = true
+        if btm and btm.GetBuildingLevelTemplate then
+          local okT, lvTpl = pcall(function() return btm:GetBuildingLevelTemplate(bid, lv + 1) end)
+          if okT and lvTpl == nil then hasNextTpl = false end
+          if okT and type(lvTpl) == 'table' then nextTime = _num(lvTpl.time or lvTpl.buildTime or lvTpl.upgradeTime, 0) end
+        end
+        local qOk = true
+        if nextTime > 0 and bqm then
+          if bqm.IsCanUpgrade and not _safe_call(function() return bqm:IsCanUpgrade(bid, lv, math.max(nextTime * 1000, 1000)) end, true) then qOk = false end
+          if qOk and bqm.GetFreeQueue then
+            local rob = _safe_call(function() return bqm:GetFreeQueue(true, math.max(nextTime * 1000, 1000)) end, nil)
+            if not (type(rob) == 'table' and rob.uuid) then qOk = false end
+          end
+        end
+        if bid > 0 and not atMax and hasNextTpl and preOk and resOk and qOk then
+          upCnt = upCnt + 1
+          local nm = tostring(b.name or '')
+          if nm == '' and btm and btm.GetBuildingDesTemplate then
+            local dTpl = _safe_call(function() return btm:GetBuildingDesTemplate(bid) end, nil)
+            if type(dTpl) == 'table' and dTpl.name then nm = tostring(_resolve_loc_str(dTpl.name)) end
+          end
+          if nm == '' then nm = 'Season Building #' .. tostring(bid) end
+          local tier = _classify_sb(bid, string.lower(nm))
+          local score = tier * 100000 + lv * 100 + (bid % 100)
+          if score < bestScore then
+            bestScore = score
+            bestLabel = string.format('%s Lv.%d -> Lv.%d', nm, lv, lv + 1)
+          end
+        end
+      end
+    end
+    bCat.upgradeable_count = upCnt
+    bCat.next_upgrade_target = bestLabel
+  end)
   bCat.claimable_count = bldClaimable
 
   -- 8b) Season Glory milestone chests (150, 750, 1500...), Glory Rewards button, Settlement & Declare War rewards
@@ -23727,6 +23805,7 @@ def run_seasonal_dailies(
     c_swp = bool(task_cfg.get("claim_season_weekly_pass", True))
     c_swb = bool(task_cfg.get("claim_season_week_buff", True))
     c_bld = bool(task_cfg.get("claim_season_buildings", True))
+    c_sbu = bool(task_cfg.get("upgrade_season_buildings", True))
     c_inf = bool(task_cfg.get("claim_season_influence", True))
     c_tri = bool(task_cfg.get("claim_season_trial", True))
     c_evt = bool(task_cfg.get("claim_season_events", True))
@@ -23739,6 +23818,7 @@ local cBp = {str(c_bp).lower()}
 local cSwp = {str(c_swp).lower()}
 local cSwb = {str(c_swb).lower()}
 local cBld = {str(c_bld).lower()}
+local cSbu = {str(c_sbu).lower()}
 local cInf = {str(c_inf).lower()}
 local cTri = {str(c_tri).lower()}
 local cEvt = {str(c_evt).lower()}
@@ -23773,6 +23853,7 @@ local out = {{
     season_weekly_pass = 0,
     season_week_buff = 0,
     season_buildings = 0,
+    season_building_upgrades = 0,
     season_influence = 0,
     season_trial = 0,
     snowman_mania = 0,
@@ -24171,6 +24252,123 @@ if cBld and dc and dc.DesertDataManager then
         end
         _record_claim('season_buildings', 'Season Buildings Free Quick Harvest', 'SeasonBuildingResQuick', 0, qRuns)
       end
+    end
+  end)
+end
+
+-- 5a2) Season Buildings Auto-Upgrade (Strict Priority: 1=Bio/Resistance Lab -> 2=Greenhouses/Res Producers -> 3=Others; ZERO diamond/gold spend)
+if cSbu and dc and dc.DesertDataManager and dc.BuildManager then
+  pcall(function()
+    local ddm = dc.DesertDataManager
+    local bm = dc.BuildManager
+    local btm = dc.BuildTemplateManager
+    local bqm = dc.BuildQueueManager
+    local su = SeasonUtil or (Util and Util.SeasonUtil)
+    local resTypeFlint = (type(ResourceType) == 'table' and ResourceType.FLINT) or 13
+    local labIds = {{ [741000] = true, [746000] = true, [747000] = true, [748000] = true, [856000] = true, [865000] = true }}
+    local resIds = {{ [851000] = true, [852000] = true, [853000] = true, [854000] = true, [855000] = true, [860000] = true, [861000] = true, [862000] = true, [863000] = true, [864000] = true, [871000] = true, [872000] = true, [873000] = true, [874000] = true, [875000] = true }}
+    local function _classify_sb(itemId, nmLower)
+      if labIds[itemId] or string.find(nmLower, 'biotech', 1, true) or string.find(nmLower, 'bio lab', 1, true) or string.find(nmLower, 'virus lab', 1, true) or string.find(nmLower, 'bio medical', 1, true) or string.find(nmLower, 'serum lab', 1, true) or string.find(nmLower, 'resistance lab', 1, true) then
+        return 1
+      end
+      local isRes = resIds[itemId] or false
+      if not isRes and su and su.IsSeasonResBuild then isRes = _safe_call(function() return su:IsSeasonResBuild(itemId) end, false) and true or false end
+      if not isRes and ddm.IsS3ResourceBuild then isRes = _safe_call(function() return ddm:IsS3ResourceBuild(itemId) end, false) and true or false end
+      if not isRes and bm.GetOutResourceTypeByBuildId then
+        local rt = _num(_safe_call(function() return bm:GetOutResourceTypeByBuildId(itemId) end, -1), -1)
+        if rt == resTypeFlint then isRes = true end
+      end
+      if isRes or string.find(nmLower, 'greenhouse', 1, true) or string.find(nmLower, 'shadow spring', 1, true) or string.find(nmLower, 'fernleaf', 1, true) or string.find(nmLower, 'cactus', 1, true) then
+        return 2
+      end
+      return 3
+    end
+
+    local sbl = (ddm.GetSeasonBuildList and _safe_call(function() return ddm:GetSeasonBuildList() end, nil)) or ddm.seasonBuildList
+    if type(sbl) ~= 'table' then return end
+    local best = nil
+    local bestScore = 999999999
+    for k, sb in pairs(sbl) do
+      local uuid = (type(sb) == 'table' and (sb.uuid or k)) or sb
+      local b = (bm.GetBuildingDataByUuid and _safe_call(function() return bm:GetBuildingDataByUuid(uuid) end, nil)) or (type(sb) == 'table' and sb) or nil
+      if type(b) == 'table' and _num(b.state, 0) == 0 and _num(b.updateTime, 0) == 0 then
+        local bid = _num(b.itemId or b.type, 0)
+        local lv = _num(b.level or b.lv, 0)
+        local atMax = (bm.isReachMax and _safe_call(function() return bm:isReachMax(uuid) end, false)) and true or false
+        local preOk = (not bm.IsMeetPreconditionbyUuid) or (_safe_call(function() return bm:IsMeetPreconditionbyUuid(uuid) end, true) and true or false)
+        local resOk = false
+        if bm.CheckBuildUpgradeResAndItem then
+          local okR, rInfo = pcall(function() return bm:CheckBuildUpgradeResAndItem(uuid) end)
+          if okR then resOk = (type(rInfo) == 'table' and rInfo.enough == true) or (type(rInfo) ~= 'table' and rInfo and true or false) end
+        end
+        local nextTime = 0
+        local hasNextTpl = true
+        if btm and btm.GetBuildingLevelTemplate then
+          local okT, lvTpl = pcall(function() return btm:GetBuildingLevelTemplate(bid, lv + 1) end)
+          if okT and lvTpl == nil then hasNextTpl = false end
+          if okT and type(lvTpl) == 'table' then nextTime = _num(lvTpl.time or lvTpl.buildTime or lvTpl.upgradeTime, 0) end
+        end
+        local robotUuid = 0
+        local qOk = true
+        if bqm then
+          if nextTime > 0 and bqm.IsCanUpgrade and not _safe_call(function() return bqm:IsCanUpgrade(bid, lv, math.max(nextTime * 1000, 1000)) end, true) then
+            qOk = false
+          end
+          if qOk and bqm.GetFreeQueue then
+            local rob = _safe_call(function() return bqm:GetFreeQueue(true, math.max(nextTime * 1000, 1000)) end, nil)
+            if type(rob) == 'table' and rob.uuid then
+              robotUuid = rob.uuid
+            elseif nextTime > 0 then
+              qOk = false
+            end
+          end
+        end
+        if bid > 0 and not atMax and hasNextTpl and preOk and resOk and qOk then
+          local nm = tostring(b.name or '')
+          if nm == '' and btm and btm.GetBuildingDesTemplate then
+            local dTpl = _safe_call(function() return btm:GetBuildingDesTemplate(bid) end, nil)
+            if type(dTpl) == 'table' and dTpl.name then nm = tostring(_resolve_loc_str(dTpl.name)) end
+          end
+          if nm == '' then nm = 'Season Building #' .. tostring(bid) end
+          local tier = _classify_sb(bid, string.lower(nm))
+          local score = tier * 100000 + lv * 100 + (bid % 100)
+          if score < bestScore then
+            bestScore = score
+            best = {{ uuid = tostring(uuid), itemId = bid, level = lv, targetLevel = lv + 1, name = nm, tier = tier, robotUuid = robotUuid }}
+          end
+        end
+      end
+    end
+
+    if best then
+      if not dryRun then
+        local sent = false
+        if SFSNetwork and MsgDefines and MsgDefines.FreeBuildingUpNew then
+          local param = {{
+            uuid = best.uuid,
+            bId = best.itemId,
+            gold = (BuildUpgradeUseGoldType and BuildUpgradeUseGoldType.No) or 0,
+            upLevel = best.targetLevel,
+            clientParam = '',
+            truckId = 0,
+            pathTime = 0,
+            robotUuid = best.robotUuid,
+          }}
+          local okU, errU = pcall(function() SFSNetwork.SendMessage(MsgDefines.FreeBuildingUpNew, param) end)
+          if okU then sent = true else table.insert(out.errors, 'SeasonBuildUpgrade(' .. tostring(best.itemId) .. '): ' .. tostring(errU)) end
+        end
+        if not sent and bm.UpgradeBuilding then
+          local okU, errU = pcall(function() bm:UpgradeBuilding(best.uuid) end)
+          if not okU then table.insert(out.errors, 'SeasonBuildUpgradeFallback(' .. tostring(best.itemId) .. '): ' .. tostring(errU)) end
+        end
+      end
+      _record_claim(
+        'season_building_upgrades',
+        string.format('Season Building Upgrade: %s Lv.%d -> Lv.%d (P%d)', best.name, best.level, best.targetLevel, best.tier),
+        'FreeBuildingUpNew',
+        best.itemId,
+        1
+      )
     end
   end)
 end
