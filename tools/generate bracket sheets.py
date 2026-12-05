@@ -216,6 +216,11 @@ def generate_state_workbook(state_id):
         ws_ov.row_dimensions[cur_row].height = 20
         cur_row += 1
 
+    # Enable clickable sort/filter dropdowns on Overview table (excluding Totals row)
+    ws_ov.freeze_panes = "A9"
+    if cur_row > 9:
+        ws_ov.auto_filter.ref = f"A8:M{cur_row - 1}"
+
     # Totals Row
     ws_ov.cell(row=cur_row, column=1, value="")
     ws_ov.cell(row=cur_row, column=2, value="TOTAL")
@@ -366,6 +371,11 @@ def generate_state_workbook(state_id):
             
             ws_al.row_dimensions[m_row].height = 19
             m_row += 1
+
+        # Enable clickable sort/filter dropdowns on Alliance Roster table (excluding Total row)
+        ws_al.freeze_panes = "A6"
+        if m_row > 6:
+            ws_al.auto_filter.ref = f"A5:K{m_row - 1}"
 
         # Roster Total Row
         ws_al.cell(row=m_row, column=1, value="")

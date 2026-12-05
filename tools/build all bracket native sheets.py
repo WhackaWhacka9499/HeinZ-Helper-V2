@@ -278,6 +278,9 @@ def generate_state_master_excel(state_id, cache):
 
     # Grand Total Row
     tot_row = len(alliances) + 9
+    if alliances:
+        ws_ov.freeze_panes = "A9"
+        ws_ov.auto_filter.ref = f"A8:{get_column_letter(len(ov_headers))}{tot_row - 1}"
     ws_ov.row_dimensions[tot_row].height = 24
     ws_ov.cell(row=tot_row, column=1, value="")
     ws_ov.cell(row=tot_row, column=2, value="TOTAL")

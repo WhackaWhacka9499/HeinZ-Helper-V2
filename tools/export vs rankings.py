@@ -227,8 +227,14 @@ def main():
                     c.alignment = center_align
                 elif col_idx in (4, 5):
                     c.alignment = right_align
+                    if col_idx == 4 and isinstance(c.value, int):
+                        c.number_format = "#,##0"
                 else:
                     c.alignment = left_align
+
+        ws.freeze_panes = "A2"
+        if rows:
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{len(rows) + 1}"
 
         for col in ws.columns:
             max_len = max(len(str(cell.value or '')) for cell in col)

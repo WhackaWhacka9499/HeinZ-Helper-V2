@@ -218,6 +218,9 @@ for r_idx, a in enumerate(alliances, 9):
 
 # Grand Total Row
 tot_row = len(alliances) + 9
+if alliances:
+    ws_ov.freeze_panes = "A9"
+    ws_ov.auto_filter.ref = f"A8:M{tot_row - 1}"
 ws_ov.row_dimensions[tot_row].height = 24
 ws_ov.cell(row=tot_row, column=1, value="")
 ws_ov.cell(row=tot_row, column=2, value="TOTAL")

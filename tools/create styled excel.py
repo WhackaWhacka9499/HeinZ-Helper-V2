@@ -189,8 +189,10 @@ ws.column_dimensions['H'].width = 16  # Passes Required
 ws.column_dimensions['I'].width = 18  # Total Power
 ws.column_dimensions['J'].width = 19  # Max Power
 
-# Freeze Panes at row 6
+# Freeze Panes at row 6 & enable clickable sort/filter dropdowns on all columns
 ws.freeze_panes = "A6"
+if records:
+    ws.auto_filter.ref = f"A5:{get_column_letter(len(headers))}{len(records) + 5}"
 
 # Hide requested columns (keep them in the workbook, but hide from view)
 # Verification status (P), Rank (A), Alliance Rank (B), HQ Level (C), Player UID (E), Total Power (I)

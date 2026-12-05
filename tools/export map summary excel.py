@@ -62,11 +62,11 @@ def build_map_summary_excel():
     ws["A2"].font = sub_font
 
     metrics = [
-        ("Total Player Bases Discovered", f"{data.get('total_bases', 0):,} bases"),
-        ("Shielded (Protected) Bases", f"{data.get('shielded_bases', 0):,} bases"),
-        ("Unshielded Targets (Vulnerable)", f"{data.get('unshielded_bases', 0):,} bases"),
-        ("Total Resource Mines & Nodes", f"{data.get('total_resource_nodes', 0):,} nodes"),
-        ("Total Wandering Monsters & Bosses", f"{data.get('total_monsters', 0):,} entities")
+        ("Total Player Bases Discovered", int(data.get('total_bases', 0) or 0)),
+        ("Shielded (Protected) Bases", int(data.get('shielded_bases', 0) or 0)),
+        ("Unshielded Targets (Vulnerable)", int(data.get('unshielded_bases', 0) or 0)),
+        ("Total Resource Mines & Nodes", int(data.get('total_resource_nodes', 0) or 0)),
+        ("Total Wandering Monsters & Bosses", int(data.get('total_monsters', 0) or 0)),
     ]
 
     ws["A4"] = "STRATEGIC MAP METRIC"
@@ -85,10 +85,14 @@ def build_map_summary_excel():
         ws[f"B{i}"].font = regular_font
         ws[f"A{i}"].border = thin_border
         ws[f"B{i}"].border = thin_border
-        ws[f"B{i}"].alignment = Alignment(horizontal="center")
+        ws[f"B{i}"].alignment = Alignment(horizontal="right")
+        ws[f"B{i}"].number_format = "#,##0"
         if i % 2 == 0:
             ws[f"A{i}"].fill = alt_fill
             ws[f"B{i}"].fill = alt_fill
+
+    ws.freeze_panes = "A5"
+    ws.auto_filter.ref = f"A4:B{4 + len(metrics)}"
 
     for col in ws.columns:
         max_len = max(len(str(cell.value or "")) for cell in col)

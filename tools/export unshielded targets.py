@@ -92,6 +92,10 @@ def export_unshielded_targets(min_hq=25):
             else:
                 c.alignment = left_align
 
+    ws_out.freeze_panes = "A2"
+    if unshielded:
+        ws_out.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{len(unshielded) + 1}"
+
     for col in ws_out.columns:
         max_len = max(len(str(cell.value or '')) for cell in col)
         col_letter = get_column_letter(col[0].column)

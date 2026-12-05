@@ -125,8 +125,14 @@ def export_inventory():
                 cell.alignment = center_align
             elif col_idx in (4, 5):
                 cell.alignment = right_align
+                if col_idx == 4 and isinstance(cell.value, (int, float)):
+                    cell.number_format = "#,##0"
             else:
                 cell.alignment = left_align
+
+    ws.freeze_panes = "A2"
+    if resolved:
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{len(resolved) + 1}"
 
     for col in ws.columns:
         max_len = max(len(str(cell.value or '')) for cell in col)

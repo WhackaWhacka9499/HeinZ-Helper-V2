@@ -74,7 +74,7 @@ def build_roster_excel():
 
     for idx, m in enumerate(members, start=1):
         rank_str = f"R{m.get('rank')}" if m.get('rank') else "R?"
-        hq = m.get("mainCityLv", 0)
+        hq = int(m.get("mainCityLv") or 0) or None
         name = str(m.get("name", ""))
         power = int(m.get("power") or 0)
         uid = str(m.get("uid", ""))
@@ -88,12 +88,13 @@ def build_roster_excel():
         elif power > 0:
             arena_disp, arena_src = int(round(power * 0.45)), "~45% Power Est."
         else:
-            arena_disp, arena_src = 0, ""
+            arena_disp, arena_src = None, ""
         kills = int(m.get("armyKill") or 0)
         online = "Online" if m.get("online") else "Offline"
-        server = str(m.get("curServerId", ""))
+        server_raw = m.get("curServerId", "")
+        server = int(server_raw) if str(server_raw).isdigit() else str(server_raw or "")
 
-        row_vals = [idx, rank_str, hq, name, f"{power:,}", f"{arena_disp:,}" if arena_disp > 0 else "", arena_src, f"{kills:,}", online, server, uid]
+        row_vals = [idx, rank_str, hq, name, power if power > 0 else None, arena_disp, arena_src, kills, online, server, uid]
         ws.append(row_vals)
 
         cur_row = idx + 1
@@ -102,10 +103,18 @@ def build_roster_excel():
             cell.border = thin_border
             if col_idx in (1, 2, 3, 7, 9, 10):
                 cell.alignment = center_align
+                if col_idx in (1, 3, 10) and isinstance(cell.value, int):
+                    cell.number_format = "#,##0" if col_idx == 1 else "0"
             elif col_idx in (5, 6, 8):
                 cell.alignment = right_align
+                if isinstance(cell.value, (int, float)):
+                    cell.number_format = "#,##0"
             else:
                 cell.alignment = left_align
+
+    ws.freeze_panes = "A2"
+    if members:
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{len(members) + 1}"
 
     for col in ws.columns:
         max_len = max(len(str(cell.value or '')) for cell in col)

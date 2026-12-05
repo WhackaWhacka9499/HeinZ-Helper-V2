@@ -122,7 +122,7 @@ def build_tech_tree_excel():
                     for tech_name, tech_info in skills.items():
                         cur_lvl = tech_info.get("level", 0) if isinstance(tech_info, dict) else tech_info
                         max_lvl = tech_info.get("max_level", 10) if isinstance(tech_info, dict) else 10
-                        pct = f"{(cur_lvl / max_lvl * 100):.1f}%" if max_lvl > 0 else "N/A"
+                        pct = (cur_lvl / max_lvl) if max_lvl > 0 else None
                         status = "MAXED" if cur_lvl >= max_lvl else f"{cur_lvl}/{max_lvl}"
 
                         vals = [tree_name, tech_name, cur_lvl, max_lvl, pct, status]
@@ -132,6 +132,8 @@ def build_tech_tree_excel():
                             c.border = thin_border
                             if c_idx in [3, 4, 5, 6]:
                                 c.alignment = Alignment(horizontal="center")
+                            if c_idx == 5 and isinstance(val, (int, float)):
+                                c.number_format = "0.0%"
                         if row_idx % 2 == 0:
                             for c_idx in range(1, 7):
                                 ws_trees.cell(row=row_idx, column=c_idx).fill = alt_fill
@@ -140,14 +142,21 @@ def build_tech_tree_excel():
                     # Flat summary of tree
                     cur_lvl = tree_data.get("completed_levels", 0)
                     max_lvl = tree_data.get("max_levels", 0)
-                    pct = f"{tree_data.get('progress_percentage', 0)}%"
+                    pct_raw = float(tree_data.get("progress_percentage", 0) or 0)
+                    pct = pct_raw / 100.0 if pct_raw > 1.0 else pct_raw
                     status = "MAXED" if cur_lvl >= max_lvl and max_lvl > 0 else f"{cur_lvl}/{max_lvl}"
                     vals = [tree_name, "Tree Master", cur_lvl, max_lvl, pct, status]
                     for c_idx, val in enumerate(vals, start=1):
                         c = ws_trees.cell(row=row_idx, column=c_idx, value=val)
                         c.font = regular_font
                         c.border = thin_border
+                        if c_idx == 5 and isinstance(val, (int, float)):
+                            c.number_format = "0.0%"
                     row_idx += 1
+
+    ws_trees.freeze_panes = "A2"
+    if row_idx > 2:
+        ws_trees.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{row_idx - 1}"
 
     # Auto-adjust column widths
     for ws in [ws_sum, ws_trees]:

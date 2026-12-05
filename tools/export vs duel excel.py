@@ -582,11 +582,11 @@ def main():
                 r_idx,
                 name,
                 abbr,
-                m["hq"] if m["hq"] > 0 else "",
-                m["power"] if m["power"] > 0 else "",
-                m["arena"] if m["arena"] > 0 else "",
+                m["hq"] if m["hq"] > 0 else None,
+                m["power"] if m["power"] > 0 else None,
+                m["arena"] if m["arena"] > 0 else None,
                 m["arena_source"],
-                m["cross_arena"] if m["cross_arena"] > 0 else "",
+                m["cross_arena"] if m["cross_arena"] > 0 else None,
                 score,
                 score_fmt,
                 uid,
@@ -606,6 +606,10 @@ def main():
                         c.number_format = "#,##0"
                 else:
                     c.alignment = left_align
+
+        ws.freeze_panes = "A2"
+        if rows:
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{len(rows) + 1}"
 
         for col in ws.columns:
             max_len = max(len(str(cell.value or "")) for cell in col)
@@ -677,12 +681,12 @@ def main():
             r_idx,
             rec["name"],
             rec["abbr"],
-            m["hq"] if m["hq"] > 0 else "",
+            m["hq"] if m["hq"] > 0 else None,
             rk_str,
-            m["power"] if m["power"] > 0 else "",
-            m["arena"] if m["arena"] > 0 else "",
+            m["power"] if m["power"] > 0 else None,
+            m["arena"] if m["arena"] > 0 else None,
             m["arena_source"],
-            m["cross_arena"] if m["cross_arena"] > 0 else "",
+            m["cross_arena"] if m["cross_arena"] > 0 else None,
             rec["today"],
             rec["week"],
             *[rec["days"].get(dk, 0) for dk in day_keys],
@@ -701,6 +705,9 @@ def main():
                     c.number_format = "#,##0"
             else:
                 c.alignment = left_align
+    ws_sum.freeze_panes = "A2"
+    if ranked_sum:
+        ws_sum.auto_filter.ref = f"A1:{get_column_letter(len(sum_headers))}{len(ranked_sum) + 1}"
     for col in ws_sum.columns:
         max_len = max(len(str(cell.value or "")) for cell in col)
         ws_sum.column_dimensions[get_column_letter(col[0].column)].width = max(max_len + 4, 12)

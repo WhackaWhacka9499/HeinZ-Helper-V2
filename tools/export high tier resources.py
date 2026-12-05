@@ -73,7 +73,7 @@ def export_high_tier_resources(min_level=6):
             n["type"],
             n["x"],
             n["y"],
-            f"{n['amount']:,}" if n['amount'] > 0 else "Full",
+            n["amount"] if n["amount"] > 0 else None,
             n["name"]
         ]
         ws.append(row_vals)
@@ -85,8 +85,14 @@ def export_high_tier_resources(min_level=6):
                 cell.alignment = center_align
             elif col_idx == 5:
                 cell.alignment = right_align
+                if isinstance(cell.value, int):
+                    cell.number_format = "#,##0"
             else:
                 cell.alignment = left_align
+
+    ws.freeze_panes = "A2"
+    if nodes:
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{len(nodes) + 1}"
 
     for col in ws.columns:
         max_len = max(len(str(cell.value or '')) for cell in col)

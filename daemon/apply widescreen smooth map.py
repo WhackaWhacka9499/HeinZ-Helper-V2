@@ -1110,7 +1110,13 @@ _G._MasterToggles = _G._MasterToggles or {
     showBoomers   = true,  -- [F4] Show/Hide Boomers & Bosses (mi.type >= 3)
     showHQs       = true,  -- [F5] Show/Hide Player HQs & Buildings (pType == 6)
     showOverlay   = true,  -- [Home] Show/Hide Top-Center HUD Overlay
+    warSmooth     = "auto", -- [F7] Zero-Lag Cross-State Battle Optimizer ("auto" / "max" / "off")
 }
+if _G._MasterToggles.warSmooth == nil or _G._MasterToggles.warSmooth == true then
+    _G._MasterToggles.warSmooth = "auto"
+elseif _G._MasterToggles.warSmooth == false then
+    _G._MasterToggles.warSmooth = "off"
+end
 
 local function GetMonsterCategory(entry)
     if type(entry) ~= "table" then return "ZOMBIE" end
@@ -1320,17 +1326,41 @@ function _G.RefreshMasterOverlayUI()
         loadBadge = "<color=#94A3B8>Idle</color>"
     end
     local barRect = barGo:GetComponent(typeof(CS.UnityEngine.RectTransform))
-    if barRect and not IsNull(barRect) and barRect.sizeDelta.x < 1040 then
-        barRect.sizeDelta = CS.UnityEngine.Vector2(1060, 32)
+    if barRect and not IsNull(barRect) then
+        local scrW = (CS and CS.UnityEngine and CS.UnityEngine.Screen and CS.UnityEngine.Screen.width) or 1920
+        local sf = (_G._GTAMenuState and tonumber(_G._GTAMenuState.uiScale)) or 0.92
+        if sf <= 0.1 then sf = 0.92 end
+        local effW = scrW / sf
+        local targetW = math.max(480, math.min(1040, math.floor(effW - 260)))
+        if math.abs(barRect.sizeDelta.x - targetW) >= 8 or barRect.sizeDelta.y ~= 28 then
+            barRect.sizeDelta = CS.UnityEngine.Vector2(targetW, 28)
+        end
+    end
+    local warMode = tostring(t.warSmooth == true and "auto" or (t.warSmooth == false and "off" or (t.warSmooth or "auto")))
+    local warBadge
+    if warMode == "off" then
+        warBadge = "<color=#F87171>OFF</color>"
+    elseif warMode == "max" then
+        warBadge = "<color=#FBBF24>MAX LOCK</color>"
+    else
+        local ct = tonumber(_G._MasterCombatTier) or 0
+        if ct >= 2 then
+            warBadge = "<color=#FBBF24>MAX</color>"
+        elseif ct == 1 then
+            warBadge = "<color=#38BDF8>WAR</color>"
+        else
+            warBadge = "<color=#4ADE80>AUTO</color>"
+        end
     end
     local newText = string.format(
-        "<b><color=#38BDF8>LAST Z PC</color></b>  |  <b>[F1] Map:</b> %s  |  <b>[F2] Zom:</b> %s  |  <b>[F3] Res:</b> %s  |  <b>[F4] Boom:</b> %s  |  <b>[F5] HQs:</b> %s  |  <b>[F6] Full Load:</b> %s  |  <color=#FBBF24>[INS/F8] Menu</color>  |  <color=#94A3B8>[Home]</color>",
+        "<b><color=#38BDF8>LAST Z PC</color></b> | <b>[F1]</b> %s <b>[F2]Z:</b>%s <b>[F3]R:</b>%s <b>[F4]B:</b>%s <b>[F5]HQ:</b>%s | <b>[F6]</b> %s | <b>[F7]Smooth:</b> %s | <color=#FBBF24>[F8]Menu</color>",
         _overlayBadge(t.masterEnabled),
         _overlayBadge(t.showZombies),
         _overlayBadge(t.showResources),
         _overlayBadge(t.showBoomers),
         _overlayBadge(t.showHQs),
-        loadBadge
+        loadBadge,
+        warBadge
     )
     if _G._MasterLastOverlayText ~= newText then
         tmp.text = newText
@@ -3118,8 +3148,22 @@ function _G.RefreshGTAMenuUI()
             pcall(_G.RefreshGTAMenuUI)
         end)
 
-        local hkCard = _gtaMakePanel("HotkeysCard", uiPane.transform, uiLayer, 0, -184, pw, 132, C_CARD)
-        _gtaMakeLabel("HotkeysHelp", hkCard.transform, uiLayer, font, "<b>CONTROLS & HOTKEYS</b>\n[INS] / [F8]   Open or Close Menu\nDrag Header   Move Menu Anywhere\n[F1 - F5]      Map Overhaul & Layers\n[F6]           Full State Map Load\n[Home]         Toggle Top HUD Bar", 11.5, C_MUTED, CS.TMPro.TextAlignmentOptions.TopLeft, 10, -8, pw - 20, 118)
+        local _, _, warOptImg, warOptTmp = _gtaMakeButton("UiToggleWarOpt", uiPane.transform, uiLayer, font, "War Smooth Optimizer: AUTO", 0, -176, pw, 30, C_ON, C_TEXT, function()
+            if _G._MasterToggles then
+                local cur = tostring(_G._MasterToggles.warSmooth or "auto")
+                local nxt = (cur == "auto" or cur == "true") and "max" or (cur == "max" and "off" or "auto")
+                _G._MasterToggles.warSmooth = nxt
+                if _G._MasterTickBattleOptimizer then pcall(_G._MasterTickBattleOptimizer, true) end
+                pcall(_G.RefreshMasterOverlayUI)
+                local lbl = (nxt == "max") and "MAX WAR (Locked Ultra-Smooth)" or (nxt == "auto" and "AUTO (Battle-Aware)" or "OFF")
+                _G._GTAMenuState.statusText = "War Smooth Optimizer -> " .. lbl
+                pcall(_G.RefreshGTAMenuUI)
+            end
+        end)
+        warOptTmp.fontSize = 11.5
+
+        local hkCard = _gtaMakePanel("HotkeysCard", uiPane.transform, uiLayer, 0, -214, pw, 118, C_CARD)
+        _gtaMakeLabel("HotkeysHelp", hkCard.transform, uiLayer, font, "<b>CONTROLS & HOTKEYS</b>\n[INS] / [F8]   Open or Close Menu  |  [Home] Top HUD Bar\n[F1 - F5]      Map Overhaul & Layers\n[F6]           Full State Map Load\n[F7]           Toggle War Smooth Battle Optimizer", 11.0, C_MUTED, CS.TMPro.TextAlignmentOptions.TopLeft, 10, -8, pw - 20, 104)
 
         _G._GTAMenuRootGo = rootGo
         _G._GTAMenuCanvasGroup = cg
@@ -3148,6 +3192,8 @@ function _G.RefreshGTAMenuUI()
             alphaLbl = alphaLbl,
             alphaBtns = alphaBtns,
             scaleLbl = scaleLbl,
+            warOptImg = warOptImg,
+            warOptTmp = warOptTmp,
             scaleBtns = scaleBtns,
             hudBarImg = hudBarImg,
             hudBarTmp = hudBarTmp,
@@ -3287,6 +3333,14 @@ function _G.RefreshGTAMenuUI()
             local barOn = (_G._MasterToggles and _G._MasterToggles.showOverlay ~= false)
             w.hudBarTmp.text = "Top HUD Bar: " .. (barOn and "ON" or "OFF")
             w.hudBarImg.color = barOn and C_ON or C_SLATE
+        end
+        if w.warOptTmp and w.warOptImg then
+            local wm = tostring((_G._MasterToggles and _G._MasterToggles.warSmooth) or "auto")
+            if wm == "true" then wm = "auto" elseif wm == "false" then wm = "off" end
+            local ct = tonumber(_G._MasterCombatTier) or 0
+            local tierLbl = (wm == "off") and "OFF" or (wm == "max" and "MAX LOCKED" or (ct >= 2 and "AUTO (MAX)" or (ct == 1 and "AUTO (WAR)" or "AUTO")))
+            w.warOptTmp.text = "War Smooth Optimizer: " .. tierLbl
+            w.warOptImg.color = (wm == "off") and C_SLATE or ((wm == "max" or ct >= 1) and C_ACCENT or C_ON)
         end
     end
 end
@@ -3548,6 +3602,473 @@ local function GetMasterRefCache()
     return rc
 end
 
+-- =============================================================================
+-- MAIN UI RIGHT-SIDE EVENT BUTTON PROTECTION + ZERO-LAG CROSS-STATE WAR ENGINE
+-- =============================================================================
+local function _hzSetUpvalueByName(fn, targetName, newVal)
+    if type(fn) ~= "function" or not debug or not debug.getupvalue or not debug.setupvalue then
+        return false
+    end
+    for i = 1, 32 do
+        local name = debug.getupvalue(fn, i)
+        if not name then break end
+        if name == targetName then
+            pcall(debug.setupvalue, fn, i, newVal)
+            return true
+        end
+    end
+    return false
+end
+
+local function _hzIsSelfOrSelfFightMarch(marchUuid)
+    if not marchUuid or marchUuid == 0 then return false end
+    local wmdm = DataCenter and DataCenter.WorldMarchDataManager
+    local bpl = DataCenter and DataCenter.BattlePresentationLodManager
+    if bpl and type(bpl.IsBattleFocusRelated) == "function" then
+        local okR, rel = pcall(bpl.IsBattleFocusRelated, bpl, marchUuid)
+        if okR and rel == true then return true end
+    end
+    if wmdm and type(wmdm.ownerMarches) == "table" and wmdm.ownerMarches[marchUuid] then
+        return true
+    end
+    if wmdm and type(wmdm.GetMarch) == "function" then
+        local okM, m = pcall(wmdm.GetMarch, wmdm, marchUuid)
+        if okM and type(m) == "table" then
+            local myUid = LuaEntry and LuaEntry.Player and tostring(LuaEntry.Player.uid or "")
+            if myUid and myUid ~= "" and tostring(m.uid or m.ownerUid or "") == myUid then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function _G._MasterReconcileRightEventButtons()
+    pcall(function()
+        local uim = UIManager and UIManager.GetInstance and UIManager:GetInstance()
+        local mainUi = uim and uim.GetWindow and uim:GetWindow("MainUI_SU")
+        local rl = mainUi and mainUi.View and mainUi.View.rightLayer
+        if not rl then return end
+
+        local cls = getmetatable(rl) and getmetatable(rl).__index
+        local modCls = package.loaded and package.loaded["UI.MainUI_SU.Component.UIPVEMainRight.UIPVEMainRight"]
+        local targets = {}
+        if type(cls) == "table" then targets[#targets + 1] = cls end
+        if type(modCls) == "table" and modCls ~= cls then targets[#targets + 1] = modCls end
+
+        for _, tCls in ipairs(targets) do
+            if not tCls._hzEventBtnHookedV1 then
+                tCls._hzEventBtnHookedV1 = true
+                if type(tCls.UpdateLod) == "function" then
+                    local origUpdateLod = tCls.UpdateLod
+                    tCls._hzOrigUpdateLod = origUpdateLod
+                    tCls.UpdateLod = function(selfRl, lod, ...)
+                        local r = origUpdateLod(selfRl, lod, ...)
+                        -- Keep right-side event buttons (Event Center, Hot Events, VS Duel, Season, State Ruler, etc.)
+                        -- visible in City and across normal/tactical World zoom (lod <= 4); only hide at ultra-far map (lod >= 5).
+                        pcall(function()
+                            local inWorld = (SceneManager and SceneManager.CurrSceneID == 2)
+                            local numLod = tonumber(lod) or 1
+                            local userFolded = (selfRl.showActivityBtn1 and not IsNull(selfRl.showActivityBtn1) and selfRl.showActivityBtn1.activeSelf == true)
+                            if (not userFolded) and selfRl.volcanoSimpleModeActive ~= true and ((not inWorld) or numLod <= 4) then
+                                if type(selfRl.SetActivityEntranceRootsActive) == "function" then
+                                    selfRl:SetActivityEntranceRootsActive(true)
+                                end
+                            end
+                        end)
+                        return r
+                    end
+                end
+                if type(tCls.SetVolcanoSimpleModeActive) == "function" then
+                    local origSetVolcano = tCls.SetVolcanoSimpleModeActive
+                    tCls._hzOrigSetVolcanoSimpleMode = origSetVolcano
+                    tCls.SetVolcanoSimpleModeActive = function(selfRl, active, ...)
+                        -- Prevent automatic stutter/combat SimpleMode from hiding right-side event buttons outside Volcano War.
+                        if active == true then
+                            local smm = DataCenter and DataCenter.SimpleModeManager
+                            local inVolcano = false
+                            if smm and type(smm.IsVolcanoSimpleModeScene) == "function" then
+                                local okV, resV = pcall(smm.IsVolcanoSimpleModeScene, smm)
+                                inVolcano = (okV and resV == true)
+                            end
+                            if not inVolcano then
+                                return origSetVolcano(selfRl, false, ...)
+                            end
+                        end
+                        return origSetVolcano(selfRl, active, ...)
+                    end
+                end
+            end
+        end
+
+        -- Immediate live reconciliation: restore event buttons if stranded hidden in City or lod <= 4
+        local inWorld = (SceneManager and SceneManager.CurrSceneID == 2)
+        local curLod = tonumber(rl.lod) or (DataCenter and DataCenter.WorldPointManager and tonumber(DataCenter.WorldPointManager.lodLv)) or 1
+        local userFolded = (rl.showActivityBtn1 and not IsNull(rl.showActivityBtn1) and rl.showActivityBtn1.activeSelf == true)
+        if rl.volcanoSimpleModeActive == true then
+            local smm = DataCenter and DataCenter.SimpleModeManager
+            local inVolcano = false
+            if smm and type(smm.IsVolcanoSimpleModeScene) == "function" then
+                local okV, resV = pcall(smm.IsVolcanoSimpleModeScene, smm)
+                inVolcano = (okV and resV == true)
+            end
+            if not inVolcano and type(rl.SetVolcanoSimpleModeActive) == "function" then
+                pcall(rl.SetVolcanoSimpleModeActive, rl, false)
+            end
+        end
+        if (not userFolded) and ((not inWorld) or curLod <= 4) then
+            local entHidden = (rl.popupEntranceContent and not IsNull(rl.popupEntranceContent) and rl.popupEntranceContent.activeSelf == false)
+            local ent2Hidden = (rl.popupEntranceContent2 and not IsNull(rl.popupEntranceContent2) and rl.popupEntranceContent2.activeSelf == false)
+            if (entHidden or ent2Hidden) and type(rl.SetActivityEntranceRootsActive) == "function" then
+                pcall(rl.SetActivityEntranceRootsActive, rl, true)
+            end
+        end
+    end)
+end
+
+local function _hzEnsureBattleFloodShield()
+    -- Idempotent hook on WorldMarchBattleManager to stop floating damage/skill Canvas rebuild freezes during huge cross-state battles
+    local wmbm = DataCenter and DataCenter.WorldMarchBattleManager
+    if not wmbm then return end
+    local cls = getmetatable(wmbm) and getmetatable(wmbm).__index
+    if type(cls) ~= "table" or cls._hzBattleFloodHookedV1 then return end
+    cls._hzBattleFloodHookedV1 = true
+
+    local lastSkillTs = {}
+    local lastShieldTs = {}
+    local lastBloodTs = {}
+    local lastPruneClk = 0
+
+    local function maybePrune(nowClk)
+        if (nowClk - lastPruneClk) < 15.0 then return end
+        lastPruneClk = nowClk
+        lastSkillTs = {}
+        lastShieldTs = {}
+        lastBloodTs = {}
+        pcall(function()
+            local cur = DataCenter and DataCenter.WorldMarchBattleManager
+            if cur and type(cur._finishRoundMap) == "table" then
+                local n = 0
+                for _ in pairs(cur._finishRoundMap) do n = n + 1 end
+                if n > 250 then cur._finishRoundMap = {} end
+            end
+        end)
+    end
+
+    if type(cls.ShowTroopDamageDes) == "function" then
+        local orig = cls.ShowTroopDamageDes
+        cls.ShowTroopDamageDes = function(selfM, targetUuid, ...)
+            local tier = tonumber(_G._MasterCombatTier) or 0
+            if tier >= 1 and (_G._MasterToggles == nil or (_G._MasterToggles.warSmooth ~= false and _G._MasterToggles.warSmooth ~= "off")) then
+                if not _hzIsSelfOrSelfFightMarch(targetUuid) then
+                    return
+                end
+            end
+            return orig(selfM, targetUuid, ...)
+        end
+    end
+
+    if type(cls.ShowTroopBloodHurt) == "function" then
+        local orig = cls.ShowTroopBloodHurt
+        cls.ShowTroopBloodHurt = function(selfM, hurtTargetUuid, ...)
+            local tier = tonumber(_G._MasterCombatTier) or 0
+            if tier >= 1 and (_G._MasterToggles == nil or (_G._MasterToggles.warSmooth ~= false and _G._MasterToggles.warSmooth ~= "off")) then
+                if not _hzIsSelfOrSelfFightMarch(hurtTargetUuid) then
+                    if tier >= 2 then return end
+                    local nowClk = os.clock()
+                    maybePrune(nowClk)
+                    local prev = lastBloodTs[hurtTargetUuid] or 0
+                    if (nowClk - prev) < 0.85 then return end
+                    lastBloodTs[hurtTargetUuid] = nowClk
+                end
+            end
+            return orig(selfM, hurtTargetUuid, ...)
+        end
+    end
+
+    if type(cls.ShowTroopSkill) == "function" then
+        local orig = cls.ShowTroopSkill
+        cls.ShowTroopSkill = function(selfM, targetUuid, selfSkillId, hurtSkillId, selfArmyUuid, ...)
+            local tier = tonumber(_G._MasterCombatTier) or 0
+            if tier >= 1 and (_G._MasterToggles == nil or (_G._MasterToggles.warSmooth ~= false and _G._MasterToggles.warSmooth ~= "off")) then
+                if (not _hzIsSelfOrSelfFightMarch(targetUuid)) and (not _hzIsSelfOrSelfFightMarch(selfArmyUuid)) then
+                    if tier >= 2 then return end
+                    local nowClk = os.clock()
+                    maybePrune(nowClk)
+                    local key = selfArmyUuid or targetUuid or 0
+                    local prev = lastSkillTs[key] or 0
+                    if (nowClk - prev) < 1.35 then return end
+                    lastSkillTs[key] = nowClk
+                end
+            end
+            return orig(selfM, targetUuid, selfSkillId, hurtSkillId, selfArmyUuid, ...)
+        end
+    end
+
+    if type(cls.ShowShieldEffect) == "function" then
+        local orig = cls.ShowShieldEffect
+        cls.ShowShieldEffect = function(selfM, atkUuid, ...)
+            local tier = tonumber(_G._MasterCombatTier) or 0
+            if tier >= 1 and (_G._MasterToggles == nil or (_G._MasterToggles.warSmooth ~= false and _G._MasterToggles.warSmooth ~= "off")) then
+                if not _hzIsSelfOrSelfFightMarch(atkUuid) then
+                    if tier >= 2 then return end
+                    local nowClk = os.clock()
+                    maybePrune(nowClk)
+                    local prev = lastShieldTs[atkUuid] or 0
+                    if (nowClk - prev) < 1.25 then return end
+                    lastShieldTs[atkUuid] = nowClk
+                end
+            end
+            return orig(selfM, atkUuid, ...)
+        end
+    end
+end
+
+local function _hzComputeCombatMetrics()
+    local troops = 0
+    local marches = 0
+    local bQueue = 0
+    local isCrossFight = false
+    local isForeignServer = false
+    local smoothFps = 120.0
+
+    local wtm = WorldTroopManager and WorldTroopManager.GetInstance and WorldTroopManager:GetInstance()
+    if wtm then
+        troops = tonumber(wtm.cachedTroopCount) or 0
+        if troops == 0 and type(wtm.troopDic) == "table" then
+            for _ in pairs(wtm.troopDic) do troops = troops + 1 end
+        end
+    end
+
+    local wmdm = DataCenter and DataCenter.WorldMarchDataManager
+    if wmdm and type(wmdm.allMarches) == "table" then
+        for _ in pairs(wmdm.allMarches) do marches = marches + 1 end
+    end
+
+    local wmbm = DataCenter and DataCenter.WorldMarchBattleManager
+    if wmbm then
+        bQueue = tonumber(wmbm._battleQueueSize) or 0
+    end
+
+    local cwm = DataCenter and DataCenter.CrossWonderManager
+    if cwm and type(cwm.IsInFightTime) == "function" then
+        local okF, rF = pcall(cwm.IsInFightTime, cwm)
+        if okF and rF == true then isCrossFight = true end
+    end
+
+    local p = LuaEntry and LuaEntry.Player
+    local wpm = DataCenter and DataCenter.WorldPointManager
+    if p and wpm then
+        local homeSid = tonumber(p.serverId) or 0
+        local curSid = tonumber(wpm.aoiServerId) or homeSid
+        if homeSid > 0 and curSid > 0 and curSid ~= homeSid then
+            isForeignServer = true
+        end
+    end
+
+    local timeApi = CS and CS.UnityEngine and CS.UnityEngine.Time
+    if timeApi and type(timeApi.smoothDeltaTime) == "number" and timeApi.smoothDeltaTime > 0.0005 then
+        smoothFps = 1.0 / timeApi.smoothDeltaTime
+    end
+
+    return troops, marches, bQueue, isCrossFight, isForeignServer, smoothFps
+end
+
+function _G._MasterTickBattleOptimizer(forceApply)
+    local toggles = _G._MasterToggles
+    local rawMode = toggles and toggles.warSmooth
+    local warMode = (rawMode == false or rawMode == "off") and "off" or ((rawMode == "max") and "max" or "auto")
+    local warSmoothOn = (warMode ~= "off")
+    local inWorld = (SceneManager and SceneManager.CurrSceneID == 2)
+    local troops, marches, bQueue, isCrossFight, isForeignServer, smoothFps = _hzComputeCombatMetrics()
+
+    local desiredTier = 0
+    if warMode == "max" then
+        desiredTier = 2
+    elseif warSmoothOn and inWorld then
+        if troops >= 18 or marches >= 22 or bQueue >= 12 or (smoothFps < 48.0 and (troops >= 6 or marches >= 8)) then
+            desiredTier = 2
+        elseif troops >= 6 or marches >= 8 or bQueue >= 4 or isCrossFight or (smoothFps < 62.0 and (troops >= 3 or marches >= 5)) then
+            desiredTier = 1
+        end
+    end
+
+    -- Hysteresis: hold higher tier for at least 6 seconds so we never thrash quality settings mid-skirmish
+    local prevTier = tonumber(_G._MasterCombatTier) or 0
+    local nowClk = os.clock()
+    if desiredTier > prevTier then
+        _G._MasterCombatTierPeakClk = nowClk
+    elseif desiredTier < prevTier and not forceApply then
+        if (nowClk - (tonumber(_G._MasterCombatTierPeakClk) or 0)) < 6.0 then
+            desiredTier = prevTier
+        end
+    end
+
+    local tierChanged = (desiredTier ~= prevTier) or (forceApply == true) or (_G._MasterPerfDirty == true)
+    _G._MasterCombatTier = desiredTier
+
+    -- 1. Tune Last Z native WorldTroopRenderLimiter, WorldTroopFireEffectLimiter, WorldMarchDataManager, BattlePresentationLodManager
+    if tierChanged then
+        pcall(function()
+            local rlMod = package.loaded and package.loaded["Scene.WorldTroopManager_SLG.WorldTroopRenderLimiter"]
+            if type(rlMod) == "table" and type(rlMod.IsEnabled) == "function" then
+                local enableLim = (warSmoothOn and desiredTier >= 1)
+                _hzSetUpvalueByName(rlMod.IsEnabled, "_isEnabled", enableLim)
+                if type(rlMod.SetupShadow) == "function" then
+                    _hzSetUpvalueByName(rlMod.SetupShadow, "_highMax", desiredTier >= 2 and 4 or (desiredTier == 1 and 10 or 20))
+                    _hzSetUpvalueByName(rlMod.SetupShadow, "_lowMax", desiredTier >= 2 and 8 or (desiredTier == 1 and 16 or 30))
+                end
+                if type(rlMod.IsShadowLimitEnabled) == "function" then
+                    _hzSetUpvalueByName(rlMod.IsShadowLimitEnabled, "_highMax", desiredTier >= 2 and 4 or (desiredTier == 1 and 10 or 20))
+                end
+                if type(rlMod.IsTrailLimitEnabled) == "function" then
+                    _hzSetUpvalueByName(rlMod.IsTrailLimitEnabled, "_trailMax", desiredTier >= 2 and 0 or (desiredTier == 1 and 6 or 15))
+                end
+            end
+
+            local flMod = package.loaded and package.loaded["Scene.WorldTroopManager_SLG.WorldTroopFireEffectLimiter"]
+            if type(flMod) == "table" and type(flMod.IsEnabled) == "function" then
+                local enableFire = (warSmoothOn and desiredTier >= 1)
+                _hzSetUpvalueByName(flMod.IsEnabled, "_isEnabled", enableFire)
+                _hzSetUpvalueByName(flMod.IsEnabled, "_troopCountMin", desiredTier >= 2 and 4 or 6)
+                if type(flMod.TryAcquire) == "function" then
+                    _hzSetUpvalueByName(flMod.TryAcquire, "_invCellSize", 0.05)
+                    _hzSetUpvalueByName(flMod.TryAcquire, "_max", desiredTier >= 2 and 3 or (desiredTier == 1 and 5 or 12))
+                end
+            end
+
+            local wmdm = DataCenter and DataCenter.WorldMarchDataManager
+            if wmdm then
+                if warSmoothOn and desiredTier >= 1 then
+                    wmdm._combatSlimOn = true
+                    wmdm._displayLimitOn = true
+                    wmdm._displayLimitThreshold = desiredTier >= 2 and 30 or 50
+                    wmdm._displayLimit = desiredTier >= 2 and 75 or 120
+                else
+                    wmdm._combatSlimOn = false
+                    wmdm._displayLimitOn = false
+                    wmdm._displayLimitThreshold = 260
+                    wmdm._displayLimit = 600
+                end
+            end
+
+            local bpl = DataCenter and DataCenter.BattlePresentationLodManager
+            if bpl then
+                local bplCls = getmetatable(bpl) and getmetatable(bpl).__index
+                if type(bplCls) == "table" then
+                    local thresh = (warSmoothOn and desiredTier >= 2) and 10 or ((warSmoothOn and desiredTier == 1) and 16 or 40)
+                    _hzSetUpvalueByName(bplCls.IsActive, "TROOP_COUNT_THRESHOLD", thresh)
+                    _hzSetUpvalueByName(bplCls.GetTroopCount, "TROOP_COUNT_THRESHOLD", thresh)
+                end
+                if warSmoothOn and desiredTier >= 1 then
+                    bpl.sampleHideMod = (desiredTier >= 2) and 2 or 3
+                else
+                    bpl.sampleHideMod = 4
+                end
+            end
+
+            local wmbm = DataCenter and DataCenter.WorldMarchBattleManager
+            if wmbm then
+                local wCls = getmetatable(wmbm) and getmetatable(wmbm).__index
+                if type(wCls) == "table" then
+                    local throttleMs = (warSmoothOn and desiredTier >= 2) and 700 or ((warSmoothOn and desiredTier == 1) and 420 or 200)
+                    local parseBudget = (warSmoothOn and desiredTier >= 2) and 5 or ((warSmoothOn and desiredTier == 1) and 6 or 8)
+                    _hzSetUpvalueByName(wCls.ShouldThrottle, "BATTLE_THROTTLE_INTERVAL_MS", throttleMs)
+                    _hzSetUpvalueByName(wCls.ProcessBattleQueue, "BATTLE_THROTTLE_INTERVAL_MS", throttleMs)
+                    _hzSetUpvalueByName(wCls.ProcessBattleQueue, "BATTLE_PARSE_BUDGET_PER_FRAME", parseBudget)
+                end
+            end
+        end)
+
+        -- 2. Apply adaptive Unity QualitySettings & URP settings (zero MSAA overhead, dynamic shadow culling in battle)
+        pcall(function()
+            local app = CS.UnityEngine.Application
+            local qs = CS.UnityEngine.QualitySettings
+            local gs = CS.UnityEngine.Rendering and CS.UnityEngine.Rendering.GraphicsSettings
+            local rp = gs and (gs.currentRenderPipeline or gs.renderPipelineAsset)
+            local targetFps = (not warSmoothOn) and 144 or (desiredTier >= 2 and 90 or (desiredTier == 1 and 120 or 144))
+
+            if app and app.targetFrameRate ~= targetFps then
+                app.targetFrameRate = targetFps
+            end
+            if qs then
+                if qs.vSyncCount ~= 0 then qs.vSyncCount = 0 end
+                if qs.antiAliasing ~= 0 then qs.antiAliasing = 0 end
+                if qs.softParticles ~= false then qs.softParticles = false end
+                if qs.realtimeReflectionProbes ~= false then qs.realtimeReflectionProbes = false end
+                if qs.maxQueuedFrames ~= 2 then qs.maxQueuedFrames = 2 end
+                if qs.asyncUploadTimeSlice ~= 8 then qs.asyncUploadTimeSlice = 8 end
+                if qs.asyncUploadBufferSize ~= 128 then qs.asyncUploadBufferSize = 128 end
+                if qs.asyncUploadPersistentBuffer ~= true then qs.asyncUploadPersistentBuffer = true end
+
+                if warSmoothOn and desiredTier >= 1 then
+                    qs.shadows = CS.UnityEngine.ShadowQuality.Disable
+                    if qs.shadowDistance ~= 0.0 then qs.shadowDistance = 0.0 end
+                    if qs.shadowCascades ~= 0 then qs.shadowCascades = 0 end
+                    if qs.particleRaycastBudget ~= 0 then qs.particleRaycastBudget = 0 end
+                    if qs.pixelLightCount ~= (desiredTier >= 2 and 0 or 1) then
+                        qs.pixelLightCount = desiredTier >= 2 and 0 or 1
+                    end
+                    local targetLodBias = desiredTier >= 2 and 0.72 or 0.92
+                    if math.abs((qs.lodBias or 1.0) - targetLodBias) > 0.05 then qs.lodBias = targetLodBias end
+                    if CS.UnityEngine.SkinWeights and CS.UnityEngine.SkinWeights.TwoBones ~= nil then
+                        qs.skinWeights = CS.UnityEngine.SkinWeights.TwoBones
+                    end
+                    if desiredTier >= 2 and CS.UnityEngine.AnisotropicFiltering then
+                        qs.anisotropicFiltering = CS.UnityEngine.AnisotropicFiltering.Disable
+                    end
+                else
+                    qs.shadows = CS.UnityEngine.ShadowQuality.HardOnly
+                    if qs.shadowCascades ~= 1 then qs.shadowCascades = 1 end
+                    if qs.shadowDistance ~= 55.0 then qs.shadowDistance = 55.0 end
+                    qs.shadowResolution = CS.UnityEngine.ShadowResolution.Medium
+                    if qs.particleRaycastBudget ~= 16 then qs.particleRaycastBudget = 16 end
+                    if qs.pixelLightCount ~= 2 then qs.pixelLightCount = 2 end
+                    if math.abs((qs.lodBias or 1.0) - 1.25) > 0.05 then qs.lodBias = 1.25 end
+                    if CS.UnityEngine.AnisotropicFiltering then
+                        qs.anisotropicFiltering = CS.UnityEngine.AnisotropicFiltering.Enable
+                    end
+                end
+            end
+
+            if rp and not IsNull(rp) then
+                rp.msaaSampleCount = 1
+                if warSmoothOn and desiredTier >= 1 then
+                    rp.shadowDistance = 0.0
+                    rp.shadowCascadeCount = 1
+                else
+                    rp.shadowDistance = 55.0
+                    rp.shadowCascadeCount = 1
+                end
+            end
+
+            -- Keep SimpleModeManager stutter detector calibrated so high FPS target never false-triggers SimpleMode UI hiding
+            local smm = DataCenter and DataCenter.SimpleModeManager
+            if smm and type(smm._stutterSlowThreshold) == "number" and smm._stutterSlowThreshold < 0.065 then
+                smm._stutterSlowThreshold = 0.065
+            end
+            _G._MasterPerfDirty = false
+        end)
+    end
+
+    -- 3. Adaptive farClipPlane based on actual camera zoom (saves huge culling work when zoomed in during war)
+    pcall(function()
+        local curWs = SceneManager and SceneManager.World
+        if curWs and curWs.Camera and curWs.Camera.camera and not IsNull(curWs.Camera.camera) then
+            local camZoom = GetCameraZoom(curWs, DataCenter and DataCenter.WorldPointManager)
+            local desiredFar = math.max(1200.0, math.min(12000.0, (tonumber(camZoom) or 200) * 3.5))
+            if desiredTier >= 2 and (tonumber(camZoom) or 200) <= 600 then
+                desiredFar = math.max(900.0, (tonumber(camZoom) or 200) * 2.8)
+            end
+            if math.abs(curWs.Camera.camera.farClipPlane - desiredFar) > 150.0 then
+                curWs.Camera.camera.farClipPlane = desiredFar
+            end
+        end
+    end)
+
+    return desiredTier
+end
+
 function _G.ApplyLastZWorldMaster()
     local app = CS.UnityEngine.Application
     local qs = CS.UnityEngine.QualitySettings
@@ -3555,85 +4076,53 @@ function _G.ApplyLastZWorldMaster()
     local ws = SceneManager and SceneManager.World
     local rc = GetMasterRefCache()
 
-    -- Hardware graphics (180 fps, 2x msaa, 120m shadow distance)
-    if app then
-        if app.targetFrameRate ~= 180 then app.targetFrameRate = 180 end
-    end
-    if qs then
-        if qs.vSyncCount ~= 0 then qs.vSyncCount = 0 end
-        qs.anisotropicFiltering = CS.UnityEngine.AnisotropicFiltering.ForceEnable
-        if qs.antiAliasing ~= 2 then qs.antiAliasing = 2 end
-        qs.shadows = CS.UnityEngine.ShadowQuality.All
-        if qs.shadowCascades ~= 2 then qs.shadowCascades = 2 end
-        if qs.shadowDistance ~= 120.0 then qs.shadowDistance = 120.0 end
-        if qs.shadowNearPlaneOffset ~= 0.8 then qs.shadowNearPlaneOffset = 0.8 end
-        qs.shadowResolution = CS.UnityEngine.ShadowResolution.High
-        if qs.asyncUploadTimeSlice ~= 16 then qs.asyncUploadTimeSlice = 16 end
-        if qs.asyncUploadBufferSize ~= 256 then qs.asyncUploadBufferSize = 256 end
-        if qs.asyncUploadPersistentBuffer ~= true then qs.asyncUploadPersistentBuffer = true end
-        if qs.lodBias ~= 2.5 then qs.lodBias = 2.5 end
-        if qs.maximumLODLevel ~= 0 then qs.maximumLODLevel = 0 end
-    end
-    _G._MasterPerfDirty = false
+    -- Protect right-side event buttons (Event Center, Hot Events, VS Duel, Season, State Ruler, etc.) & battle flood shield
+    pcall(_G._MasterReconcileRightEventButtons)
+    pcall(_hzEnsureBattleFloodShield)
 
-    local gs = CS.UnityEngine.Rendering and CS.UnityEngine.Rendering.GraphicsSettings
-    local rp = gs and (gs.currentRenderPipeline or gs.renderPipelineAsset)
-    if not IsNull(rp) then
-        rp.shadowDistance = 120.0
-        rp.shadowCascadeCount = 2
-        rp.shadowDepthBias = 1.2
-        rp.shadowNormalBias = 1.2
-        rp.msaaSampleCount = 2
-        if rc.shadowField == nil then
-            local fRes = rp:GetType():GetField("m_MainLightShadowmapResolution", rc.allFlags)
-            rc.shadowField = fRes or false
-            if fRes then
-                rc.shadowVal2048 = CS.System.Enum.ToObject(fRes.FieldType, rc.boxed2048)
-            end
-        end
-        if rc.shadowField and rc.shadowVal2048 then
-            rc.shadowField:SetValue(rp, rc.shadowVal2048)
-        end
-    end
+    -- Apply adaptive zero-lag graphics & battle performance governor
+    _G._MasterPerfDirty = true
+    pcall(_G._MasterTickBattleOptimizer, true)
 
     local ok_qsu, qsu = pcall(require, "Util.QualitySettingUtil")
     if ok_qsu and qsu then
-        qsu.OnLowFps = function() end
         if qsu._origSetGraphicQuality == nil and type(qsu.SetGraphicQuality) == "function" then
             qsu._origSetGraphicQuality = qsu.SetGraphicQuality
         end
         local origSetGraphicQuality = qsu._origSetGraphicQuality
         qsu.SetGraphicQuality = function(...)
             if origSetGraphicQuality then pcall(origSetGraphicQuality, ...) end
-            if app and app.targetFrameRate ~= 180 then app.targetFrameRate = 180 end
-            if qs and qs.vSyncCount ~= 0 then qs.vSyncCount = 0 end
             _G._MasterPerfDirty = true
+            pcall(_G._MasterTickBattleOptimizer, true)
         end
     end
 
-    pcall(collectgarbage, "setpause", 200)
-    pcall(collectgarbage, "setstepmul", 200)
+    -- Anti-stutter incremental Lua GC tuning (prevents 460MB+ heap stop-the-world freezes during mass battles)
+    pcall(collectgarbage, "setpause", 120)
+    pcall(collectgarbage, "setstepmul", 300)
 
     if not mgr then
         return "WAITING_FOR_WORLD_POINT_MANAGER"
     end
 
-    -- Camera setup (far 12000, near 20)
+    -- Camera setup (adaptive far clip plane: crisp at strategic zoom, lean during close-up battle)
     if ws and ws.Camera then
         ws.Camera.ReCalcFarPlane = function(self, camDist)
             if self.camera and not IsNull(self.camera) then
-                self.camera.farClipPlane = 12000.0
+                local z = tonumber(camDist) or 400.0
+                self.camera.farClipPlane = math.max(1200.0, math.min(12000.0, z * 3.5))
                 self.camera.nearClipPlane = 20.0
             end
         end
         if ws.Camera.camera and not IsNull(ws.Camera.camera) then
-            ws.Camera.camera.farClipPlane = 12000.0
+            local initZ = GetCameraZoom(ws, mgr)
+            ws.Camera.camera.farClipPlane = math.max(1200.0, math.min(12000.0, (tonumber(initZ) or 400.0) * 3.5))
             ws.Camera.camera.nearClipPlane = 20.0
         end
     end
     local mainCam = CS.UnityEngine.Camera.main
     if not IsNull(mainCam) then
-        mainCam.farClipPlane = 12000.0
+        mainCam.farClipPlane = 6000.0
         mainCam.nearClipPlane = 20.0
     end
 
@@ -7109,6 +7598,27 @@ function _G.StartBackgroundWorldPreloader(forceRestart)
         return false
     end
 
+    if not forceRestart then
+        local cwm = DataCenter and DataCenter.CrossWonderManager
+        local inCrossWar = false
+        if cwm and type(cwm.IsInFightTime) == "function" then
+            local okF, rF = pcall(cwm.IsInFightTime, cwm)
+            inCrossWar = (okF and rF == true)
+        end
+        local homeSid = LuaEntry and LuaEntry.Player and tonumber(LuaEntry.Player.serverId) or 0
+        if inCrossWar and homeSid > 0 and serverId ~= homeSid then
+            mgr._bgSweepToken = (mgr._bgSweepToken or 0) + 1
+            mgr._bgSweepActive = false
+            mgr._bgSweepServerId = serverId
+            if _G._FullMapLoadState then
+                _G._FullMapLoadState.active = false
+                _G._FullMapLoadState.serverId = serverId
+            end
+            pcall(_G.RefreshMasterOverlayUI)
+            return false
+        end
+    end
+
     if mgr._bgSweepActive and not forceRestart and mgr._bgSweepServerId == serverId then
         return true
     end
@@ -7170,8 +7680,8 @@ function _G.StartBackgroundWorldPreloader(forceRestart)
     mgr._bgSweepToken = sweepToken
     local sIdx = 1
     local dirtyTicks = 0
-    local fastStepDelay = forceRestart and 0.075 or 0.10
-    local batchSize = forceRestart and 2 or 2
+    local fastStepDelay = forceRestart and 0.10 or 0.16
+    local batchSize = forceRestart and 2 or 1
     local isSilentRefresh = (not forceRestart) and ((_G._MasterViewPointCount or 0) >= 20000)
     local lastSortX, lastSortY = startX, startY
 
@@ -7255,13 +7765,33 @@ function _G.StartBackgroundWorldPreloader(forceRestart)
             return
         end
         if liveSid > 0 and liveSid ~= serverId then
-            -- User switched to another state (e.g. VS Duel cross-state visit); reset live state and restart sweep!
+            -- User switched to another state (e.g. Saturday Cross-State Capital War):
+            -- Do NOT auto-blast 192 full-map sectors during live cross-state fight time unless user explicitly pressed [F6].
             _G._MasterActiveWorldSid = liveSid
             _G._MasterWorldCacheEpoch = (os.time() * 1000) + math.random(100, 999)
             _G._MasterHqByOwnerUid[liveSid] = {}
             _G._MasterHqByMainIdx[liveSid] = {}
             mgr._bgSweepActive = false
+            local cwm = DataCenter and DataCenter.CrossWonderManager
+            local inCrossWar = false
+            if cwm and type(cwm.IsInFightTime) == "function" then
+                local okF, rF = pcall(cwm.IsInFightTime, cwm)
+                inCrossWar = (okF and rF == true)
+            end
+            local homeSid = LuaEntry and LuaEntry.Player and tonumber(LuaEntry.Player.serverId) or 0
+            if inCrossWar and homeSid > 0 and liveSid ~= homeSid then
+                _G._FullMapLoadState.active = false
+                _G._FullMapLoadState.serverId = liveSid
+                pcall(_G.RefreshMasterOverlayUI)
+                return
+            end
             _G.StartBackgroundWorldPreloader(true)
+            return
+        end
+
+        -- Auto-pause 192-sector background world sweep during active combat / big battles so zero packets compete with war
+        if (tonumber(_G._MasterCombatTier) or 0) >= 1 and (_G._MasterToggles == nil or (_G._MasterToggles.warSmooth ~= false and _G._MasterToggles.warSmooth ~= "off")) then
+            tmManager:DelayInvoke(sStep, 2.0)
             return
         end
 
@@ -7479,6 +8009,7 @@ if TimerManager then
         { code = kc.F4,     field = "showBoomers",   isWorldToggle = true },
         { code = kc.F5,     field = "showHQs",       isWorldToggle = true },
         { code = kc.F6,     field = "__fullMapLoad", isFullLoad = true },
+        { code = kc.F7,     field = "warSmooth",     isWarSmooth = true },
         { code = kc.Home,   field = "showOverlay",   isWorldToggle = false },
         { code = kc.Insert, field = "__gtaMenuIns",  isGtaMenu = true },
         { code = kc.F8,     field = "__gtaMenuF8",   isGtaMenu = true },
@@ -7512,10 +8043,16 @@ if TimerManager then
                         pcall(_G.TriggerFullMapLoad, true)
                     end
                 else
-                    _G._MasterToggles[b.field] = not _G._MasterToggles[b.field]
-                    if b.isWorldToggle and _G.ApplyToggleChangeImmediate then
+                    if b.isWarSmooth then
+                        local cur = tostring(_G._MasterToggles.warSmooth or "auto")
+                        _G._MasterToggles.warSmooth = (cur == "auto" or cur == "true") and "max" or (cur == "max" and "off" or "auto")
+                        if _G._MasterTickBattleOptimizer then pcall(_G._MasterTickBattleOptimizer, true) end
+                        pcall(_G.RefreshMasterOverlayUI)
+                    elseif b.isWorldToggle and _G.ApplyToggleChangeImmediate then
+                        _G._MasterToggles[b.field] = not _G._MasterToggles[b.field]
                         _G.ApplyToggleChangeImmediate()
                     else
+                        _G._MasterToggles[b.field] = not _G._MasterToggles[b.field]
                         pcall(_G.RefreshMasterOverlayUI)
                     end
                     if _G._GTAMenuState and _G._GTAMenuState.open and _G.RefreshGTAMenuUI then
@@ -7544,35 +8081,21 @@ if TimerManager then
     local _hbLastScene = nil
 
     local function _hbWork()
+        pcall(_G._MasterReconcileRightEventButtons)
+        pcall(_G._MasterTickBattleOptimizer, false)
         pcall(_G.RefreshMasterOverlayUI)
         local curScene = SceneManager and SceneManager.CurrSceneID
         if curScene ~= _hbLastScene then
             _hbLastScene = curScene
             _G._MasterPerfDirty = true
+            pcall(_G._MasterTickBattleOptimizer, true)
+            pcall(_G._MasterReconcileRightEventButtons)
         end
-        if _hbApp then
-            if _hbApp.targetFrameRate ~= 180 then _hbApp.targetFrameRate = 180 end
-            if _hbTp and _hbApp.backgroundLoadingPriority ~= _hbTp.High then _hbApp.backgroundLoadingPriority = _hbTp.High end
-        end
-        if _hbQs and (_G._MasterPerfDirty or _hbQs.shadowDistance ~= 120.0 or _hbQs.vSyncCount ~= 0) then
-            if _hbQs.vSyncCount ~= 0 then _hbQs.vSyncCount = 0 end
-            if _hbQs.maxQueuedFrames ~= 2 then _hbQs.maxQueuedFrames = 2 end
-            if _hbQs.shadowDistance ~= 120.0 then _hbQs.shadowDistance = 120.0 end
-            if _hbQs.asyncUploadTimeSlice ~= 16 then _hbQs.asyncUploadTimeSlice = 16 end
-            if _hbQs.asyncUploadBufferSize ~= 256 then _hbQs.asyncUploadBufferSize = 256 end
-            if _hbQs.realtimeReflectionProbes ~= false then _hbQs.realtimeReflectionProbes = false end
-            if _hbQs.antiAliasing ~= 2 then _hbQs.antiAliasing = 2 end
-            _G._MasterPerfDirty = false
+        if _hbApp and _hbTp and _hbApp.backgroundLoadingPriority ~= _hbTp.High then
+            _hbApp.backgroundLoadingPriority = _hbTp.High
         end
 
-        local curWs = SceneManager and SceneManager.World
-        if curWs and curWs.Camera and curWs.Camera.camera and not IsNull(curWs.Camera.camera) then
-            local cam = curWs.Camera.camera
-            if cam.farClipPlane ~= 12000.0 then cam.farClipPlane = 12000.0 end
-            if cam.nearClipPlane ~= 20.0 then cam.nearClipPlane = 20.0 end
-        end
-
-        -- Auto-detect World View session and flush dirty map cache when camera/stream is idle
+        -- Auto-detect World View session and flush dirty map cache when camera/stream is idle (never mid-battle!)
         local curMgr = DataCenter and DataCenter.WorldPointManager
         local isNowInWorld = (curMgr and curMgr.isInit == true)
         if isNowInWorld then
@@ -7586,10 +8109,11 @@ if TimerManager then
             curMgr._masterAppliedForThisWorldSession = false
         end
         local hbSid = ResolveCacheServerId(nil, curMgr)
-        if hbSid > 0 and (_G._WorldCacheDirtyCount[hbSid] or 0) > 0 then
+        local inCombatNow = ((tonumber(_G._MasterCombatTier) or 0) >= 1)
+        if (not inCombatNow) and hbSid > 0 and (_G._WorldCacheDirtyCount[hbSid] or 0) > 0 then
             local sweepBusy = (_G._FullMapLoadState and _G._FullMapLoadState.active == true)
-            local camIdle = (not isNowInWorld) or ((os.clock() - (_G._LastCameraMoveClock or 0)) >= 2.5 and _G._MasterStreamActive ~= true)
-            if (not sweepBusy) and camIdle and (os.time() - (_G._WorldCacheLastSaveTs[hbSid] or 0)) >= 25 then
+            local camIdle = (not isNowInWorld) or ((os.clock() - (_G._LastCameraMoveClock or 0)) >= 3.5 and _G._MasterStreamActive ~= true)
+            if (not sweepBusy) and camIdle and (os.time() - (_G._WorldCacheLastSaveTs[hbSid] or 0)) >= 35 then
                 _G.SaveWorldCacheToDisk(hbSid, false)
             end
         end
@@ -7607,11 +8131,25 @@ if TimerManager then
         end
     end
 
+    -- Smooth incremental GC pacemaker (small gentle steps on healthy frames; prevents 460MB stop-the-world freezes)
+    local gcToken = (_G._masterGcToken or 0) + 1
+    _G._masterGcToken = gcToken
+    local _gcTime = CS.UnityEngine.Time
+    local function smoothGcTick()
+        if _G._masterGcToken ~= gcToken then return end
+        local dt = (_gcTime and _gcTime.deltaTime) or 0.016
+        if dt < 0.022 then
+            local stepKb = ((tonumber(_G._MasterCombatTier) or 0) >= 1) and 110 or 75
+            pcall(collectgarbage, "step", stepKb)
+        end
+        tmManager:DelayInvoke(smoothGcTick, 0.35)
+    end
+    tmManager:DelayInvoke(smoothGcTick, 0.5)
+
     local function hb()
         if _G._masterHeartbeatToken ~= hbToken then return end
         pcall(_hbWork)
         pcall(_hbHeliWork)
-        collectgarbage("step", 60)
         tmManager:DelayInvoke(hb, 1.5)
     end
     tmManager:DelayInvoke(hb, 0.05)
@@ -8070,6 +8608,11 @@ if TimerManager then
         local curWs = SceneManager and SceneManager.World
         if not (curMgr and curMgr.isInit == true) then
             streamHasMoreWork = true
+            _G._MasterStreamActive = false
+            return
+        end
+        -- Defer heavy background world-point streaming during high-intensity cross-state battles
+        if (tonumber(_G._MasterCombatTier) or 0) >= 2 and (_G._MasterToggles == nil or (_G._MasterToggles.warSmooth ~= false and _G._MasterToggles.warSmooth ~= "off")) then
             _G._MasterStreamActive = false
             return
         end

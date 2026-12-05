@@ -96,7 +96,7 @@ def build_alliance_members_excel():
         al_name = p.get("allianceName", "")
         name = p.get("name", "Unknown")
         uid = str(p.get("uid", p.get("_id", "")))
-        base_lvl = p.get("baseLevel", p.get("mainBuildingLevel", 0))
+        base_lvl = int(p.get("baseLevel", p.get("mainBuildingLevel", 0)) or 0) or None
         power = int(p.get("power", 0) or 0)
         lm = live_arena_map.get(uid) or {}
         arena_exact = max(int(p.get("arenaPower") or 0), int(lm.get("ap") or 0))
@@ -108,12 +108,13 @@ def build_alliance_members_excel():
         elif power > 0:
             arena_disp, arena_src = int(round(power * 0.45)), "~45% Power Est."
         else:
-            arena_disp, arena_src = "", ""
+            arena_disp, arena_src = None, ""
         kills = int(p.get("armyKill", 0) or 0)
-        vip = p.get("vipLevel", "")
+        vip_raw = p.get("vipLevel", None)
+        vip = int(vip_raw) if str(vip_raw).isdigit() else None
         flag = p.get("countryflag", p.get("countryFlag", ""))
 
-        vals = [state_str, al_tag, al_name, name, uid, base_lvl, power, arena_disp, arena_src, kills, vip, flag]
+        vals = [state_str, al_tag, al_name, name, uid, base_lvl, power if power > 0 else None, arena_disp, arena_src, kills, vip, flag]
         for col_idx, val in enumerate(vals, start=1):
             c = ws.cell(row=row_idx, column=col_idx, value=val)
             c.font = regular_font
@@ -131,8 +132,10 @@ def build_alliance_members_excel():
 
         row_idx += 1
 
-    # Freeze header row
+    # Freeze header row & enable clickable Excel sort/filter dropdowns on every column
     ws.freeze_panes = "A2"
+    if row_idx > 2:
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{row_idx - 1}"
 
     for col in ws.columns:
         max_len = max(len(str(cell.value or "")) for cell in col[:100])
