@@ -26,6 +26,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from typing import Any
@@ -11634,6 +11635,170 @@ return rjson.encode({{
             threading.Thread(target=_worker, args=(token, accounts, digest), daemon=True, name="cz-uid-sync").start()
         except Exception:
             pass
+
+    def link_official_store_no_qr(self, target_pid: int | None = None) -> dict[str, Any]:
+        """1-Click Zero-QR Official Store Link via running PC Last Z game client (login.third.part.web)."""
+        av = self._load_account_vault_mod()
+        if av is None:
+            return {"ok": False, "error": "Account Vault module unavailable."}
+        token = av.get_communityz_bearer_token()
+        if not token:
+            return {"ok": False, "error": "Sign in to CommunityZ first (pair this PC) to link the Official Store."}
+
+        pid: int | None = int(target_pid) if target_pid else None
+        if pid is None:
+            with self._lock:
+                running = list(self.running_clients or [])
+            running.sort(key=lambda c: 0 if str(c.get("role") or "").lower() == "main" else 1)
+            for item in running:
+                if item.get("pid"):
+                    pid = int(item["pid"])
+                    break
+        if pid is None and client_discovery is not None:
+            try:
+                disc = client_discovery.find_running_processes() or []
+                if disc:
+                    pid = int(disc[0].get("pid") or 0) or None
+            except Exception:
+                pid = None
+        if not pid:
+            return {"ok": False, "error": "No running Last Z PC game client detected. Launch Last Z and log into your city first."}
+        if client_discovery is None:
+            return {"ok": False, "error": "Client discovery module unavailable."}
+
+        start_resp = self._communityz_request(
+            "POST",
+            "/api/companion/store-link/start",
+            body={},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15.0,
+        )
+        start_data = start_resp.get("data") or {}
+        if int(start_resp.get("status") or 0) != 200 or not start_data.get("qrToken"):
+            return {"ok": False, "error": str(start_resp.get("error") or start_data.get("error") or "Could not start Official Store session.")}
+
+        session_id = str(start_data.get("sessionId") or "")
+        qr_token = str(start_data.get("qrToken") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", qr_token):
+            return {"ok": False, "error": "Invalid Official Store session token format."}
+
+        lua_approve = (
+            f"local tok = {json.dumps(qr_token)}\n"
+            r"""
+local p = LuaEntry and LuaEntry.Player
+local uid = p and (p.uid or (p.GetUid and p:GetUid())) or ""
+if not p or tostring(uid) == "" or tostring(uid) == "nil" then
+    return '{"ok":false,"error":"Game client is not logged into a city yet."}'
+end
+local function _dispatch()
+    local sent = false
+    if DataCenter and DataCenter.DeeplinkManager and type(DataCenter.DeeplinkManager.ProcessLogin) == "function" then
+        local okD = pcall(function() DataCenter.DeeplinkManager:ProcessLogin(tok) end)
+        if okD then sent = true end
+    end
+    if not sent and SFSNetwork and type(SFSNetwork.SendMessage) == "function" then
+        pcall(function() SFSNetwork.SendMessage("login.third.part.web", tok) end)
+    end
+end
+if TimerManager and type(TimerManager.GetInstance) == "function" then
+    local tm = TimerManager:GetInstance()
+    if tm and type(tm.DelayInvoke) == "function" then
+        tm:DelayInvoke(0.05, _dispatch)
+        return '{"ok":true,"scheduled":true,"uid":"' .. tostring(uid) .. '"}'
+    end
+end
+local okNow, errNow = pcall(_dispatch)
+if okNow then
+    return '{"ok":true,"scheduled":false,"uid":"' .. tostring(uid) .. '"}'
+end
+return '{"ok":false,"error":"' .. tostring(errNow):gsub('"', "'") .. '"}'
+"""
+        )
+
+        ok_lua, raw_lua = client_discovery.frida_eval_lua(pid, lua_approve, timeout=5.0)
+        if not ok_lua:
+            return {"ok": False, "error": f"Could not send store approval via game client (PID {pid}): {raw_lua}"}
+        try:
+            lua_obj = json.loads(raw_lua)
+            if not lua_obj.get("ok"):
+                return {"ok": False, "error": str(lua_obj.get("error") or "Game client rejected store approval.")}
+        except Exception:
+            pass
+
+        for _ in range(10):
+            time.sleep(1.4)
+            poll_resp = self._communityz_request(
+                "GET",
+                f"/api/companion/store-link/poll?sessionId={urllib.parse.quote(session_id)}",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=15.0,
+            )
+            p_data = poll_resp.get("data") or {}
+            st = str(p_data.get("status") or "")
+            if st == "linked":
+                uid = str(p_data.get("gameUid") or "")
+                pname = str(p_data.get("playerName") or "Commander")
+                srv = p_data.get("serverId")
+                msg = f"Official Store Linked (No QR)! {pname} (UID {uid}" + (f", State #{srv}" if srv else "") + ") - active for 7 days!"
+                self.log(msg, "ok")
+                return {"ok": True, "gameUid": uid, "playerName": pname, "serverId": srv, "daysRemaining": 7, "message": msg}
+            if st in ("expired", "error"):
+                return {"ok": False, "error": str(p_data.get("message") or "Official store approval failed.")}
+
+        return {"ok": False, "error": "Timed out waiting for store.last-z.com confirmation. Make sure your city is loaded and retry."}
+
+    def run_official_store_checkin(self) -> dict[str, Any]:
+        """Run the live 6-module Official Store Daily Check-In (7-Day, Value Pass, Tasks, VIP, PT Gold)."""
+        av = self._load_account_vault_mod()
+        if av is None:
+            return {"ok": False, "error": "Account Vault module unavailable."}
+        token = av.get_communityz_bearer_token()
+        if not token:
+            return {"ok": False, "error": "Sign in to CommunityZ first."}
+        resp = self._communityz_request(
+            "POST",
+            "/api/companion/store-sweep",
+            body={},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=30.0,
+        )
+        data = resp.get("data") or {}
+        if int(resp.get("status") or 0) == 200 and data.get("ok"):
+            sweeps = data.get("sweeps") or []
+            claimed = sum(int(s.get("claimedCount") or 0) for s in sweeps)
+            expired = any(not bool(s.get("sessionValid", True)) for s in sweeps)
+            if expired:
+                return {"ok": False, "error": "7-day Official Store session expired. Click 'Link Official Store (No QR)' to refresh."}
+            msg = f"Official Store Daily Check-In complete: {claimed} free reward(s) claimed! Check in-game mail."
+            self.log(msg, "ok")
+            return {"ok": True, "claimedCount": claimed, "sweeps": sweeps, "message": msg}
+        return {"ok": False, "error": str(resp.get("error") or data.get("error") or "Daily Store Check-In failed. Link Official Store first.")}
+
+    def redeem_official_gift_code(self, code: str = "") -> dict[str, Any]:
+        """Redeem a Last Z gift code live against giftcenter.last-z.com using your linked Official Store session."""
+        clean_code = str(code or "").strip().upper()
+        if len(clean_code) < 3:
+            return {"ok": False, "error": "Enter a valid gift code (3+ characters)."}
+        av = self._load_account_vault_mod()
+        if av is None:
+            return {"ok": False, "error": "Account Vault module unavailable."}
+        token = av.get_communityz_bearer_token()
+        if not token:
+            return {"ok": False, "error": "Sign in to CommunityZ first."}
+        resp = self._communityz_request(
+            "POST",
+            "/api/companion/gift-claim",
+            body={"code": clean_code},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=20.0,
+        )
+        data = resp.get("data") or {}
+        if int(resp.get("status") or 0) == 200 and data.get("ok"):
+            results = data.get("results") or []
+            summary = " | ".join(f"UID {r.get('gameUid')}: {r.get('status')} ({r.get('message')})" for r in results)
+            self.log(f"Gift Code [{clean_code}]: {summary}", "ok")
+            return {"ok": True, "code": clean_code, "results": results, "message": f"Gift Code [{clean_code}]: {summary}"}
+        return {"ok": False, "error": str(resp.get("error") or data.get("error") or "Gift code redemption failed.")}
 
     def request_communityz_otp(self, email: str = "") -> dict[str, Any]:
         """Run precheck + SHA-256 PoW challenge and request a 6-digit CommunityZ email OTP."""
