@@ -11815,6 +11815,263 @@ return '{"ok":true,"sent":true,"uid":"' .. tostring(uid) .. '"}'
             return {"ok": True, "code": clean_code, "results": results, "message": f"Gift Code [{clean_code}]: {summary}"}
         return {"ok": False, "error": str(resp.get("error") or data.get("error") or "Gift code redemption failed.")}
 
+    def sync_live_profile_to_communityz(self, target_pid: int | None = None) -> dict[str, Any]:
+        """All-in-One V2 Sync: push live UID, Server #, 21 Research Trees, Badges, and Buffs directly to CommunityZ."""
+        av = self._load_account_vault_mod()
+        if av is None:
+            return {"ok": False, "error": "Account Vault module unavailable."}
+        token = av.get_communityz_bearer_token()
+        if not token:
+            return {"ok": False, "error": "Sign in to CommunityZ first (pair this PC) to sync your profile."}
+        if client_discovery is None:
+            return {"ok": False, "error": "Client discovery module unavailable."}
+
+        pids: list[tuple[int, str]] = []
+        if target_pid:
+            pids.append((int(target_pid), "main"))
+        else:
+            with self._lock:
+                running = list(self.running_clients or [])
+            running.sort(key=lambda c: 0 if str(c.get("role") or "").lower() == "main" else 1)
+            for item in running:
+                if item.get("pid"):
+                    pids.append((int(item["pid"]), str(item.get("role") or "main").lower()))
+            if not pids:
+                try:
+                    for item in (client_discovery.find_running_processes() or []):
+                        if item.get("pid"):
+                            pids.append((int(item["pid"]), str(item.get("role") or "main").lower()))
+                except Exception:
+                    pass
+        if not pids:
+            return {"ok": False, "error": "No running Last Z PC game client detected. Launch Last Z and log into your city first."}
+
+        read_lua = r"""
+local function _esc(s)
+    s = tostring(s or "")
+    s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "")
+    return s
+end
+local function _ser(v, d)
+    d = d or 0
+    if d > 4 then return "null" end
+    local t = type(v)
+    if t == "nil" then return "null" end
+    if t == "boolean" then return v and "true" or "false" end
+    if t == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then return "0" end
+        return tostring(v)
+    end
+    if t == "string" then return '"' .. _esc(v) .. '"' end
+    if t == "table" then
+        local parts = {}
+        local cnt = 0
+        for k, val in pairs(v) do
+            cnt = cnt + 1
+            if cnt > 600 then break end
+            parts[#parts + 1] = '"' .. _esc(k) .. '":' .. _ser(val, d + 1)
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    return "null"
+end
+local _rjson = package and package.loaded and package.loaded.rapidjson
+local function _encode(tbl)
+    if _rjson and type(_rjson.encode) == "function" then
+        local ok, s = pcall(_rjson.encode, tbl)
+        if ok and type(s) == "string" then return s end
+    end
+    return _ser(tbl, 0)
+end
+local p = LuaEntry and LuaEntry.Player
+local uid = p and (p.uid or (p.GetUid and p:GetUid())) or ""
+local uidStr = tostring(uid)
+if not p or uidStr == "" or uidStr == "nil" then
+    return _encode({ loggedIn = false })
+end
+local serverId = (p.GetCurServerId and p:GetCurServerId()) or p.serverId or 0
+local selfServerId = (p.GetSelfServerId and p:GetSelfServerId()) or serverId
+local bm = DataCenter and DataCenter.BuildManager
+local hqLevel = (bm and bm.MainLv and bm.MainLv > 0 and bm.MainLv) or (p.mainCityLv and p.mainCityLv > 0 and p.mainCityLv) or 0
+local playerPower = (p.power and p.power > 0 and p.power) or (p.playerPower and p.playerPower > 0 and p.playerPower) or 0
+local abd = DataCenter and DataCenter.AllianceBaseDataManager and DataCenter.AllianceBaseDataManager:GetAllianceBaseData()
+local alTag = (abd and abd.abbr) or p.allianceAbbr or ""
+local techLevels = {}
+pcall(function()
+    if DataCenter and DataCenter.ScienceDataManager and DataCenter.ScienceDataManager.allScience then
+        for id, s in pairs(DataCenter.ScienceDataManager.allScience) do
+            local lv = (type(s) == "table" and (s.level or s.lv)) or (type(s) == "number" and s) or 0
+            local n = tonumber(lv) or 0
+            if n > 0 then techLevels[tostring(id)] = math.floor(n) end
+        end
+    end
+end)
+local badgesInBag = -1
+local function _scan_bag(tbl)
+    local total = 0
+    for k, itm in pairs(tbl) do
+        if type(itm) == "table" then
+            local iid = tonumber(itm.itemId) or tonumber(itm.id) or tonumber(k) or 0
+            if iid == 200034 then
+                local cnt = tonumber(itm.count) or tonumber(itm.num) or tonumber(itm.itemNum) or 0
+                if cnt > 0 then total = total + math.floor(cnt) end
+            end
+        elseif tonumber(k) == 200034 then
+            local cnt = tonumber(itm) or 0
+            if cnt > 0 then total = total + math.floor(cnt) end
+        end
+    end
+    return total
+end
+pcall(function()
+    local im = DataCenter and DataCenter.ItemManager
+    if im then
+        if type(im.GetItemNum) == "function" then
+            local okN, num = pcall(im.GetItemNum, im, 200034)
+            local v = okN and tonumber(num) or nil
+            if v ~= nil and v >= 0 then badgesInBag = math.floor(v) end
+        end
+        if badgesInBag < 0 and type(im.allItems) == "table" then badgesInBag = _scan_bag(im.allItems) end
+    end
+    if badgesInBag < 0 then
+        local idata = DataCenter and DataCenter.ItemData
+        if idata then
+            if type(idata.GetItemCount) == "function" then
+                local okN, num = pcall(idata.GetItemCount, idata, 200034)
+                local v = okN and tonumber(num) or nil
+                if v ~= nil and v >= 0 then badgesInBag = math.floor(v) end
+            end
+            if badgesInBag < 0 and type(idata.ItemInfos) == "table" then badgesInBag = _scan_bag(idata.ItemInfos) end
+        end
+    end
+end)
+local heroesCount = 0
+local sophiaStar = 0
+pcall(function()
+    local hm = DataCenter and DataCenter.HeroDataManager
+    if hm and type(hm.allHero) == "table" then
+        for _, h in pairs(hm.allHero) do
+            if type(h) == "table" then
+                heroesCount = heroesCount + 1
+                local hName = tostring(h.name or (h.template and h.template.name) or ""):lower()
+                if hName == "sophia" or hName:find("sophia", 1, true) then
+                    local st = tonumber(h.star or h.curStar or h.starLevel or 0) or 0
+                    if st > sophiaStar then sophiaStar = math.floor(st) end
+                end
+            end
+        end
+    end
+end)
+return _encode({
+    loggedIn = true,
+    uid = uidStr,
+    name = tostring(p.name or "Commander"),
+    serverId = tonumber(serverId) or 0,
+    selfServerId = tonumber(selfServerId) or tonumber(serverId) or 0,
+    hqLevel = tonumber(hqLevel) or 0,
+    power = tonumber(playerPower) or 0,
+    allianceTag = tostring(alTag or ""),
+    techLevels = techLevels,
+    badgesInBag = badgesInBag,
+    heroesCount = heroesCount,
+    sophiaStar = sophiaStar,
+})
+"""
+        accounts: list[dict[str, Any]] = []
+        primary: dict[str, Any] | None = None
+        for idx, (pid, role) in enumerate(pids):
+            ok_l, raw_l = client_discovery.frida_eval_lua(pid, read_lua, timeout=5.0)
+            if not ok_l:
+                continue
+            try:
+                snap = json.loads(raw_l)
+            except Exception:
+                continue
+            if not isinstance(snap, dict) or not snap.get("loggedIn"):
+                continue
+            uid = str(snap.get("uid") or "").strip()
+            if not re.fullmatch(r"\d{5,20}", uid):
+                continue
+            srv = int(snap.get("selfServerId") or snap.get("serverId") or 0)
+            is_main = (role == "main") or (idx == 0 and primary is None)
+            accounts.append({
+                "gameUid": uid,
+                "serverId": srv,
+                "ign": str(snap.get("name") or "Commander")[:40],
+                "isMain": is_main,
+            })
+            if primary is None or role == "main":
+                primary = snap
+
+        if not primary or not accounts:
+            return {"ok": False, "error": "Game client is still loading or not logged into a city yet."}
+
+        raw_tech = primary.get("techLevels") if isinstance(primary.get("techLevels"), dict) else {}
+        clean_tech = {str(k): int(v) for k, v in raw_tech.items() if re.fullmatch(r"\d{3,10}", str(k)) and int(v or 0) > 0}
+        sophia_star = int(primary.get("sophiaStar") or 0)
+        sophia_tier = 2 if sophia_star >= 5 else (1 if sophia_star >= 3 else 0)
+        payload: dict[str, Any] = {
+            "accounts": accounts,
+            "techLevels": clean_tech,
+            "buffs": {"sophiaTier": sophia_tier},
+            "liveProfile": {
+                "gameUid": str(primary.get("uid") or ""),
+                "serverId": int(primary.get("selfServerId") or primary.get("serverId") or 0),
+                "ign": str(primary.get("name") or "Commander")[:40],
+                "allianceTag": str(primary.get("allianceTag") or "")[:16],
+                "hqLevel": int(primary.get("hqLevel") or 0),
+                "power": int(primary.get("power") or 0),
+                "heroesCount": int(primary.get("heroesCount") or 0),
+            },
+        }
+        if int(primary.get("badgesInBag", -1)) >= 0:
+            payload["badgesInBag"] = int(primary["badgesInBag"])
+
+        resp = self._communityz_request(
+            "POST",
+            "/api/companion/push-profile",
+            body=payload,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15.0,
+        )
+        data = resp.get("data") or {}
+        if int(resp.get("status") or 0) == 200 and data.get("ok"):
+            tech_cnt = int(data.get("techNodesSynced") or len(clean_tech))
+            badges = data.get("badgesInBag")
+            badge_str = f", {int(badges):,} badges" if isinstance(badges, (int, float)) else ""
+            msg = (
+                f"Synced {primary.get('name') or 'Commander'} (UID {primary.get('uid')}, State #{primary.get('selfServerId') or primary.get('serverId')}, "
+                f"HQ {primary.get('hqLevel') or 0}, {tech_cnt} tech nodes{badge_str}) to CommunityZ!"
+            )
+            self.log(f"[CommunityZ Sync] {msg}", "ok")
+            return {"ok": True, "syncVersion": data.get("syncVersion"), "techNodesSynced": tech_cnt, "badgesInBag": badges, "message": msg}
+        return {"ok": False, "error": str(resp.get("error") or data.get("error") or "Profile sync failed.")}
+
+    def open_communityz_autologin(self) -> dict[str, Any]:
+        """Open CommunityZ in the default browser already signed in with synced calculators (1-click ticket)."""
+        av = self._load_account_vault_mod()
+        if av is None:
+            return {"ok": False, "error": "Account Vault module unavailable."}
+        token = av.get_communityz_bearer_token()
+        if not token:
+            webbrowser.open(self._resolve_communityz_api_url())
+            return {"ok": True, "message": "Opened CommunityZ in browser."}
+        resp = self._communityz_request(
+            "POST",
+            "/api/companion/web-login-ticket",
+            body={},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=12.0,
+        )
+        data = resp.get("data") or {}
+        login_url = str(data.get("loginUrl") or "").strip()
+        if int(resp.get("status") or 0) == 200 and login_url.startswith("http"):
+            webbrowser.open(login_url)
+            self.log("[CommunityZ Sync] Opened CommunityZ in browser (auto-signed-in).", "ok")
+            return {"ok": True, "message": "Opened CommunityZ in browser (auto-signed-in with synced profile)."}
+        webbrowser.open(self._resolve_communityz_api_url())
+        return {"ok": True, "message": "Opened CommunityZ in browser."}
+
     def request_communityz_otp(self, email: str = "") -> dict[str, Any]:
         """Run precheck + SHA-256 PoW challenge and request a 6-digit CommunityZ email OTP."""
         clean_email = str(email or "").strip().lower()
