@@ -11690,62 +11690,77 @@ local uid = p and (p.uid or (p.GetUid and p:GetUid())) or ""
 if not p or tostring(uid) == "" or tostring(uid) == "nil" then
     return '{"ok":false,"error":"Game client is not logged into a city yet."}'
 end
-local function _dispatch()
-    local sent = false
-    if DataCenter and DataCenter.DeeplinkManager and type(DataCenter.DeeplinkManager.ProcessLogin) == "function" then
-        local okD = pcall(function() DataCenter.DeeplinkManager:ProcessLogin(tok) end)
-        if okD then sent = true end
-    end
-    if not sent and SFSNetwork and type(SFSNetwork.SendMessage) == "function" then
-        pcall(function() SFSNetwork.SendMessage("login.third.part.web", tok) end)
-    end
+if not SFSNetwork or type(SFSNetwork.SendMessage) ~= "function" then
+    return '{"ok":false,"error":"SFSNetwork.SendMessage unavailable in game client."}'
 end
-if TimerManager and type(TimerManager.GetInstance) == "function" then
-    local tm = TimerManager:GetInstance()
-    if tm and type(tm.DelayInvoke) == "function" then
-        tm:DelayInvoke(0.05, _dispatch)
-        return '{"ok":true,"scheduled":true,"uid":"' .. tostring(uid) .. '"}'
-    end
+if DataCenter and DataCenter.DeeplinkManager then
+    pcall(function() DataCenter.DeeplinkManager.isSendingRequest = false end)
 end
-local okNow, errNow = pcall(_dispatch)
-if okNow then
-    return '{"ok":true,"scheduled":false,"uid":"' .. tostring(uid) .. '"}'
+local okSend, errSend = pcall(function()
+    SFSNetwork.SendMessage("login.third.part.web", tok)
+end)
+if not okSend then
+    return '{"ok":false,"error":"' .. tostring(errSend):gsub('"', "'") .. '"}'
 end
-return '{"ok":false,"error":"' .. tostring(errNow):gsub('"', "'") .. '"}'
+return '{"ok":true,"sent":true,"uid":"' .. tostring(uid) .. '"}'
 """
         )
 
+        self.log(f"[Official Store] Sending login.third.part.web via PC client PID {pid}...", "info")
         ok_lua, raw_lua = client_discovery.frida_eval_lua(pid, lua_approve, timeout=5.0)
         if not ok_lua:
-            return {"ok": False, "error": f"Could not send store approval via game client (PID {pid}): {raw_lua}"}
+            err_msg = f"Could not send store approval via game client (PID {pid}): {raw_lua}"
+            self.log(f"[Official Store] {err_msg}", "warn")
+            return {"ok": False, "error": err_msg}
         try:
             lua_obj = json.loads(raw_lua)
             if not lua_obj.get("ok"):
-                return {"ok": False, "error": str(lua_obj.get("error") or "Game client rejected store approval.")}
+                err_msg = str(lua_obj.get("error") or "Game client rejected store approval.")
+                self.log(f"[Official Store] {err_msg}", "warn")
+                return {"ok": False, "error": err_msg}
         except Exception:
             pass
 
-        for _ in range(10):
-            time.sleep(1.4)
-            poll_resp = self._communityz_request(
-                "GET",
-                f"/api/companion/store-link/poll?sessionId={urllib.parse.quote(session_id)}",
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=15.0,
-            )
-            p_data = poll_resp.get("data") or {}
-            st = str(p_data.get("status") or "")
-            if st == "linked":
-                uid = str(p_data.get("gameUid") or "")
-                pname = str(p_data.get("playerName") or "Commander")
-                srv = p_data.get("serverId")
-                msg = f"Official Store Linked (No QR)! {pname} (UID {uid}" + (f", State #{srv}" if srv else "") + ") - active for 7 days!"
-                self.log(msg, "ok")
-                return {"ok": True, "gameUid": uid, "playerName": pname, "serverId": srv, "daysRemaining": 7, "message": msg}
-            if st in ("expired", "error"):
-                return {"ok": False, "error": str(p_data.get("message") or "Official store approval failed.")}
+        self.log(f"[Official Store] Packet dispatched cleanly on PID {pid}. Waiting for store.last-z.com confirmation...", "info")
+        return {
+            "ok": True,
+            "pending": True,
+            "sessionId": session_id,
+            "pid": pid,
+            "message": "Approval packet sent cleanly. Confirming with store.last-z.com...",
+        }
 
-        return {"ok": False, "error": "Timed out waiting for store.last-z.com confirmation. Make sure your city is loaded and retry."}
+    def poll_official_store_link(self, session_id: str = "") -> dict[str, Any]:
+        """Single non-blocking poll of /api/companion/store-link/poll for async UI progress."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return {"ok": False, "status": "error", "error": "Missing sessionId."}
+        av = self._load_account_vault_mod()
+        if av is None:
+            return {"ok": False, "status": "error", "error": "Account Vault module unavailable."}
+        token = av.get_communityz_bearer_token()
+        if not token:
+            return {"ok": False, "status": "error", "error": "Sign in to CommunityZ first."}
+        poll_resp = self._communityz_request(
+            "GET",
+            f"/api/companion/store-link/poll?sessionId={urllib.parse.quote(sid)}",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=12.0,
+        )
+        p_data = poll_resp.get("data") or {}
+        st = str(p_data.get("status") or "pending")
+        if st == "linked":
+            uid = str(p_data.get("gameUid") or "")
+            pname = str(p_data.get("playerName") or "Commander")
+            srv = p_data.get("serverId")
+            msg = f"Official Store Linked (No QR)! {pname} (UID {uid}" + (f", State #{srv}" if srv else "") + ") - active for 7 days!"
+            self.log(f"[Official Store] {msg}", "ok")
+            return {"ok": True, "status": "linked", "gameUid": uid, "playerName": pname, "serverId": srv, "daysRemaining": 7, "message": msg}
+        if st in ("expired", "error"):
+            err_msg = str(p_data.get("message") or p_data.get("error") or "Official store approval failed.")
+            self.log(f"[Official Store] {err_msg}", "warn")
+            return {"ok": False, "status": st, "error": err_msg}
+        return {"ok": True, "status": "pending", "message": str(p_data.get("message") or "Waiting for confirmation...")}
 
     def run_official_store_checkin(self) -> dict[str, Any]:
         """Run the live 6-module Official Store Daily Check-In (7-Day, Value Pass, Tasks, VIP, PT Gold)."""
