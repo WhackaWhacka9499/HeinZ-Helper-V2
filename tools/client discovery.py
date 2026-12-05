@@ -1403,6 +1403,15 @@ def frida_eval_lua(pid: int, lua_code: str, timeout: float = 5.0, retries: int =
                         return True, res.get("result", "")
                     last_err = res.get("error", str(res)) if isinstance(res, dict) else str(res)
                     if attempt < retries and "timeout" in last_err.lower():
+                        # Evict stale/wedged cached session so retry attaches cleanly
+                        with _SESSION_CACHE_LOCK:
+                            if _CACHED_SESSIONS.get(target_pid) is holder:
+                                _CACHED_SESSIONS.pop(target_pid, None)
+                            _LAST_DETACH_TS[target_pid] = time.monotonic()
+                        try:
+                            holder.close()
+                        except Exception:
+                            pass
                         time.sleep(random.uniform(0.35, 0.55) * (attempt + 1))
                         continue
                     return False, last_err
